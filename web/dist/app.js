@@ -1,3 +1,196 @@
+// ../../Desktop/athena/web/src/icons.ts
+var PIXEL_RECTS = {
+  owl: `
+    <rect x="3" y="1" width="2" height="2" fill="#c9972c"/>
+    <rect x="11" y="1" width="2" height="2" fill="#c9972c"/>
+    <rect x="4" y="2" width="8" height="2" fill="#e6b84c"/>
+    <rect x="3" y="4" width="10" height="8" fill="#d4a024"/>
+    <rect x="4" y="5" width="3" height="3" fill="#ffffff"/>
+    <rect x="9" y="5" width="3" height="3" fill="#ffffff"/>
+    <rect x="5" y="6" width="1" height="1" fill="#241c11"/>
+    <rect x="10" y="6" width="1" height="1" fill="#241c11"/>
+    <rect x="7" y="8" width="2" height="2" fill="#8f5b00"/>
+    <rect x="5" y="10" width="6" height="2" fill="#fff8e1"/>
+    <rect x="5" y="13" width="2" height="2" fill="#8f5b00"/>
+    <rect x="9" y="13" width="2" height="2" fill="#8f5b00"/>
+  `,
+  folder: `
+    <rect x="1" y="3" width="6" height="2" fill="#c9972c"/>
+    <rect x="1" y="5" width="14" height="9" fill="#f2cf70"/>
+    <rect x="1" y="5" width="14" height="1" fill="#b68416"/>
+    <rect x="1" y="13" width="14" height="1" fill="#b68416"/>
+    <rect x="1" y="5" width="1" height="9" fill="#b68416"/>
+    <rect x="14" y="5" width="1" height="9" fill="#b68416"/>
+    <rect x="3" y="7" width="10" height="2" fill="#fffdf5"/>
+  `,
+  chat: `
+    <rect x="2" y="2" width="12" height="9" fill="#fff8e1"/>
+    <rect x="2" y="2" width="12" height="1" fill="#b68416"/>
+    <rect x="2" y="10" width="12" height="1" fill="#b68416"/>
+    <rect x="2" y="2" width="1" height="9" fill="#b68416"/>
+    <rect x="13" y="2" width="1" height="9" fill="#b68416"/>
+    <rect x="4" y="11" width="2" height="3" fill="#b68416"/>
+    <rect x="6" y="11" width="2" height="2" fill="#fff8e1"/>
+    <rect x="4" y="5" width="8" height="1" fill="#6e5c3e"/>
+    <rect x="4" y="7" width="5" height="1" fill="#6e5c3e"/>
+  `,
+  lock: `
+    <rect x="5" y="2" width="6" height="2" fill="#b57600"/>
+    <rect x="4" y="4" width="2" height="3" fill="#b57600"/>
+    <rect x="10" y="4" width="2" height="3" fill="#b57600"/>
+    <rect x="3" y="7" width="10" height="7" fill="#f2cf70"/>
+    <rect x="3" y="7" width="10" height="1" fill="#9c6400"/>
+    <rect x="3" y="13" width="10" height="1" fill="#9c6400"/>
+    <rect x="3" y="7" width="1" height="7" fill="#9c6400"/>
+    <rect x="12" y="7" width="1" height="7" fill="#9c6400"/>
+    <rect x="7" y="9" width="2" height="3" fill="#241c11"/>
+  `,
+  unlock: `
+    <rect x="6" y="2" width="5" height="2" fill="#1f8a4c"/>
+    <rect x="10" y="4" width="2" height="3" fill="#1f8a4c"/>
+    <rect x="3" y="7" width="10" height="7" fill="#d9f5e4"/>
+    <rect x="3" y="7" width="10" height="1" fill="#1f8a4c"/>
+    <rect x="3" y="13" width="10" height="1" fill="#1f8a4c"/>
+    <rect x="3" y="7" width="1" height="7" fill="#1f8a4c"/>
+    <rect x="12" y="7" width="1" height="7" fill="#1f8a4c"/>
+    <rect x="7" y="9" width="2" height="3" fill="#1f8a4c"/>
+  `,
+  thread: `
+    <rect x="8" y="1" width="4" height="2" fill="#d4a024"/>
+    <rect x="6" y="3" width="4" height="2" fill="#d4a024"/>
+    <rect x="4" y="5" width="7" height="2" fill="#e6b84c"/>
+    <rect x="7" y="7" width="5" height="2" fill="#d4a024"/>
+    <rect x="5" y="9" width="4" height="2" fill="#b68416"/>
+    <rect x="4" y="11" width="3" height="3" fill="#b68416"/>
+  `,
+  shield: `
+    <rect x="3" y="2" width="10" height="2" fill="#c9972c"/>
+    <rect x="2" y="4" width="12" height="5" fill="#f2cf70"/>
+    <rect x="3" y="9" width="10" height="2" fill="#d4a024"/>
+    <rect x="5" y="11" width="6" height="2" fill="#c9972c"/>
+    <rect x="7" y="13" width="2" height="2" fill="#9c6400"/>
+    <rect x="7" y="5" width="2" height="4" fill="#ffffff"/>
+    <rect x="5" y="6" width="6" height="2" fill="#ffffff"/>
+  `,
+  bolt: `
+    <rect x="7" y="2" width="4" height="2" fill="#1f8a4c"/>
+    <rect x="5" y="4" width="4" height="2" fill="#1f8a4c"/>
+    <rect x="4" y="6" width="8" height="2" fill="#32a864"/>
+    <rect x="6" y="8" width="4" height="3" fill="#1f8a4c"/>
+    <rect x="5" y="11" width="3" height="3" fill="#1f8a4c"/>
+  `,
+  guard: `
+    <rect x="5" y="2" width="6" height="2" fill="#b57600"/>
+    <rect x="4" y="4" width="8" height="4" fill="#e6b84c"/>
+    <rect x="7" y="8" width="2" height="6" fill="#b57600"/>
+    <rect x="9" y="10" width="3" height="2" fill="#b57600"/>
+    <rect x="9" y="13" width="2" height="1" fill="#b57600"/>
+    <rect x="7" y="4" width="2" height="2" fill="#ffffff"/>
+  `,
+  file: `
+    <rect x="3" y="1" width="7" height="1" fill="#b68416"/>
+    <rect x="10" y="2" width="2" height="2" fill="#d4a024"/>
+    <rect x="3" y="2" width="7" height="12" fill="#ffffff"/>
+    <rect x="10" y="4" width="3" height="10" fill="#fff8e1"/>
+    <rect x="3" y="1" width="1" height="14" fill="#b68416"/>
+    <rect x="12" y="4" width="1" height="11" fill="#b68416"/>
+    <rect x="3" y="14" width="10" height="1" fill="#b68416"/>
+    <rect x="5" y="5" width="5" height="1" fill="#6e5c3e"/>
+    <rect x="5" y="8" width="6" height="1" fill="#6e5c3e"/>
+    <rect x="5" y="11" width="4" height="1" fill="#6e5c3e"/>
+  `,
+  quill: `
+    <rect x="10" y="2" width="4" height="3" fill="#c9972c"/>
+    <rect x="8" y="4" width="4" height="3" fill="#e6b84c"/>
+    <rect x="6" y="6" width="4" height="3" fill="#d4a024"/>
+    <rect x="4" y="8" width="4" height="3" fill="#b68416"/>
+    <rect x="2" y="11" width="3" height="3" fill="#241c11"/>
+    <rect x="6" y="13" width="8" height="1" fill="#b68416"/>
+  `,
+  clock: `
+    <rect x="4" y="2" width="8" height="1" fill="#b68416"/>
+    <rect x="4" y="13" width="8" height="1" fill="#b68416"/>
+    <rect x="5" y="3" width="6" height="3" fill="#fff8e1"/>
+    <rect x="6" y="6" width="4" height="2" fill="#e6b84c"/>
+    <rect x="7" y="8" width="2" height="2" fill="#c9972c"/>
+    <rect x="5" y="10" width="6" height="3" fill="#f2cf70"/>
+  `,
+  wave: `
+    <rect x="2" y="6" width="3" height="4" fill="#b68416"/>
+    <rect x="5" y="4" width="2" height="8" fill="#d4a024"/>
+    <rect x="9" y="5" width="2" height="6" fill="#c9972c"/>
+    <rect x="12" y="3" width="2" height="10" fill="#e6b84c"/>
+  `,
+  user: `
+    <rect x="5" y="2" width="6" height="6" fill="#f2cf70"/>
+    <rect x="5" y="2" width="6" height="2" fill="#6e5c3e"/>
+    <rect x="3" y="9" width="10" height="5" fill="#d4a024"/>
+    <rect x="4" y="10" width="8" height="4" fill="#fff8e1"/>
+  `,
+  check: `
+    <rect x="11" y="4" width="2" height="2" fill="#1f8a4c"/>
+    <rect x="9" y="6" width="2" height="2" fill="#1f8a4c"/>
+    <rect x="7" y="8" width="2" height="2" fill="#1f8a4c"/>
+    <rect x="5" y="10" width="2" height="2" fill="#1f8a4c"/>
+    <rect x="3" y="8" width="2" height="2" fill="#1f8a4c"/>
+  `,
+  cross: `
+    <rect x="3" y="3" width="2" height="2" fill="#c63636"/>
+    <rect x="11" y="3" width="2" height="2" fill="#c63636"/>
+    <rect x="5" y="5" width="2" height="2" fill="#c63636"/>
+    <rect x="9" y="5" width="2" height="2" fill="#c63636"/>
+    <rect x="7" y="7" width="2" height="2" fill="#c63636"/>
+    <rect x="5" y="9" width="2" height="2" fill="#c63636"/>
+    <rect x="9" y="9" width="2" height="2" fill="#c63636"/>
+    <rect x="3" y="11" width="2" height="2" fill="#c63636"/>
+    <rect x="11" y="11" width="2" height="2" fill="#c63636"/>
+  `,
+  send: `
+    <rect x="2" y="7" width="8" height="2" fill="#241c11"/>
+    <rect x="8" y="3" width="2" height="2" fill="#241c11"/>
+    <rect x="10" y="5" width="2" height="2" fill="#241c11"/>
+    <rect x="12" y="7" width="2" height="2" fill="#241c11"/>
+    <rect x="10" y="9" width="2" height="2" fill="#241c11"/>
+    <rect x="8" y="11" width="2" height="2" fill="#241c11"/>
+  `,
+  reset: `
+    <rect x="5" y="2" width="6" height="2" fill="#b68416"/>
+    <rect x="3" y="4" width="2" height="4" fill="#b68416"/>
+    <rect x="11" y="4" width="2" height="3" fill="#b68416"/>
+    <rect x="9" y="6" width="5" height="2" fill="#b68416"/>
+    <rect x="5" y="12" width="6" height="2" fill="#b68416"/>
+    <rect x="11" y="9" width="2" height="3" fill="#b68416"/>
+    <rect x="3" y="9" width="2" height="3" fill="#b68416"/>
+  `
+};
+function createPixelIcon(name, size = 16) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("px-icon");
+  svg.innerHTML = PIXEL_RECTS[name];
+  return svg;
+}
+function iconForTool(toolName) {
+  switch (toolName) {
+    case "list_files":
+      return "folder";
+    case "read_file":
+      return "file";
+    case "write_file":
+      return "quill";
+    case "unix_time":
+      return "clock";
+    case "echo":
+      return "wave";
+    default:
+      return "thread";
+  }
+}
+
 // ../../Desktop/athena/web/src/protocol.ts
 var EVENT_TYPES = [
   "session_ready",
@@ -215,6 +408,7 @@ var turns = new Map;
 var approvals = new Map;
 var pendingPrompts = new Map;
 clientBadge.textContent = clientId;
+hydrateStaticIcons();
 function requireEl(id) {
   const el = document.getElementById(id);
   if (!el) {
@@ -222,14 +416,23 @@ function requireEl(id) {
   }
   return el;
 }
+function hydrateStaticIcons() {
+  for (const slot of document.querySelectorAll("[data-icon]")) {
+    const name = slot.dataset.icon;
+    const size = Number(slot.dataset.iconSize ?? "16");
+    if (name) {
+      slot.replaceChildren(createPixelIcon(name, size));
+    }
+  }
+}
 function setConnected(connected) {
   if (lockedByOther) {
     statusDot.dataset.state = "locked";
-    statusText.textContent = "Locked";
+    statusText.textContent = "LOCKED";
     return;
   }
   statusDot.dataset.state = connected ? "online" : "offline";
-  statusText.textContent = connected ? "Connected" : "Reconnecting...";
+  statusText.textContent = connected ? "ONLINE" : "SYNC...";
 }
 function renderPermissionButtons() {
   const isLocked = lockedByOther !== null;
@@ -243,9 +446,9 @@ function updateLockUi() {
   const isLocked = lockedByOther !== null;
   lockBanner.hidden = !isLocked;
   if (isLocked) {
-    lockReason.textContent = `Session [${activeSessionId}] is currently owned by ${lockedByOther}. Only one active client and one worker thread may drive a session at a time.`;
+    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Only one client and one thread may operate this session.`;
     statusDot.dataset.state = "locked";
-    statusText.textContent = "Locked";
+    statusText.textContent = "LOCKED";
   }
   inputEl.disabled = isLocked;
   resetBtn.disabled = isLocked;
@@ -261,7 +464,10 @@ function renderTools(tools) {
     const badge = document.createElement("span");
     badge.className = `tool-badge${tool.risk === "sensitive" ? " tool-sensitive" : ""}`;
     badge.title = `${tool.description} (${tool.risk})`;
-    badge.textContent = tool.risk === "sensitive" ? `${tool.name} *` : tool.name;
+    badge.append(createPixelIcon(iconForTool(tool.name), 13));
+    const label = document.createElement("span");
+    label.textContent = tool.name;
+    badge.append(label);
     toolsBar.appendChild(badge);
   }
 }
@@ -270,8 +476,8 @@ function renderSidebar() {
   if (activeSession) {
     activeWorkspaceId = activeSession.workspace_id;
     currentPermissionMode = activeSession.permission_mode;
-    sessionMeta.textContent = `${activeSession.title} (${activeSession.id})`;
-    threadMeta.textContent = `thread: ${activeSession.thread_name}`;
+    sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
+    threadMeta.replaceChildren(createPixelIcon("thread", 12), document.createTextNode(activeSession.thread_name));
     renderPermissionButtons();
   }
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
@@ -285,13 +491,17 @@ function renderSidebar() {
     btn.type = "button";
     btn.className = `nav-item${ws.id === activeWorkspaceId ? " is-active" : ""}`;
     btn.title = ws.path;
+    const head = document.createElement("div");
+    head.className = "nav-head";
+    head.append(createPixelIcon("folder", 14));
     const title = document.createElement("span");
     title.className = "nav-title";
     title.textContent = ws.name;
+    head.append(title);
     const sub = document.createElement("span");
     sub.className = "nav-sub";
     sub.textContent = ws.path;
-    btn.append(title, sub);
+    btn.append(head, sub);
     btn.addEventListener("click", () => {
       activeWorkspaceId = ws.id;
       const firstSess = sessions.find((s) => s.workspace_id === ws.id);
@@ -311,21 +521,25 @@ function renderSidebar() {
     btn.className = `nav-item session-item${sess.id === activeSessionId ? " is-active" : ""}`;
     const top = document.createElement("div");
     top.className = "session-row";
+    const head = document.createElement("div");
+    head.className = "nav-head";
+    head.append(createPixelIcon("chat", 14));
     const title = document.createElement("span");
     title.className = "nav-title";
     title.textContent = sess.title;
+    head.append(title);
     const pill = document.createElement("span");
     if (sess.locked_by === clientId) {
       pill.className = "lock-pill lock-mine";
-      pill.textContent = "Mine";
+      pill.append(createPixelIcon("unlock", 11), document.createTextNode("MINE"));
     } else if (sess.locked_by) {
       pill.className = "lock-pill lock-busy";
-      pill.textContent = "Locked";
+      pill.append(createPixelIcon("lock", 11), document.createTextNode("LOCKED"));
     } else {
       pill.className = "lock-pill lock-free";
-      pill.textContent = "Free";
+      pill.append(createPixelIcon("unlock", 11), document.createTextNode("FREE"));
     }
-    top.append(title, pill);
+    top.append(head, pill);
     const sub = document.createElement("span");
     sub.className = "nav-sub";
     sub.textContent = `${sess.id} · ${sess.permission_mode}`;
@@ -360,7 +574,7 @@ function ensureTurnCard(opId, initialPrompt) {
   userRow.className = "turn-user";
   const userTag = document.createElement("span");
   userTag.className = "role-tag";
-  userTag.textContent = "YOU";
+  userTag.append(createPixelIcon("user", 13), document.createTextNode("YOU"));
   const userPrompt = document.createElement("p");
   userPrompt.className = "user-text";
   userPrompt.textContent = initialPrompt ?? pendingPrompts.get(opId) ?? "(prompt)";
@@ -373,10 +587,10 @@ function ensureTurnCard(opId, initialPrompt) {
   assistantHeader.className = "assistant-header";
   const assistantTag = document.createElement("span");
   assistantTag.className = "role-tag role-agent";
-  assistantTag.textContent = "ATHENA";
+  assistantTag.append(createPixelIcon("owl", 13), document.createTextNode("ATHENA"));
   const statusEl = document.createElement("span");
   statusEl.className = "turn-status";
-  statusEl.textContent = "running";
+  statusEl.textContent = "RUNNING";
   assistantHeader.append(assistantTag, statusEl);
   const replyEl = document.createElement("div");
   replyEl.className = "assistant-reply";
@@ -388,12 +602,12 @@ function ensureTurnCard(opId, initialPrompt) {
   scrollToBottom();
   return card;
 }
-function appendStepLine(card, label, body, kind) {
+function appendStepLine(card, iconName, label, body, kind) {
   const line = document.createElement("div");
   line.className = `step-line step-${kind}`;
   const badge = document.createElement("span");
   badge.className = "step-label";
-  badge.textContent = label;
+  badge.append(createPixelIcon(iconName, 13), document.createTextNode(label));
   const code = document.createElement("code");
   code.textContent = body;
   line.append(badge, code);
@@ -405,12 +619,16 @@ function appendApprovalCard(card, approvalId, step, toolName, args, reason) {
   box.className = "approval-box";
   const header = document.createElement("div");
   header.className = "approval-head";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "approval-title";
+  titleWrap.append(createPixelIcon("shield", 15));
   const title = document.createElement("strong");
-  title.textContent = `Approval required (step ${step}): ${toolName}`;
+  title.textContent = `STEP ${step} · PERMISSION REQUIRED: ${toolName}`;
+  titleWrap.append(title);
   const badgeEl = document.createElement("span");
   badgeEl.className = "approval-badge approval-pending";
-  badgeEl.textContent = "pending";
-  header.append(title, badgeEl);
+  badgeEl.textContent = "PENDING";
+  header.append(titleWrap, badgeEl);
   const reasonEl = document.createElement("div");
   reasonEl.className = "approval-reason";
   reasonEl.textContent = reason;
@@ -422,19 +640,19 @@ function appendApprovalCard(card, approvalId, step, toolName, args, reason) {
   const allowBtn = document.createElement("button");
   allowBtn.type = "button";
   allowBtn.className = "btn-allow";
-  allowBtn.textContent = "Allow";
+  allowBtn.append(createPixelIcon("check", 13), document.createTextNode("ALLOW"));
   const denyBtn = document.createElement("button");
   denyBtn.type = "button";
   denyBtn.className = "btn-deny";
-  denyBtn.textContent = "Deny";
+  denyBtn.append(createPixelIcon("cross", 13), document.createTextNode("DENY"));
   const sendDecision = async (decision) => {
     allowBtn.disabled = true;
     denyBtn.disabled = true;
-    badgeEl.textContent = "submitting...";
+    badgeEl.textContent = "SENDING...";
     try {
       await resolveApproval(activeSessionId, clientId, approvalId, decision);
     } catch (err) {
-      badgeEl.textContent = err instanceof Error ? err.message : "failed";
+      badgeEl.textContent = err instanceof Error ? err.message : "FAILED";
       allowBtn.disabled = false;
       denyBtn.disabled = false;
     }
@@ -460,16 +678,16 @@ function renderHistorySnapshot(messages) {
     if (msg.role === "user") {
       histIdx += 1;
       currentCard = ensureTurnCard(`hist_${histIdx}`, msg.content);
-      currentCard.statusEl.textContent = "restored";
+      currentCard.statusEl.textContent = "RESTORED";
     } else if (msg.role === "assistant" && currentCard) {
       for (const call of msg.tool_calls) {
-        appendStepLine(currentCard, `tool -> ${call.name}`, call.args || "(no args)", "info");
+        appendStepLine(currentCard, iconForTool(call.name), `${call.name}`, call.args || "(no args)", "info");
       }
       if (msg.tool_calls.length === 0) {
         currentCard.replyEl.textContent = msg.content;
       }
     } else if (msg.role === "tool" && currentCard) {
-      appendStepLine(currentCard, `tool <- ${msg.tool_name ?? "result"}`, msg.content, "ok");
+      appendStepLine(currentCard, "check", `${msg.tool_name ?? "result"}`, msg.content, "ok");
     }
   }
 }
@@ -523,12 +741,12 @@ function handleEvent(event) {
     }
     case "step_started": {
       const card = ensureTurnCard(event.op_id);
-      card.statusEl.textContent = `step ${event.step}`;
+      card.statusEl.textContent = `STEP ${event.step}`;
       break;
     }
     case "approval_required": {
       const card = ensureTurnCard(event.op_id);
-      card.statusEl.textContent = `step ${event.step} · waiting for approval`;
+      card.statusEl.textContent = `STEP ${event.step} · AWAITING APPROVAL`;
       appendApprovalCard(card, event.approval_id, event.step, event.call.name, event.call.args, event.reason);
       break;
     }
@@ -538,25 +756,25 @@ function handleEvent(event) {
         box.allowBtn.disabled = true;
         box.denyBtn.disabled = true;
         box.badgeEl.className = `approval-badge approval-${event.decision}`;
-        box.badgeEl.textContent = event.decision === "allow" ? "allowed" : "denied";
+        box.badgeEl.textContent = event.decision === "allow" ? "ALLOWED" : "DENIED";
       }
       break;
     }
     case "tool_started": {
       const card = ensureTurnCard(event.op_id);
-      appendStepLine(card, `step ${event.step} -> ${event.call.name}`, event.call.args || "(no args)", "info");
+      appendStepLine(card, iconForTool(event.call.name), `STEP ${event.step} -> ${event.call.name}`, event.call.args || "(no args)", "info");
       break;
     }
     case "tool_finished": {
       const card = ensureTurnCard(event.op_id);
-      appendStepLine(card, `step ${event.step} <- ${event.result.is_error ? "err" : "ok"}`, event.result.output, event.result.is_error ? "err" : "ok");
+      appendStepLine(card, event.result.is_error ? "cross" : "check", `STEP ${event.step} <- ${event.result.is_error ? "ERR" : "OK"}`, event.result.output, event.result.is_error ? "err" : "ok");
       break;
     }
     case "turn_completed": {
       activeTurnCount = Math.max(0, activeTurnCount - 1);
       updateSubmitState();
       const card = ensureTurnCard(event.op_id);
-      card.statusEl.textContent = `${event.steps} step${event.steps === 1 ? "" : "s"} · ${event.stop_reason}`;
+      card.statusEl.textContent = `${event.steps} STEP${event.steps === 1 ? "" : "S"} · ${event.stop_reason.toUpperCase()}`;
       card.replyEl.textContent = event.reply || `(stopped: ${event.stop_reason})`;
       scrollToBottom();
       break;
@@ -570,7 +788,7 @@ function handleEvent(event) {
       updateSubmitState();
       if (event.op_id) {
         const card = ensureTurnCard(event.op_id);
-        card.statusEl.textContent = `error: ${event.code}`;
+        card.statusEl.textContent = `ERROR: ${event.code.toUpperCase()}`;
         card.replyEl.classList.add("reply-error");
         card.replyEl.textContent = event.message;
       } else {

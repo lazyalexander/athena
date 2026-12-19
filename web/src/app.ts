@@ -1,3 +1,4 @@
+import { type PixelIconName, createPixelIcon, iconForTool } from "./icons.ts";
 import {
   type ApprovalDecision,
   type Message,
@@ -94,6 +95,7 @@ const approvals = new Map<string, ApprovalBox>();
 const pendingPrompts = new Map<string, string>();
 
 clientBadge.textContent = clientId;
+hydrateStaticIcons();
 
 function requireEl<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -103,14 +105,24 @@ function requireEl<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
+function hydrateStaticIcons(): void {
+  for (const slot of document.querySelectorAll<HTMLElement>("[data-icon]")) {
+    const name = slot.dataset.icon as PixelIconName | undefined;
+    const size = Number(slot.dataset.iconSize ?? "16");
+    if (name) {
+      slot.replaceChildren(createPixelIcon(name, size));
+    }
+  }
+}
+
 function setConnected(connected: boolean): void {
   if (lockedByOther) {
     statusDot.dataset.state = "locked";
-    statusText.textContent = "Locked";
+    statusText.textContent = "LOCKED";
     return;
   }
   statusDot.dataset.state = connected ? "online" : "offline";
-  statusText.textContent = connected ? "Connected" : "Reconnecting...";
+  statusText.textContent = connected ? "ONLINE" : "SYNC...";
 }
 
 function renderPermissionButtons(): void {
@@ -126,9 +138,9 @@ function updateLockUi(): void {
   const isLocked = lockedByOther !== null;
   lockBanner.hidden = !isLocked;
   if (isLocked) {
-    lockReason.textContent = `Session [${activeSessionId}] is currently owned by ${lockedByOther}. Only one active client and one worker thread may drive a session at a time.`;
+    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Only one client and one thread may operate this session.`;
     statusDot.dataset.state = "locked";
-    statusText.textContent = "Locked";
+    statusText.textContent = "LOCKED";
   }
   inputEl.disabled = isLocked;
   resetBtn.disabled = isLocked;
@@ -146,7 +158,10 @@ function renderTools(tools: ToolSpec[]): void {
     const badge = document.createElement("span");
     badge.className = `tool-badge${tool.risk === "sensitive" ? " tool-sensitive" : ""}`;
     badge.title = `${tool.description} (${tool.risk})`;
-    badge.textContent = tool.risk === "sensitive" ? `${tool.name} *` : tool.name;
+    badge.append(createPixelIcon(iconForTool(tool.name), 13));
+    const label = document.createElement("span");
+    label.textContent = tool.name;
+    badge.append(label);
     toolsBar.appendChild(badge);
   }
 }
@@ -156,8 +171,11 @@ function renderSidebar(): void {
   if (activeSession) {
     activeWorkspaceId = activeSession.workspace_id;
     currentPermissionMode = activeSession.permission_mode;
-    sessionMeta.textContent = `${activeSession.title} (${activeSession.id})`;
-    threadMeta.textContent = `thread: ${activeSession.thread_name}`;
+    sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
+    threadMeta.replaceChildren(
+      createPixelIcon("thread", 12),
+      document.createTextNode(activeSession.thread_name)
+    );
     renderPermissionButtons();
   }
 
@@ -174,15 +192,19 @@ function renderSidebar(): void {
     btn.className = `nav-item${ws.id === activeWorkspaceId ? " is-active" : ""}`;
     btn.title = ws.path;
 
+    const head = document.createElement("div");
+    head.className = "nav-head";
+    head.append(createPixelIcon("folder", 14));
     const title = document.createElement("span");
     title.className = "nav-title";
     title.textContent = ws.name;
+    head.append(title);
 
     const sub = document.createElement("span");
     sub.className = "nav-sub";
     sub.textContent = ws.path;
 
-    btn.append(title, sub);
+    btn.append(head, sub);
     btn.addEventListener("click", () => {
       activeWorkspaceId = ws.id;
       const firstSess = sessions.find((s) => s.workspace_id === ws.id);
@@ -205,23 +227,27 @@ function renderSidebar(): void {
     const top = document.createElement("div");
     top.className = "session-row";
 
+    const head = document.createElement("div");
+    head.className = "nav-head";
+    head.append(createPixelIcon("chat", 14));
     const title = document.createElement("span");
     title.className = "nav-title";
     title.textContent = sess.title;
+    head.append(title);
 
     const pill = document.createElement("span");
     if (sess.locked_by === clientId) {
       pill.className = "lock-pill lock-mine";
-      pill.textContent = "Mine";
+      pill.append(createPixelIcon("unlock", 11), document.createTextNode("MINE"));
     } else if (sess.locked_by) {
       pill.className = "lock-pill lock-busy";
-      pill.textContent = "Locked";
+      pill.append(createPixelIcon("lock", 11), document.createTextNode("LOCKED"));
     } else {
       pill.className = "lock-pill lock-free";
-      pill.textContent = "Free";
+      pill.append(createPixelIcon("unlock", 11), document.createTextNode("FREE"));
     }
 
-    top.append(title, pill);
+    top.append(head, pill);
 
     const sub = document.createElement("span");
     sub.className = "nav-sub";
@@ -263,7 +289,7 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   userRow.className = "turn-user";
   const userTag = document.createElement("span");
   userTag.className = "role-tag";
-  userTag.textContent = "YOU";
+  userTag.append(createPixelIcon("user", 13), document.createTextNode("YOU"));
   const userPrompt = document.createElement("p");
   userPrompt.className = "user-text";
   userPrompt.textContent = initialPrompt ?? pendingPrompts.get(opId) ?? "(prompt)";
@@ -278,10 +304,10 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   assistantHeader.className = "assistant-header";
   const assistantTag = document.createElement("span");
   assistantTag.className = "role-tag role-agent";
-  assistantTag.textContent = "ATHENA";
+  assistantTag.append(createPixelIcon("owl", 13), document.createTextNode("ATHENA"));
   const statusEl = document.createElement("span");
   statusEl.className = "turn-status";
-  statusEl.textContent = "running";
+  statusEl.textContent = "RUNNING";
   assistantHeader.append(assistantTag, statusEl);
 
   const replyEl = document.createElement("div");
@@ -297,13 +323,19 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   return card;
 }
 
-function appendStepLine(card: TurnCard, label: string, body: string, kind: "info" | "ok" | "err"): void {
+function appendStepLine(
+  card: TurnCard,
+  iconName: PixelIconName,
+  label: string,
+  body: string,
+  kind: "info" | "ok" | "err"
+): void {
   const line = document.createElement("div");
   line.className = `step-line step-${kind}`;
 
   const badge = document.createElement("span");
   badge.className = "step-label";
-  badge.textContent = label;
+  badge.append(createPixelIcon(iconName, 13), document.createTextNode(label));
 
   const code = document.createElement("code");
   code.textContent = body;
@@ -326,12 +358,17 @@ function appendApprovalCard(
 
   const header = document.createElement("div");
   header.className = "approval-head";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "approval-title";
+  titleWrap.append(createPixelIcon("shield", 15));
   const title = document.createElement("strong");
-  title.textContent = `Approval required (step ${step}): ${toolName}`;
+  title.textContent = `STEP ${step} · PERMISSION REQUIRED: ${toolName}`;
+  titleWrap.append(title);
+
   const badgeEl = document.createElement("span");
   badgeEl.className = "approval-badge approval-pending";
-  badgeEl.textContent = "pending";
-  header.append(title, badgeEl);
+  badgeEl.textContent = "PENDING";
+  header.append(titleWrap, badgeEl);
 
   const reasonEl = document.createElement("div");
   reasonEl.className = "approval-reason";
@@ -347,21 +384,21 @@ function appendApprovalCard(
   const allowBtn = document.createElement("button");
   allowBtn.type = "button";
   allowBtn.className = "btn-allow";
-  allowBtn.textContent = "Allow";
+  allowBtn.append(createPixelIcon("check", 13), document.createTextNode("ALLOW"));
 
   const denyBtn = document.createElement("button");
   denyBtn.type = "button";
   denyBtn.className = "btn-deny";
-  denyBtn.textContent = "Deny";
+  denyBtn.append(createPixelIcon("cross", 13), document.createTextNode("DENY"));
 
   const sendDecision = async (decision: ApprovalDecision) => {
     allowBtn.disabled = true;
     denyBtn.disabled = true;
-    badgeEl.textContent = "submitting...";
+    badgeEl.textContent = "SENDING...";
     try {
       await resolveApproval(activeSessionId, clientId, approvalId, decision);
     } catch (err) {
-      badgeEl.textContent = err instanceof Error ? err.message : "failed";
+      badgeEl.textContent = err instanceof Error ? err.message : "FAILED";
       allowBtn.disabled = false;
       denyBtn.disabled = false;
     }
@@ -392,12 +429,13 @@ function renderHistorySnapshot(messages: Message[]): void {
     if (msg.role === "user") {
       histIdx += 1;
       currentCard = ensureTurnCard(`hist_${histIdx}`, msg.content);
-      currentCard.statusEl.textContent = "restored";
+      currentCard.statusEl.textContent = "RESTORED";
     } else if (msg.role === "assistant" && currentCard) {
       for (const call of msg.tool_calls) {
         appendStepLine(
           currentCard,
-          `tool -> ${call.name}`,
+          iconForTool(call.name),
+          `${call.name}`,
           call.args || "(no args)",
           "info"
         );
@@ -408,7 +446,8 @@ function renderHistorySnapshot(messages: Message[]): void {
     } else if (msg.role === "tool" && currentCard) {
       appendStepLine(
         currentCard,
-        `tool <- ${msg.tool_name ?? "result"}`,
+        "check",
+        `${msg.tool_name ?? "result"}`,
         msg.content,
         "ok"
       );
@@ -467,12 +506,12 @@ function handleEvent(event: ProtocolEvent): void {
     }
     case "step_started": {
       const card = ensureTurnCard(event.op_id);
-      card.statusEl.textContent = `step ${event.step}`;
+      card.statusEl.textContent = `STEP ${event.step}`;
       break;
     }
     case "approval_required": {
       const card = ensureTurnCard(event.op_id);
-      card.statusEl.textContent = `step ${event.step} · waiting for approval`;
+      card.statusEl.textContent = `STEP ${event.step} · AWAITING APPROVAL`;
       appendApprovalCard(
         card,
         event.approval_id,
@@ -489,7 +528,7 @@ function handleEvent(event: ProtocolEvent): void {
         box.allowBtn.disabled = true;
         box.denyBtn.disabled = true;
         box.badgeEl.className = `approval-badge approval-${event.decision}`;
-        box.badgeEl.textContent = event.decision === "allow" ? "allowed" : "denied";
+        box.badgeEl.textContent = event.decision === "allow" ? "ALLOWED" : "DENIED";
       }
       break;
     }
@@ -497,7 +536,8 @@ function handleEvent(event: ProtocolEvent): void {
       const card = ensureTurnCard(event.op_id);
       appendStepLine(
         card,
-        `step ${event.step} -> ${event.call.name}`,
+        iconForTool(event.call.name),
+        `STEP ${event.step} -> ${event.call.name}`,
         event.call.args || "(no args)",
         "info"
       );
@@ -507,7 +547,8 @@ function handleEvent(event: ProtocolEvent): void {
       const card = ensureTurnCard(event.op_id);
       appendStepLine(
         card,
-        `step ${event.step} <- ${event.result.is_error ? "err" : "ok"}`,
+        event.result.is_error ? "cross" : "check",
+        `STEP ${event.step} <- ${event.result.is_error ? "ERR" : "OK"}`,
         event.result.output,
         event.result.is_error ? "err" : "ok"
       );
@@ -517,7 +558,7 @@ function handleEvent(event: ProtocolEvent): void {
       activeTurnCount = Math.max(0, activeTurnCount - 1);
       updateSubmitState();
       const card = ensureTurnCard(event.op_id);
-      card.statusEl.textContent = `${event.steps} step${event.steps === 1 ? "" : "s"} · ${event.stop_reason}`;
+      card.statusEl.textContent = `${event.steps} STEP${event.steps === 1 ? "" : "S"} · ${event.stop_reason.toUpperCase()}`;
       card.replyEl.textContent = event.reply || `(stopped: ${event.stop_reason})`;
       scrollToBottom();
       break;
@@ -531,7 +572,7 @@ function handleEvent(event: ProtocolEvent): void {
       updateSubmitState();
       if (event.op_id) {
         const card = ensureTurnCard(event.op_id);
-        card.statusEl.textContent = `error: ${event.code}`;
+        card.statusEl.textContent = `ERROR: ${event.code.toUpperCase()}`;
         card.replyEl.classList.add("reply-error");
         card.replyEl.textContent = event.message;
       } else {
