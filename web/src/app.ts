@@ -304,7 +304,7 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   assistantHeader.className = "assistant-header";
   const assistantTag = document.createElement("span");
   assistantTag.className = "role-tag role-agent";
-  assistantTag.append(createPixelIcon("owl", 13), document.createTextNode("ATHENA"));
+  assistantTag.append(createPixelIcon("athena", 13), document.createTextNode("ATHENA"));
   const statusEl = document.createElement("span");
   statusEl.className = "turn-status";
   statusEl.textContent = "RUNNING";

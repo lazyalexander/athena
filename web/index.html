@@ -3,14 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Athena · Pixel Agent</title>
+    <title>Athena · Personal Agent</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div class="layout">
       <aside class="sidebar">
         <div class="sidebar-brand">
-          <span class="brand-mark" data-icon="owl" data-icon-size="24"></span>
+          <span class="brand-mark" data-icon="athena" data-icon-size="24"></span>
           <div class="brand-copy">
             <h1>ATHENA</h1>
             <span id="client-badge" class="client-id">tab</span>
@@ -44,46 +44,49 @@
       </aside>
 
       <div class="main-shell">
-        <header class="topbar">
-          <div class="topbar-info">
-            <div class="topbar-title-row">
+        <header class="header-stack">
+          <div class="topbar">
+            <div class="topbar-info">
               <strong id="session-meta">Main Session [sess-1]</strong>
               <span id="thread-meta" class="thread-pill">athena-sess-1</span>
             </div>
-            <p id="workspace-path" class="workspace-path">loading workspace...</p>
+
+            <div class="topbar-actions">
+              <div class="perm-switch" role="group" aria-label="Permission mode">
+                <button type="button" class="perm-btn" data-perm="never">
+                  <span data-icon="bolt" data-icon-size="12"></span>
+                  <span>NEVER</span>
+                </button>
+                <button type="button" class="perm-btn" data-perm="when_necessary">
+                  <span data-icon="shield" data-icon-size="12"></span>
+                  <span>NEEDED</span>
+                </button>
+                <button type="button" class="perm-btn" data-perm="always">
+                  <span data-icon="guard" data-icon-size="12"></span>
+                  <span>ALWAYS</span>
+                </button>
+              </div>
+              <div class="conn-pill">
+                <span id="status-dot" class="status-dot" data-state="offline"></span>
+                <span id="status-text">SYNC</span>
+              </div>
+              <button id="reset-btn" class="btn-secondary" type="button">
+                <span data-icon="reset" data-icon-size="13"></span>
+                <span>RESET</span>
+              </button>
+            </div>
           </div>
 
-          <div class="topbar-actions">
-            <div class="perm-switch" role="group" aria-label="Permission mode">
-              <button type="button" class="perm-btn" data-perm="never">
-                <span data-icon="bolt" data-icon-size="12"></span>
-                <span>NEVER</span>
-              </button>
-              <button type="button" class="perm-btn" data-perm="when_necessary">
-                <span data-icon="shield" data-icon-size="12"></span>
-                <span>NEEDED</span>
-              </button>
-              <button type="button" class="perm-btn" data-perm="always">
-                <span data-icon="guard" data-icon-size="12"></span>
-                <span>ALWAYS</span>
-              </button>
-            </div>
+          <div class="subbar">
+            <p id="workspace-path" class="workspace-path">loading workspace...</p>
             <div id="tools-bar" class="tools-bar" aria-label="Registered tools"></div>
-            <div class="conn-pill">
-              <span id="status-dot" class="status-dot" data-state="offline"></span>
-              <span id="status-text">SYNC...</span>
-            </div>
-            <button id="reset-btn" class="btn-secondary" type="button">
-              <span data-icon="reset" data-icon-size="13"></span>
-              <span>RESET</span>
-            </button>
           </div>
         </header>
 
         <div id="lock-banner" class="lock-banner" hidden>
           <div class="lock-banner-copy">
             <div class="lock-banner-title">
-              <span data-icon="lock" data-icon-size="16"></span>
+              <span data-icon="lock" data-icon-size="15"></span>
               <strong>SESSION LOCKED</strong>
             </div>
             <p id="lock-reason">This session is active in another tab or terminal.</p>
@@ -96,29 +99,12 @@
 
         <main id="timeline" class="timeline">
           <section id="empty-state" class="empty-state">
-            <div class="empty-emblem" data-icon="owl" data-icon-size="40"></div>
-            <div class="empty-badge">1 SESSION · 1 THREAD · GOLD GUARD</div>
-            <h2>ATHENA PIXEL WORKBENCH</h2>
-            <p>
-              White-canvas &amp; gold-framed personal agent. Pick <strong>NEVER</strong>, <strong>NEEDED</strong>, or <strong>ALWAYS</strong> above and test a tool below.
-            </p>
+            <div class="empty-sigil" data-icon="athena" data-icon-size="44"></div>
+            <h2>Athena</h2>
             <div class="demo-chips">
-              <button type="button" class="chip" data-demo="ls">
-                <span data-icon="folder" data-icon-size="13"></span>
-                <span>ls</span>
-              </button>
-              <button type="button" class="chip" data-demo="read Cargo.toml">
-                <span data-icon="file" data-icon-size="13"></span>
-                <span>read Cargo.toml</span>
-              </button>
-              <button type="button" class="chip chip-gold" data-demo="write .athena-note.txt hello from pixel athena">
-                <span data-icon="quill" data-icon-size="13"></span>
-                <span>write .athena-note.txt</span>
-              </button>
-              <button type="button" class="chip" data-demo="time">
-                <span data-icon="clock" data-icon-size="13"></span>
-                <span>time</span>
-              </button>
+              <button type="button" class="chip" data-demo="ls">ls</button>
+              <button type="button" class="chip" data-demo="read Cargo.toml">read Cargo.toml</button>
+              <button type="button" class="chip" data-demo="write .athena-note.txt hello from athena">write .athena-note.txt</button>
             </div>
           </section>
         </main>
@@ -127,7 +113,7 @@
           <textarea
             id="prompt-input"
             rows="2"
-            placeholder="Command Athena... (Enter to send, Shift+Enter newline)"
+            placeholder="Type a message or command... (Enter to send)"
           ></textarea>
           <button id="send-btn" class="btn-primary" type="submit">
             <span data-icon="send" data-icon-size="14"></span>
