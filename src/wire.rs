@@ -1,0 +1,343 @@
+use std::fmt::Write;
+
+use crate::protocol::Event;
+use crate::session::{SessionInfo, StateSnapshot, WorkspaceSnapshot};
+use crate::types::{Message, Role, StopReason, ToolCall, ToolResult, ToolSpec};
+
+/// Returns the stable protocol event name used for Web SSE and JSONL transports.
+pub fn event_type(event: &Event) -> &'static str {
+    match event {
+        Event::SessionReady { .. } => "session_ready",
+        Event::TurnStarted { .. } => "turn_started",
+        Event::StepStarted { .. } => "step_started",
+        Event::ModelOutput { .. } => "model_output",
+        Event::ToolStarted { .. } => "tool_started",
+        Event::ToolFinished { .. } => "tool_finished",
+        Event::TurnCompleted { .. } => "turn_completed",
+        Event::HistorySnapshot { .. } => "history_snapshot",
+        Event::ToolsList { .. } => "tools_list",
+        Event::SessionReset { .. } => "session_reset",
+        Event::Error { .. } => "error",
+        Event::ShutdownAck { .. } => "shutdown_ack",
+    }
+}
+
+/// Formats an `Event` as a Server-Sent Events (SSE) frame for Web frontends.
+pub fn format_sse(event: &Event) -> String {
+    format!(
+        "event: {}\ndata: {}\n\n",
+        event_type(event),
+        event_to_json(event)
+    )
+}
+
+/// Formats a named raw JSON payload as an SSE frame.
+pub fn format_raw_sse(event_name: &str, json_payload: &str) -> String {
+    format!("event: {event_name}\ndata: {json_payload}\n\n")
+}
+
+/// Serializes `StateSnapshot` (workspaces + sessions + lock status) to JSON.
+pub fn state_to_json(state: &StateSnapshot) -> String {
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    push_kv_str(&mut out, "type", "state_snapshot");
+    out.push(',');
+    push_key(&mut out, "workspaces");
+    push_array(&mut out, &state.workspaces, push_workspace_snapshot);
+    out.push(',');
+    push_key(&mut out, "sessions");
+    push_array(&mut out, &state.sessions, push_session_info);
+    out.push('}');
+    out
+}
+
+pub fn workspace_to_json(ws: &WorkspaceSnapshot) -> String {
+    let mut out = String::with_capacity(128);
+    push_workspace_snapshot(&mut out, ws);
+    out
+}
+
+pub fn session_to_json(info: &SessionInfo) -> String {
+    let mut out = String::with_capacity(192);
+    push_session_info(&mut out, info);
+    out
+}
+
+pub fn session_locked_json(session_id: &str, locked_by: &str) -> String {
+    let mut out = String::with_capacity(128);
+    out.push('{');
+    push_kv_str(&mut out, "type", "session_locked");
+    out.push(',');
+    push_kv_str(&mut out, "session_id", session_id);
+    out.push(',');
+    push_kv_str(&mut out, "locked_by", locked_by);
+    out.push('}');
+    out
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    push_json_str(&mut out, s);
+    out
+}
+
+/// Serializes an `Event` into valid single-line JSON (suitable for SSE, WebSocket, or JSONL RPC).
+pub fn event_to_json(event: &Event) -> String {
+    let mut out = String::with_capacity(128);
+    out.push('{');
+    push_kv_str(&mut out, "type", event_type(event));
+
+    match event {
+        Event::SessionReady { session_id, tools } => {
+            out.push(',');
+            push_kv_str(&mut out, "session_id", session_id);
+            out.push(',');
+            push_key(&mut out, "tools");
+            push_array(&mut out, tools, push_tool_spec);
+        }
+        Event::TurnStarted { op_id } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+        }
+        Event::StepStarted { op_id, step } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+        }
+        Event::ModelOutput {
+            op_id,
+            step,
+            text,
+            tool_call_count,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+            out.push(',');
+            push_kv_str(&mut out, "text", text);
+            out.push(',');
+            push_kv_usize(&mut out, "tool_call_count", *tool_call_count);
+        }
+        Event::ToolStarted { op_id, step, call } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+            out.push(',');
+            push_key(&mut out, "call");
+            push_tool_call(&mut out, call);
+        }
+        Event::ToolFinished {
+            op_id,
+            step,
+            result,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+            out.push(',');
+            push_key(&mut out, "result");
+            push_tool_result(&mut out, result);
+        }
+        Event::TurnCompleted {
+            op_id,
+            reply,
+            steps,
+            stop_reason,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(&mut out, "reply", reply);
+            out.push(',');
+            push_kv_usize(&mut out, "steps", *steps);
+            out.push(',');
+            push_kv_str(&mut out, "stop_reason", stop_reason_str(*stop_reason));
+        }
+        Event::HistorySnapshot { op_id, messages } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_key(&mut out, "messages");
+            push_array(&mut out, messages, push_message);
+        }
+        Event::ToolsList { op_id, tools } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_key(&mut out, "tools");
+            push_array(&mut out, tools, push_tool_spec);
+        }
+        Event::SessionReset { op_id } | Event::ShutdownAck { op_id } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+        }
+        Event::Error {
+            op_id,
+            code,
+            message,
+        } => {
+            out.push(',');
+            push_key(&mut out, "op_id");
+            match op_id {
+                Some(id) => push_json_str(&mut out, id),
+                None => out.push_str("null"),
+            }
+            out.push(',');
+            push_kv_str(&mut out, "code", code.as_str());
+            out.push(',');
+            push_kv_str(&mut out, "message", message);
+        }
+    }
+
+    out.push('}');
+    out
+}
+
+fn push_workspace_snapshot(out: &mut String, ws: &WorkspaceSnapshot) {
+    out.push('{');
+    push_kv_str(out, "id", &ws.id);
+    out.push(',');
+    push_kv_str(out, "name", &ws.name);
+    out.push(',');
+    push_kv_str(out, "path", &ws.path);
+    out.push('}');
+}
+
+fn push_session_info(out: &mut String, info: &SessionInfo) {
+    out.push('{');
+    push_kv_str(out, "id", &info.id);
+    out.push(',');
+    push_kv_str(out, "workspace_id", &info.workspace_id);
+    out.push(',');
+    push_kv_str(out, "title", &info.title);
+    out.push(',');
+    push_kv_str(out, "thread_name", &info.thread_name);
+    out.push(',');
+    push_key(out, "locked_by");
+    match &info.locked_by {
+        Some(holder) => push_json_str(out, holder),
+        None => out.push_str("null"),
+    }
+    out.push(',');
+    push_key(out, "tools");
+    push_array(out, &info.tools, push_tool_spec);
+    out.push('}');
+}
+
+fn stop_reason_str(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::FinalAnswer => "final_answer",
+        StopReason::MaxStepsReached => "max_steps_reached",
+    }
+}
+
+fn role_str(role: &Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn push_tool_spec(out: &mut String, spec: &ToolSpec) {
+    out.push('{');
+    push_kv_str(out, "name", &spec.name);
+    out.push(',');
+    push_kv_str(out, "description", &spec.description);
+    out.push('}');
+}
+
+fn push_tool_call(out: &mut String, call: &ToolCall) {
+    out.push('{');
+    push_kv_str(out, "id", &call.id);
+    out.push(',');
+    push_kv_str(out, "name", &call.name);
+    out.push(',');
+    push_kv_str(out, "args", &call.args);
+    out.push('}');
+}
+
+fn push_tool_result(out: &mut String, res: &ToolResult) {
+    out.push('{');
+    push_kv_str(out, "call_id", &res.call_id);
+    out.push(',');
+    push_kv_str(out, "name", &res.name);
+    out.push(',');
+    push_kv_str(out, "output", &res.output);
+    out.push(',');
+    push_kv_bool(out, "is_error", res.is_error);
+    out.push('}');
+}
+
+fn push_message(out: &mut String, msg: &Message) {
+    out.push('{');
+    push_kv_str(out, "role", role_str(&msg.role));
+    out.push(',');
+    push_kv_str(out, "content", &msg.content);
+    out.push(',');
+    push_key(out, "tool_calls");
+    push_array(out, &msg.tool_calls, push_tool_call);
+    if let Some(call_id) = &msg.tool_call_id {
+        out.push(',');
+        push_kv_str(out, "tool_call_id", call_id);
+    }
+    if let Some(tool_name) = &msg.tool_name {
+        out.push(',');
+        push_kv_str(out, "tool_name", tool_name);
+    }
+    out.push('}');
+}
+
+fn push_array<T>(out: &mut String, items: &[T], push_item: fn(&mut String, &T)) {
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_item(out, item);
+    }
+    out.push(']');
+}
+
+fn push_key(out: &mut String, key: &str) {
+    push_json_str(out, key);
+    out.push(':');
+}
+
+fn push_kv_str(out: &mut String, key: &str, val: &str) {
+    push_key(out, key);
+    push_json_str(out, val);
+}
+
+fn push_kv_usize(out: &mut String, key: &str, val: usize) {
+    push_key(out, key);
+    let _ = write!(out, "{val}");
+}
+
+fn push_kv_bool(out: &mut String, key: &str, val: bool) {
+    push_key(out, key);
+    out.push_str(if val { "true" } else { "false" });
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}

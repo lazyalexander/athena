@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Athena · Personal Agent</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="sidebar-brand">
+          <span class="brand-mark">A</span>
+          <div class="brand-copy">
+            <h1>Athena</h1>
+            <span id="client-badge" class="client-id">tab</span>
+          </div>
+        </div>
+
+        <section class="sidebar-section">
+          <div class="section-head">
+            <h2>Workspaces</h2>
+          </div>
+          <div id="workspace-list" class="nav-list"></div>
+          <form id="workspace-form" class="workspace-form">
+            <input
+              id="workspace-input"
+              type="text"
+              placeholder="/path/to/folder"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn-mini">Open</button>
+          </form>
+          <p id="workspace-error" class="form-error" hidden></p>
+        </section>
+
+        <section class="sidebar-section sidebar-sessions">
+          <div class="section-head">
+            <h2>Sessions</h2>
+            <button id="new-session-btn" type="button" class="btn-mini">+ New</button>
+          </div>
+          <div id="session-list" class="nav-list"></div>
+        </section>
+      </aside>
+
+      <div class="main-shell">
+        <header class="topbar">
+          <div class="topbar-info">
+            <div class="topbar-title-row">
+              <strong id="session-meta">Main Session (sess-1)</strong>
+              <span id="thread-meta" class="thread-pill">thread: athena-sess-1</span>
+            </div>
+            <p id="workspace-path" class="workspace-path">loading workspace...</p>
+          </div>
+
+          <div class="topbar-actions">
+            <div id="tools-bar" class="tools-bar" aria-label="Registered tools"></div>
+            <div class="conn-pill">
+              <span id="status-dot" class="status-dot" data-state="offline"></span>
+              <span id="status-text">Connecting...</span>
+            </div>
+            <button id="reset-btn" class="btn-secondary" type="button">Reset</button>
+          </div>
+        </header>
+
+        <div id="lock-banner" class="lock-banner" hidden>
+          <div class="lock-banner-copy">
+            <strong>Session Locked</strong>
+            <p id="lock-reason">This session is active in another tab or terminal.</p>
+          </div>
+          <div class="lock-banner-actions">
+            <button id="lock-retry-btn" class="btn-secondary" type="button">Retry Lock</button>
+            <button id="lock-new-session-btn" class="btn-primary" type="button">+ New Session</button>
+          </div>
+        </div>
+
+        <main id="timeline" class="timeline">
+          <section id="empty-state" class="empty-state">
+            <div class="empty-badge">1 Session · 1 Thread · Workspace Scoped</div>
+            <h2>Ready inside your workspace</h2>
+            <p>
+              Each workspace maps to a local folder, and each session runs on its own dedicated thread with an exclusive lock across tabs.
+            </p>
+            <div class="demo-chips">
+              <button type="button" class="chip" data-demo="ls">ls</button>
+              <button type="button" class="chip" data-demo="read Cargo.toml">read Cargo.toml</button>
+              <button type="button" class="chip" data-demo="echo hello athena">echo hello athena</button>
+              <button type="button" class="chip" data-demo="time">time</button>
+            </div>
+          </section>
+        </main>
+
+        <form id="prompt-form" class="composer">
+          <textarea
+            id="prompt-input"
+            rows="2"
+            placeholder="Ask Athena or try 'ls', 'read Cargo.toml'... (Enter to send)"
+          ></textarea>
+          <button id="send-btn" class="btn-primary" type="submit">Send</button>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

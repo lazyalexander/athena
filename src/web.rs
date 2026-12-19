@@ -1,0 +1,945 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::model::Model;
+use crate::protocol::{Event, Op};
+use crate::session::{
+    AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
+};
+use crate::wire::{
+    format_raw_sse, format_sse, json_escape, session_locked_json, session_to_json, state_to_json,
+    workspace_to_json,
+};
+
+const EMBEDDED_HTML: &str = include_str!("../web/index.html");
+const EMBEDDED_CSS: &str = include_str!("../web/styles.css");
+const EMBEDDED_JS: &str = include_str!("../web/dist/app.js");
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+trait SessionBackend: Send {
+    fn open_workspace(&mut self, path: &str) -> Result<WorkspaceSnapshot, SessionError>;
+    fn create_session(
+        &mut self,
+        workspace_id: &str,
+        title: Option<String>,
+    ) -> Result<SessionInfo, SessionError>;
+    fn acquire_lock(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<SessionInfo, SessionError>;
+    fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool;
+    fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
+    fn snapshot(&self) -> StateSnapshot;
+    fn session_info(&self, session_id: &str) -> Option<SessionInfo>;
+}
+
+impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
+    fn open_workspace(&mut self, path: &str) -> Result<WorkspaceSnapshot, SessionError> {
+        SessionManager::open_workspace(self, path)
+    }
+
+    fn create_session(
+        &mut self,
+        workspace_id: &str,
+        title: Option<String>,
+    ) -> Result<SessionInfo, SessionError> {
+        SessionManager::create_session(self, workspace_id, title)
+    }
+
+    fn acquire_lock(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<SessionInfo, SessionError> {
+        SessionManager::acquire_lock(self, session_id, client_id)
+    }
+
+    fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool {
+        SessionManager::release_lock(self, session_id, client_id)
+    }
+
+    fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
+        SessionManager::dispatch(self, session_id, client_id, op)
+    }
+
+    fn snapshot(&self) -> StateSnapshot {
+        SessionManager::snapshot(self)
+    }
+
+    fn session_info(&self, session_id: &str) -> Option<SessionInfo> {
+        SessionManager::session_info(self, session_id)
+    }
+}
+
+struct SseSubscriber {
+    session_id: String,
+    client_id: String,
+    holds_lock: bool,
+    stream: TcpStream,
+}
+
+struct SharedState {
+    manager: Mutex<Box<dyn SessionBackend>>,
+    subscribers: Mutex<Vec<SseSubscriber>>,
+    next_op_id: AtomicUsize,
+    next_client_id: AtomicUsize,
+    shutting_down: AtomicBool,
+}
+
+impl SharedState {
+    fn next_op_id(&self) -> String {
+        let id = self.next_op_id.fetch_add(1, Ordering::Relaxed);
+        format!("web_{id}")
+    }
+
+    fn next_client_id(&self) -> String {
+        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        format!("client_{id}")
+    }
+
+    fn broadcast_state(&self) {
+        let snap = match self.manager.lock() {
+            Ok(mgr) => mgr.snapshot(),
+            Err(_) => return,
+        };
+        let frame = format_raw_sse("state_snapshot", &state_to_json(&snap));
+        self.write_to_all(&frame);
+    }
+
+    fn write_to_session(&self, session_id: &str, frame: &str) {
+        let released = {
+            let Ok(mut subs) = self.subscribers.lock() else {
+                return;
+            };
+            let mut dropped_holders = Vec::new();
+            subs.retain_mut(|sub| {
+                if sub.session_id != session_id || !sub.holds_lock {
+                    return true;
+                }
+                let ok =
+                    sub.stream.write_all(frame.as_bytes()).is_ok() && sub.stream.flush().is_ok();
+                if !ok && sub.holds_lock {
+                    dropped_holders.push((sub.session_id.clone(), sub.client_id.clone()));
+                }
+                ok
+            });
+            dropped_holders
+        };
+        self.release_dropped(released);
+    }
+
+    fn write_to_all(&self, frame: &str) {
+        let released = {
+            let Ok(mut subs) = self.subscribers.lock() else {
+                return;
+            };
+            let mut dropped_holders = Vec::new();
+            subs.retain_mut(|sub| {
+                let ok =
+                    sub.stream.write_all(frame.as_bytes()).is_ok() && sub.stream.flush().is_ok();
+                if !ok && sub.holds_lock {
+                    dropped_holders.push((sub.session_id.clone(), sub.client_id.clone()));
+                }
+                ok
+            });
+            dropped_holders
+        };
+        self.release_dropped(released);
+    }
+
+    fn release_dropped(&self, dropped: Vec<(String, String)>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut any_released = false;
+        if let Ok(mut mgr) = self.manager.lock() {
+            for (sid, cid) in dropped {
+                if mgr.release_lock(&sid, &cid) {
+                    any_released = true;
+                }
+            }
+        }
+        if any_released {
+            let snap = match self.manager.lock() {
+                Ok(mgr) => mgr.snapshot(),
+                Err(_) => return,
+            };
+            let frame = format_raw_sse("state_snapshot", &state_to_json(&snap));
+            if let Ok(mut subs) = self.subscribers.lock() {
+                subs.retain_mut(|sub| {
+                    sub.stream.write_all(frame.as_bytes()).is_ok() && sub.stream.flush().is_ok()
+                });
+            }
+        }
+    }
+}
+
+/// Minimal HTTP/1.1 + SSE Web server backed by `SessionManager` (1 thread per session + exclusive lock).
+pub struct WebServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+    state: Arc<SharedState>,
+}
+
+impl WebServer {
+    pub fn bind_workspace<M: Model + Send + 'static>(
+        initial_workspace: &Path,
+        factory: AgentFactory<M>,
+        addr: &str,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        let bound_addr = listener.local_addr()?;
+
+        let (event_tx, event_rx) = mpsc::channel();
+
+        let mut manager = SessionManager::new(factory, event_tx);
+        let ws = manager
+            .open_workspace(initial_workspace)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        manager
+            .create_session(&ws.id, Some("Main Session".to_string()))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+        let state = Arc::new(SharedState {
+            manager: Mutex::new(Box::new(manager)),
+            subscribers: Mutex::new(Vec::new()),
+            next_op_id: AtomicUsize::new(1),
+            next_client_id: AtomicUsize::new(1),
+            shutting_down: AtomicBool::new(false),
+        });
+
+        let broadcaster_state = Arc::clone(&state);
+        thread::spawn(move || {
+            while let Ok((session_id, event)) = event_rx.recv() {
+                let frame = format_sse(&event);
+                broadcaster_state.write_to_session(&session_id, &frame);
+            }
+        });
+
+        let ping_state = Arc::clone(&state);
+        thread::spawn(move || {
+            while !ping_state.shutting_down.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(2));
+                if ping_state.shutting_down.load(Ordering::Relaxed) {
+                    break;
+                }
+                ping_state.write_to_all(": ping\n\n");
+            }
+        });
+
+        Ok(Self {
+            listener,
+            addr: bound_addr,
+            state,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn serve(&self) -> io::Result<()> {
+        for incoming in self.listener.incoming() {
+            if self.state.shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            let stream = match incoming {
+                Ok(s) => s,
+                Err(err) => {
+                    if self.state.shutting_down.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    return Err(err);
+                }
+            };
+            let state = Arc::clone(&self.state);
+            thread::spawn(move || {
+                let _ = handle_connection(stream, &state);
+            });
+        }
+        Ok(())
+    }
+
+    pub fn shutdown_handle(&self) -> WebShutdownHandle {
+        WebShutdownHandle {
+            addr: self.addr,
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+pub struct WebShutdownHandle {
+    addr: SocketAddr,
+    state: Arc<SharedState>,
+}
+
+impl WebShutdownHandle {
+    pub fn shutdown(&self) {
+        self.state.shutting_down.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<()> {
+    let Some(req) = read_http_request(&mut stream)? else {
+        return Ok(());
+    };
+
+    let (path, query) = match req.path.split_once('?') {
+        Some((p, q)) => (p, parse_query(q)),
+        None => (req.path.as_str(), HashMap::new()),
+    };
+
+    match (req.method.as_str(), path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let html = load_asset("web/index.html", EMBEDDED_HTML);
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            )
+        }
+        ("GET", "/styles.css") => {
+            let css = load_asset("web/styles.css", EMBEDDED_CSS);
+            write_response(
+                &mut stream,
+                "200 OK",
+                "text/css; charset=utf-8",
+                css.as_bytes(),
+            )
+        }
+        ("GET", "/app.js") => {
+            let js = load_asset("web/dist/app.js", EMBEDDED_JS);
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                js.as_bytes(),
+            )
+        }
+        ("GET", "/state") => {
+            let snap = state.manager.lock().map(|m| m.snapshot()).ok();
+            match snap {
+                Some(s) => write_json(&mut stream, "200 OK", &state_to_json(&s)),
+                None => write_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    r#"{"ok":false,"error":"lock_poisoned"}"#,
+                ),
+            }
+        }
+        ("POST", "/workspaces") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let Some(folder) =
+                parse_json_string_field(&body_str, "path").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"workspace path is required"}"#,
+                );
+            };
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| state.next_client_id());
+
+            let result = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.open_workspace(&folder).and_then(|ws| {
+                    let existing_sess = mgr
+                        .snapshot()
+                        .sessions
+                        .into_iter()
+                        .find(|s| s.workspace_id == ws.id);
+                    let session = match existing_sess {
+                        Some(s) => s,
+                        None => mgr.create_session(&ws.id, None)?,
+                    };
+                    let _ = client_id;
+                    Ok((ws, session))
+                })
+            };
+
+            match result {
+                Ok((ws, sess)) => {
+                    state.broadcast_state();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &format!(
+                            r#"{{"ok":true,"workspace":{},"session":{}}}"#,
+                            workspace_to_json(&ws),
+                            session_to_json(&sess)
+                        ),
+                    )
+                }
+                Err(err) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_escape(&err.to_string())
+                    ),
+                ),
+            }
+        }
+        ("POST", "/sessions") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let workspace_id = parse_json_string_field(&body_str, "workspace_id")
+                .unwrap_or_else(|| "ws-1".to_string());
+            let title =
+                parse_json_string_field(&body_str, "title").filter(|s| !s.trim().is_empty());
+
+            let created = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.create_session(&workspace_id, title)
+            };
+
+            match created {
+                Ok(sess) => {
+                    state.broadcast_state();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &format!(r#"{{"ok":true,"session":{}}}"#, session_to_json(&sess)),
+                    )
+                }
+                Err(err) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_escape(&err.to_string())
+                    ),
+                ),
+            }
+        }
+        ("POST", "/sessions/attach") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| state.next_client_id());
+
+            let res = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.acquire_lock(&session_id, &client_id)
+            };
+
+            match res {
+                Ok(info) => {
+                    state.broadcast_state();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &format!(r#"{{"ok":true,"session":{}}}"#, session_to_json(&info)),
+                    )
+                }
+                Err(SessionError::Locked {
+                    session_id,
+                    locked_by,
+                }) => write_json(
+                    &mut stream,
+                    "423 Locked",
+                    &format!(
+                        r#"{{"ok":false,"error":"session_locked","session_id":{},"locked_by":{}}}"#,
+                        json_escape(&session_id),
+                        json_escape(&locked_by)
+                    ),
+                ),
+                Err(err) => write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_escape(&err.to_string())
+                    ),
+                ),
+            }
+        }
+        ("POST", "/sessions/release") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id").unwrap_or_default();
+
+            let released = if let Ok(mut mgr) = state.manager.lock() {
+                mgr.release_lock(&session_id, &client_id)
+            } else {
+                false
+            };
+
+            if released {
+                if let Ok(mut subs) = state.subscribers.lock() {
+                    subs.retain(|s| !(s.session_id == session_id && s.client_id == client_id));
+                }
+                state.broadcast_state();
+            }
+
+            write_json(
+                &mut stream,
+                "200 OK",
+                &format!(r#"{{"ok":true,"released":{released}}}"#),
+            )
+        }
+        ("GET", "/events") => {
+            let session_id = query
+                .get("session_id")
+                .cloned()
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = query
+                .get("client_id")
+                .cloned()
+                .unwrap_or_else(|| state.next_client_id());
+
+            let (lock_res, snap) = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                let lock_res = mgr.acquire_lock(&session_id, &client_id);
+                let snap = mgr.snapshot();
+                (lock_res, snap)
+            };
+
+            match lock_res {
+                Ok(info) => {
+                    stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
+                    )?;
+                    let ready = Event::SessionReady {
+                        session_id: info.id.clone(),
+                        tools: info.tools.clone(),
+                    };
+                    stream.write_all(format_sse(&ready).as_bytes())?;
+                    stream.write_all(
+                        format_raw_sse("state_snapshot", &state_to_json(&snap)).as_bytes(),
+                    )?;
+                    stream.flush()?;
+
+                    if let Ok(mut subs) = state.subscribers.lock() {
+                        subs.push(SseSubscriber {
+                            session_id,
+                            client_id,
+                            holds_lock: true,
+                            stream,
+                        });
+                    }
+                    state.broadcast_state();
+                    Ok(())
+                }
+                Err(SessionError::Locked {
+                    session_id: locked_sid,
+                    locked_by,
+                }) => {
+                    stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
+                    )?;
+                    stream.write_all(
+                        format_raw_sse(
+                            "session_locked",
+                            &session_locked_json(&locked_sid, &locked_by),
+                        )
+                        .as_bytes(),
+                    )?;
+                    stream.write_all(
+                        format_raw_sse("state_snapshot", &state_to_json(&snap)).as_bytes(),
+                    )?;
+                    stream.flush()?;
+
+                    if let Ok(mut subs) = state.subscribers.lock() {
+                        subs.push(SseSubscriber {
+                            session_id,
+                            client_id,
+                            holds_lock: false,
+                            stream,
+                        });
+                    }
+                    Ok(())
+                }
+                Err(err) => write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_escape(&err.to_string())
+                    ),
+                ),
+            }
+        }
+        ("POST", "/prompt") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let input = extract_prompt_input(&req.content_type, &body_str);
+            let Some(prompt) = input.filter(|s| !s.trim().is_empty()) else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"prompt input is required"}"#,
+                );
+            };
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::Prompt {
+                    id: op_id.clone(),
+                    input: prompt,
+                },
+                &op_id,
+            )
+        }
+        ("POST", "/reset") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::Reset { id: op_id.clone() },
+                &op_id,
+            )
+        }
+        ("GET", "/tools") => {
+            let session_id = query
+                .get("session_id")
+                .cloned()
+                .unwrap_or_else(|| "sess-1".to_string());
+            let info = state
+                .manager
+                .lock()
+                .ok()
+                .and_then(|m| m.session_info(&session_id));
+            match info {
+                Some(s) => write_json(&mut stream, "200 OK", &session_to_json(&s)),
+                None => write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    r#"{"ok":false,"error":"session_not_found"}"#,
+                ),
+            }
+        }
+        ("GET", "/history") => {
+            let session_id = query
+                .get("session_id")
+                .cloned()
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = query
+                .get("client_id")
+                .cloned()
+                .unwrap_or_else(|| "default_client".to_string());
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::GetHistory { id: op_id.clone() },
+                &op_id,
+            )
+        }
+        _ => write_json(
+            &mut stream,
+            "404 Not Found",
+            r#"{"ok":false,"error":"not_found"}"#,
+        ),
+    }
+}
+
+fn dispatch_web_op(
+    stream: &mut TcpStream,
+    state: &SharedState,
+    session_id: &str,
+    client_id: &str,
+    op: Op,
+    op_id: &str,
+) -> io::Result<()> {
+    let res = {
+        let Ok(mut mgr) = state.manager.lock() else {
+            return write_json(
+                stream,
+                "500 Internal Server Error",
+                r#"{"ok":false,"error":"lock_poisoned"}"#,
+            );
+        };
+        mgr.dispatch(session_id, client_id, op)
+    };
+
+    match res {
+        Ok(()) => write_json(
+            stream,
+            "200 OK",
+            &format!(r#"{{"ok":true,"op_id":"{op_id}"}}"#),
+        ),
+        Err(SessionError::Locked {
+            session_id,
+            locked_by,
+        }) => write_json(
+            stream,
+            "423 Locked",
+            &format!(
+                r#"{{"ok":false,"error":"session_locked","session_id":{},"locked_by":{}}}"#,
+                json_escape(&session_id),
+                json_escape(&locked_by)
+            ),
+        ),
+        Err(SessionError::SessionNotFound(_)) => write_json(
+            stream,
+            "404 Not Found",
+            r#"{"ok":false,"error":"session_not_found"}"#,
+        ),
+        Err(err) => write_json(
+            stream,
+            "503 Service Unavailable",
+            &format!(
+                r#"{{"ok":false,"error":{}}}"#,
+                json_escape(&err.to_string())
+            ),
+        ),
+    }
+}
+
+fn load_asset(rel_path: &str, fallback: &str) -> String {
+    let path = Path::new(rel_path);
+    if path.is_file()
+        && let Ok(content) = fs::read_to_string(path)
+    {
+        return content;
+    }
+    fallback.to_string()
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
+    write_response(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+    )
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let header_bytes = &buf[..header_end];
+    let header_str = String::from_utf8_lossy(header_bytes);
+    let mut lines = header_str.split("\r\n");
+
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+
+    let mut content_length = 0usize;
+    let mut content_type = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = v.trim().to_string();
+            }
+        }
+    }
+
+    if content_length > MAX_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request body too large",
+        ));
+    }
+
+    let body_start = header_end + 4;
+    let mut body = buf[body_start..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        content_type,
+        body,
+    }))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Extracts `input` from `{"input":"..."}` or falls back to plain text body.
+fn extract_prompt_input(content_type: &str, body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if content_type.contains("application/json") || trimmed.starts_with('{') {
+        return parse_json_string_field(trimmed, "input");
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_json_string_field(json: &str, field: &str) -> Option<String> {
+    let key_pattern = format!("\"{field}\"");
+    let key_idx = json.find(&key_pattern)?;
+    let after_key = json[key_idx + key_pattern.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let mut chars = after_colon.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
