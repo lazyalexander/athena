@@ -1,6 +1,11 @@
+export type PermissionMode = "never" | "when_necessary" | "always";
+export type ToolRisk = "read_only" | "sensitive";
+export type ApprovalDecision = "allow" | "deny";
+
 export interface ToolSpec {
   name: string;
   description: string;
+  risk: ToolRisk;
 }
 
 export interface ToolCall {
@@ -36,6 +41,7 @@ export interface SessionInfo {
   title: string;
   thread_name: string;
   locked_by: string | null;
+  permission_mode: PermissionMode;
   tools: ToolSpec[];
 }
 
@@ -48,7 +54,13 @@ export interface StateSnapshot {
 export type StopReason = "final_answer" | "max_steps_reached";
 
 export type ProtocolEvent =
-  | { type: "session_ready"; session_id: string; tools: ToolSpec[] }
+  | {
+      type: "session_ready";
+      session_id: string;
+      permission_mode: PermissionMode;
+      tools: ToolSpec[];
+    }
+  | { type: "permission_mode_changed"; op_id: string; mode: PermissionMode }
   | { type: "session_locked"; session_id: string; locked_by: string }
   | StateSnapshot
   | { type: "turn_started"; op_id: string }
@@ -59,6 +71,20 @@ export type ProtocolEvent =
       step: number;
       text: string;
       tool_call_count: number;
+    }
+  | {
+      type: "approval_required";
+      op_id: string;
+      approval_id: string;
+      step: number;
+      call: ToolCall;
+      reason: string;
+    }
+  | {
+      type: "approval_resolved";
+      op_id: string;
+      approval_id: string;
+      decision: ApprovalDecision;
     }
   | { type: "tool_started"; op_id: string; step: number; call: ToolCall }
   | { type: "tool_finished"; op_id: string; step: number; result: ToolResult }
@@ -82,11 +108,14 @@ export type ProtocolEvent =
 
 const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "session_ready",
+  "permission_mode_changed",
   "session_locked",
   "state_snapshot",
   "turn_started",
   "step_started",
   "model_output",
+  "approval_required",
+  "approval_resolved",
   "tool_started",
   "tool_finished",
   "turn_completed",
@@ -219,6 +248,42 @@ export async function releaseSession(
     body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
     keepalive: true,
   });
+}
+
+export async function setPermissionMode(
+  sessionId: string,
+  clientId: string,
+  mode: PermissionMode
+): Promise<void> {
+  const res = await fetch("/permissions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId, mode }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
+
+export async function resolveApproval(
+  sessionId: string,
+  clientId: string,
+  approvalId: string,
+  decision: ApprovalDecision
+): Promise<void> {
+  const res = await fetch("/approvals", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      approval_id: approvalId,
+      decision,
+    }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
 }
 
 export async function requestHistory(

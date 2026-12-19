@@ -9,8 +9,11 @@ use std::thread;
 
 use crate::agent::Agent;
 use crate::model::Model;
-use crate::protocol::{AgentSession, Event, Op, run_channel_session};
-use crate::types::ToolSpec;
+use crate::protocol::{
+    AgentSession, Event, Op, PendingApprovals, deny_all_pending, new_pending_approvals,
+    run_channel_session,
+};
+use crate::types::{ApprovalDecision, PermissionMode, ToolSpec};
 use crate::workspace::Workspace;
 
 /// Factory creating a fresh `Agent<M>` bound to a given `Workspace`.
@@ -30,6 +33,7 @@ pub struct SessionInfo {
     pub title: String,
     pub thread_name: String,
     pub locked_by: Option<String>,
+    pub permission_mode: PermissionMode,
     pub tools: Vec<ToolSpec>,
 }
 
@@ -44,6 +48,7 @@ pub enum SessionError {
     WorkspaceNotFound(String),
     InvalidWorkspace(String),
     SessionNotFound(String),
+    ApprovalNotFound(String),
     Locked {
         session_id: String,
         locked_by: String,
@@ -57,6 +62,7 @@ impl fmt::Display for SessionError {
             Self::WorkspaceNotFound(id) => write!(f, "workspace not found: {id}"),
             Self::InvalidWorkspace(msg) => write!(f, "invalid workspace: {msg}"),
             Self::SessionNotFound(id) => write!(f, "session not found: {id}"),
+            Self::ApprovalNotFound(id) => write!(f, "pending approval not found: {id}"),
             Self::Locked {
                 session_id,
                 locked_by,
@@ -150,12 +156,14 @@ struct SessionEntry {
     info: SessionInfo,
     workspace_root: PathBuf,
     op_tx: Sender<Op>,
+    pending_approvals: PendingApprovals,
     worker: Option<thread::JoinHandle<()>>,
     file_lock: Option<SessionFileLock>,
 }
 
 impl Drop for SessionEntry {
     fn drop(&mut self) {
+        deny_all_pending(&self.pending_approvals);
         self.file_lock.take();
         let _ = self.op_tx.send(Op::Shutdown {
             id: "session_drop".to_string(),
@@ -241,7 +249,13 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
         let agent = (self.factory)(&ws);
         let tools = agent.tool_specs();
-        let agent_session = AgentSession::new(session_id.clone(), agent);
+        let permission_mode = agent.permission_mode();
+        let pending_approvals = new_pending_approvals();
+        let agent_session = AgentSession::with_approvals(
+            session_id.clone(),
+            agent,
+            std::sync::Arc::clone(&pending_approvals),
+        );
 
         let (op_tx, op_rx) = mpsc::channel();
         let (local_ev_tx, local_ev_rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
@@ -267,6 +281,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             title,
             thread_name,
             locked_by: None,
+            permission_mode,
             tools,
         };
 
@@ -276,6 +291,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                 info: info.clone(),
                 workspace_root: ws.root,
                 op_tx,
+                pending_approvals,
                 worker: Some(worker),
                 file_lock: None,
             },
@@ -322,12 +338,13 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         Ok(entry.info.clone())
     }
 
-    /// Releases the exclusive lock if `client_id` currently owns it.
+    /// Releases the exclusive lock if `client_id` currently owns it, denying any hanging approvals.
     pub fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool {
         let Some(entry) = self.sessions.get_mut(session_id) else {
             return false;
         };
         if entry.info.locked_by.as_deref() == Some(client_id) {
+            deny_all_pending(&entry.pending_approvals);
             entry.info.locked_by = None;
             entry.file_lock.take();
             return true;
@@ -335,11 +352,12 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         false
     }
 
-    /// Releases every session lock held by `client_id` (e.g. when a Web tab disconnects).
+    /// Releases every session lock held by `client_id`.
     pub fn release_all_for_client(&mut self, client_id: &str) -> Vec<String> {
         let mut released = Vec::new();
         for (sid, entry) in &mut self.sessions {
             if entry.info.locked_by.as_deref() == Some(client_id) {
+                deny_all_pending(&entry.pending_approvals);
                 entry.info.locked_by = None;
                 entry.file_lock.take();
                 released.push(sid.clone());
@@ -355,7 +373,31 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         client_id: &str,
         op: Op,
     ) -> Result<(), SessionError> {
-        // Ensure the client owns the session lock (acquires automatically if unlocked).
+        self.acquire_lock(session_id, client_id)?;
+
+        let entry = self
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+
+        if let Op::SetPermissionMode { mode, .. } = &op {
+            entry.info.permission_mode = *mode;
+        }
+
+        entry
+            .op_tx
+            .send(op)
+            .map_err(|_| SessionError::ChannelClosed(session_id.to_string()))
+    }
+
+    /// Resolves a pending out-of-band tool approval request without blocking on the session's op queue.
+    pub fn resolve_approval(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), SessionError> {
         self.acquire_lock(session_id, client_id)?;
 
         let entry = self
@@ -363,9 +405,14 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             .get(session_id)
             .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
 
-        entry
-            .op_tx
-            .send(op)
+        let tx = entry
+            .pending_approvals
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(approval_id))
+            .ok_or_else(|| SessionError::ApprovalNotFound(approval_id.to_string()))?;
+
+        tx.send(decision)
             .map_err(|_| SessionError::ChannelClosed(session_id.to_string()))
     }
 

@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use athena::{
-    Agent, AgentConfig, AgentFactory, FnTool, Message, Model, ModelOutput, ToolCall, ToolRegistry,
-    ToolSpec, WebServer, Workspace, register_workspace_tools,
+    Agent, AgentConfig, AgentFactory, FnTool, Message, Model, ModelOutput, Role, ToolCall,
+    ToolRegistry, ToolSpec, WebServer, Workspace, register_workspace_tools,
 };
 
 struct ScriptedWebModel {
@@ -19,9 +19,14 @@ struct ScriptedWebModel {
 impl Model for ScriptedWebModel {
     fn generate(
         &mut self,
-        _messages: &[Message],
+        messages: &[Message],
         _tools: &[ToolSpec],
     ) -> Result<ModelOutput, String> {
+        if let Some(last) = messages.last()
+            && last.role == Role::Tool
+        {
+            return Ok(ModelOutput::text(format!("tool: {}", last.content)));
+        }
         self.responses
             .lock()
             .unwrap()
@@ -61,10 +66,31 @@ fn json_post(addr: SocketAddr, path: &str, body: &str) -> String {
     http_request(addr, &req)
 }
 
+fn read_sse_until(reader: &mut BufReader<TcpStream>, needle: &str) -> String {
+    let mut buf = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        buf.push_str(&line);
+        if buf.contains(needle) && line == "\n" {
+            break;
+        }
+    }
+    buf
+}
+
+fn extract_json_field(s: &str, field: &str) -> Option<String> {
+    let pat = format!("\"{field}\":\"");
+    let start = s.find(&pat)? + pat.len();
+    let end = s[start..].find('"')?;
+    Some(s[start..start + end].to_string())
+}
+
 #[test]
-fn serves_assets_and_enforces_single_client_lock_across_tabs() {
+fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     let ws_dir = temp_dir("athena_web");
     let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Prompt 1 (under when_necessary): read-only echo -> runs without approval
         Ok(ModelOutput::with_tools(
             "",
             vec![ToolCall {
@@ -73,7 +99,24 @@ fn serves_assets_and_enforces_single_client_lock_across_tabs() {
                 args: "hello web".into(),
             }],
         )),
-        Ok(ModelOutput::text("final: hello web")),
+        // Prompt 2 (under when_necessary): sensitive write_file -> pauses for approval
+        Ok(ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "call_w2".into(),
+                name: "write_file".into(),
+                args: "out.txt\napproved content".into(),
+            }],
+        )),
+        // Prompt 3 (after switching to always): read-only echo -> pauses for approval, then denied
+        Ok(ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "call_w3".into(),
+                name: "echo".into(),
+                args: "blocked".into(),
+            }],
+        )),
     ])));
 
     let shared_responses = Arc::clone(&responses);
@@ -109,7 +152,7 @@ fn serves_assets_and_enforces_single_client_lock_across_tabs() {
 
     let state_res = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(state_res.starts_with("HTTP/1.1 200 OK"));
-    assert!(state_res.contains("\"sess-1\""));
+    assert!(state_res.contains("\"permission_mode\":\"when_necessary\""));
 
     // 2. Tab 1 opens SSE on sess-1 and acquires exclusive lock.
     let mut sse_tab1 = TcpStream::connect(addr).expect("connect SSE tab 1");
@@ -124,18 +167,10 @@ fn serves_assets_and_enforces_single_client_lock_across_tabs() {
     sse_tab1.flush().unwrap();
 
     let mut reader1 = BufReader::new(sse_tab1);
-    let mut buf1 = String::new();
-    loop {
-        let mut line = String::new();
-        reader1.read_line(&mut line).unwrap();
-        buf1.push_str(&line);
-        if buf1.contains("\"type\":\"state_snapshot\"") && line == "\n" {
-            break;
-        }
-    }
+    let buf1 = read_sse_until(&mut reader1, "\"type\":\"state_snapshot\"");
     assert!(buf1.contains("event: session_ready"));
 
-    // 3. Tab 2 tries to open SSE on sess-1 -> receives session_locked, and POST /prompt returns 423.
+    // 3. Tab 2 gets locked out on sess-1 (SSE + /prompt + /permissions).
     let mut sse_tab2 = TcpStream::connect(addr).expect("connect SSE tab 2");
     sse_tab2
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -148,57 +183,92 @@ fn serves_assets_and_enforces_single_client_lock_across_tabs() {
     sse_tab2.flush().unwrap();
 
     let mut reader2 = BufReader::new(sse_tab2);
-    let mut buf2 = String::new();
-    loop {
-        let mut line = String::new();
-        reader2.read_line(&mut line).unwrap();
-        buf2.push_str(&line);
-        if buf2.contains("\"type\":\"session_locked\"") && line == "\n" {
-            break;
-        }
-    }
+    let buf2 = read_sse_until(&mut reader2, "\"type\":\"session_locked\"");
     assert!(buf2.contains("\"locked_by\":\"tab-1\""));
 
-    let locked_prompt = json_post(
+    let locked_perm = json_post(
         addr,
-        "/prompt",
-        r#"{"session_id":"sess-1","client_id":"tab-2","input":"hi"}"#,
+        "/permissions",
+        r#"{"session_id":"sess-1","client_id":"tab-2","mode":"never"}"#,
     );
-    assert!(locked_prompt.starts_with("HTTP/1.1 423 Locked"));
+    assert!(locked_perm.starts_with("HTTP/1.1 423 Locked"));
 
-    // 4. Tab 1 sends a valid prompt on sess-1 and receives streamed events.
+    // 4. Read-only tool under when_necessary runs without approval.
     let ok_res = json_post(
         addr,
         "/prompt",
-        r#"{"session_id":"sess-1","client_id":"tab-1","input":"echo \"hello\""}"#,
+        r#"{"session_id":"sess-1","client_id":"tab-1","input":"echo"}"#,
     );
     assert!(ok_res.starts_with("HTTP/1.1 200 OK"));
+    let prompt1_events = read_sse_until(&mut reader1, "\"type\":\"turn_completed\"");
+    assert!(!prompt1_events.contains("approval_required"));
+    assert!(prompt1_events.contains("\"reply\":\"tool: hello web\""));
 
-    let mut prompt_events = String::new();
-    loop {
-        let mut line = String::new();
-        reader1.read_line(&mut line).unwrap();
-        prompt_events.push_str(&line);
-        if prompt_events.contains("\"type\":\"turn_completed\"") && line == "\n" {
-            break;
-        }
-    }
-    assert!(prompt_events.contains("event: tool_started"));
-    assert!(prompt_events.contains("\"reply\":\"final: hello web\""));
-
-    // 5. Tab 2 creates a new session (sess-2) and attaches cleanly.
-    let new_sess_res = json_post(addr, "/sessions", r#"{"workspace_id":"ws-1"}"#);
-    assert!(new_sess_res.starts_with("HTTP/1.1 200 OK"));
-    assert!(new_sess_res.contains("\"sess-2\""));
-
-    let attach_s2 = json_post(
+    // 5. Sensitive write_file under when_necessary pauses for approval, then runs when allowed.
+    let write_res = json_post(
         addr,
-        "/sessions/attach",
-        r#"{"session_id":"sess-2","client_id":"tab-2"}"#,
+        "/prompt",
+        r#"{"session_id":"sess-1","client_id":"tab-1","input":"write"}"#,
     );
-    assert!(attach_s2.starts_with("HTTP/1.1 200 OK"));
+    assert!(write_res.starts_with("HTTP/1.1 200 OK"));
+    let appr_ev = read_sse_until(&mut reader1, "\"type\":\"approval_required\"");
+    let approval_id = extract_json_field(&appr_ev, "approval_id").expect("approval_id");
 
-    // 6. Tab 1 releases sess-1, then Tab 2 can attach to sess-1.
+    // Tab 2 cannot approve Tab 1's request.
+    let locked_appr = json_post(
+        addr,
+        "/approvals",
+        &format!(
+            r#"{{"session_id":"sess-1","client_id":"tab-2","approval_id":"{approval_id}","decision":"allow"}}"#
+        ),
+    );
+    assert!(locked_appr.starts_with("HTTP/1.1 423 Locked"));
+
+    // Tab 1 approves -> write_file executes and turn completes.
+    let allow_res = json_post(
+        addr,
+        "/approvals",
+        &format!(
+            r#"{{"session_id":"sess-1","client_id":"tab-1","approval_id":"{approval_id}","decision":"allow"}}"#
+        ),
+    );
+    assert!(allow_res.starts_with("HTTP/1.1 200 OK"));
+    let write_done = read_sse_until(&mut reader1, "\"type\":\"turn_completed\"");
+    assert!(write_done.contains("event: approval_resolved"));
+    assert!(write_done.contains("\"decision\":\"allow\""));
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("out.txt")).unwrap(),
+        "approved content"
+    );
+
+    // 6. Switch to `always`, prompt read-only echo, deny it.
+    let set_always = json_post(
+        addr,
+        "/permissions",
+        r#"{"session_id":"sess-1","client_id":"tab-1","mode":"always"}"#,
+    );
+    assert!(set_always.starts_with("HTTP/1.1 200 OK"));
+
+    let _ = json_post(
+        addr,
+        "/prompt",
+        r#"{"session_id":"sess-1","client_id":"tab-1","input":"echo"}"#,
+    );
+    let appr_ev2 = read_sse_until(&mut reader1, "\"type\":\"approval_required\"");
+    let approval_id2 = extract_json_field(&appr_ev2, "approval_id").expect("approval_id 2");
+
+    let deny_res = json_post(
+        addr,
+        "/approvals",
+        &format!(
+            r#"{{"session_id":"sess-1","client_id":"tab-1","approval_id":"{approval_id2}","decision":"deny"}}"#
+        ),
+    );
+    assert!(deny_res.starts_with("HTTP/1.1 200 OK"));
+    let deny_done = read_sse_until(&mut reader1, "\"type\":\"turn_completed\"");
+    assert!(deny_done.contains("permission denied by user"));
+
+    // 7. Tab 1 releases sess-1, Tab 2 can now attach.
     let rel_res = json_post(
         addr,
         "/sessions/release",

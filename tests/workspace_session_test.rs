@@ -57,7 +57,7 @@ fn workspace_resolves_scoped_files_and_blocks_escapes() {
 
     let mut tools = ToolRegistry::new();
     register_workspace_tools(&mut tools, ws);
-    assert_eq!(tools.specs().len(), 2);
+    assert_eq!(tools.specs().len(), 3);
 
     let _ = fs::remove_dir_all(&dir);
 }

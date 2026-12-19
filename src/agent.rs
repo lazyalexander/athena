@@ -1,7 +1,9 @@
-use crate::agent_loop::run_turn;
+use crate::agent_loop::{ApprovalGate, run_turn, run_turn_with_gate};
 use crate::model::Model;
 use crate::tool::ToolRegistry;
-use crate::types::{AgentConfig, AgentError, AgentEvent, Message, ToolSpec, TurnOutcome};
+use crate::types::{
+    AgentConfig, AgentError, AgentEvent, Message, PermissionMode, ToolSpec, TurnOutcome,
+};
 
 /// Stateful personal agent holding conversation history, model backend, and tools.
 pub struct Agent<M: Model> {
@@ -45,6 +47,35 @@ impl<M: Model> Agent<M> {
             input,
             on_event,
         )
+    }
+
+    pub fn prompt_with_gate<F, G>(
+        &mut self,
+        input: &str,
+        on_event: F,
+        gate: &mut G,
+    ) -> Result<TurnOutcome, AgentError>
+    where
+        F: FnMut(AgentEvent),
+        G: ApprovalGate + ?Sized,
+    {
+        run_turn_with_gate(
+            &mut self.model,
+            &self.tools,
+            &self.config,
+            &mut self.history,
+            input,
+            on_event,
+            gate,
+        )
+    }
+
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.config.permission_mode
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.config.permission_mode = mode;
     }
 
     pub fn reset(&mut self) {

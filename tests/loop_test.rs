@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use athena::{
-    Agent, AgentConfig, AgentError, AgentEvent, FnTool, Message, Model, ModelOutput, Role,
-    StopReason, ToolCall, ToolRegistry, ToolSpec,
+    Agent, AgentConfig, AgentError, AgentEvent, ApprovalDecision, FnTool, Message, Model,
+    ModelOutput, PermissionMode, Role, StopReason, ToolCall, ToolRegistry, ToolSpec,
 };
 
 struct ScriptedModel {
@@ -42,7 +42,7 @@ fn direct_final_answer_completes_in_one_step() {
     assert_eq!(outcome.reply, "hello from athena");
     assert_eq!(outcome.steps, 1);
     assert_eq!(outcome.stop_reason, StopReason::FinalAnswer);
-    assert_eq!(agent.history().len(), 3); // system + user + assistant
+    assert_eq!(agent.history().len(), 3);
     assert_eq!(agent.history()[2].role, Role::Assistant);
 }
 
@@ -85,13 +85,11 @@ fn single_tool_call_feeds_observation_back_to_model() {
     assert_eq!(outcome.steps, 2);
     assert_eq!(outcome.stop_reason, StopReason::FinalAnswer);
 
-    // Check tool message was appended before the second model call.
     let tool_msg = &agent.history()[3];
     assert_eq!(tool_msg.role, Role::Tool);
     assert_eq!(tool_msg.content, "5");
     assert_eq!(tool_msg.tool_call_id.as_deref(), Some("c1"));
 
-    // Verify lifecycle event sequence.
     assert!(matches!(events.first(), Some(AgentEvent::TurnStart)));
     assert!(matches!(
         events.last(),
@@ -147,6 +145,7 @@ fn stops_when_max_steps_reached() {
     let config = AgentConfig {
         system_prompt: String::new(),
         max_steps: 2,
+        ..AgentConfig::default()
     };
 
     let mut agent = Agent::new(model, tools, config);
@@ -167,4 +166,126 @@ fn rejects_empty_input_and_propagates_model_errors() {
         agent.prompt("hello"),
         Err(AgentError::ModelFailure("network timeout".into()))
     );
+}
+
+#[test]
+fn enforces_never_when_necessary_and_always_permission_modes() {
+    let mut tools = ToolRegistry::new();
+    tools.register(FnTool::new("read_demo", "read", |_| Ok("ro".into())));
+    tools.register(FnTool::sensitive(
+        "write_demo",
+        "write",
+        |_| Ok("wr".into()),
+    ));
+
+    // 1. Never: never prompts even for sensitive tools.
+    let mut asked = 0usize;
+    let model_never = ScriptedModel::new(vec![
+        Ok(ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "1".into(),
+                name: "write_demo".into(),
+                args: "".into(),
+            }],
+        )),
+        Ok(ModelOutput::text("ok")),
+    ]);
+    let mut agent_never = Agent::new(
+        model_never,
+        tools,
+        AgentConfig {
+            permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
+        },
+    );
+    let mut gate_never = |_step: usize, _id: &str, _call: &ToolCall, _reason: &str| {
+        asked += 1;
+        ApprovalDecision::Allow
+    };
+    let out = agent_never
+        .prompt_with_gate("go", |_| {}, &mut gate_never)
+        .unwrap();
+    assert_eq!(out.reply, "ok");
+    assert_eq!(asked, 0);
+
+    // 2. WhenNecessary: skips read_only, asks for sensitive, and respects Deny.
+    let mut tools2 = ToolRegistry::new();
+    tools2.register(FnTool::new("read_demo", "read", |_| Ok("ro".into())));
+    tools2.register(FnTool::sensitive(
+        "write_demo",
+        "write",
+        |_| Ok("wr".into()),
+    ));
+
+    let model_nec = ScriptedModel::new(vec![
+        Ok(ModelOutput::with_tools(
+            "",
+            vec![
+                ToolCall {
+                    id: "r1".into(),
+                    name: "read_demo".into(),
+                    args: "".into(),
+                },
+                ToolCall {
+                    id: "w1".into(),
+                    name: "write_demo".into(),
+                    args: "".into(),
+                },
+            ],
+        )),
+        Ok(ModelOutput::text("handled denial")),
+    ]);
+    let mut agent_nec = Agent::new(
+        model_nec,
+        tools2,
+        AgentConfig {
+            permission_mode: PermissionMode::WhenNecessary,
+            ..AgentConfig::default()
+        },
+    );
+    let mut prompted_tools = Vec::new();
+    let mut gate_deny = |_step: usize, _id: &str, call: &ToolCall, _reason: &str| {
+        prompted_tools.push(call.name.clone());
+        ApprovalDecision::Deny
+    };
+    let out2 = agent_nec
+        .prompt_with_gate("go", |_| {}, &mut gate_deny)
+        .unwrap();
+    assert_eq!(out2.reply, "handled denial");
+    assert_eq!(prompted_tools, vec!["write_demo"]);
+    assert!(agent_nec.history()[4].content.contains("permission denied"));
+
+    // 3. Always: prompts even for read_only tools.
+    let mut tools3 = ToolRegistry::new();
+    tools3.register(FnTool::new("read_demo", "read", |_| Ok("ro".into())));
+    let model_always = ScriptedModel::new(vec![
+        Ok(ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "r2".into(),
+                name: "read_demo".into(),
+                args: "".into(),
+            }],
+        )),
+        Ok(ModelOutput::text("done")),
+    ]);
+    let mut agent_always = Agent::new(
+        model_always,
+        tools3,
+        AgentConfig {
+            permission_mode: PermissionMode::Always,
+            ..AgentConfig::default()
+        },
+    );
+    let mut always_count = 0usize;
+    let mut gate_allow = |_step: usize, _id: &str, _call: &ToolCall, _reason: &str| {
+        always_count += 1;
+        ApprovalDecision::Allow
+    };
+    let out3 = agent_always
+        .prompt_with_gate("go", |_| {}, &mut gate_allow)
+        .unwrap();
+    assert_eq!(out3.reply, "done");
+    assert_eq!(always_count, 1);
 }

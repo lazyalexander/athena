@@ -10,18 +10,19 @@ pub mod wire;
 pub mod workspace;
 
 pub use agent::Agent;
-pub use agent_loop::run_turn;
+pub use agent_loop::{AllowAllGate, ApprovalGate, run_turn, run_turn_with_gate};
 pub use model::Model;
 pub use protocol::{
-    AgentSession, ErrorCode, Event, EventSink, Op, SessionStatus, run_channel_session,
+    AgentSession, ErrorCode, Event, EventSink, Op, PendingApprovals, SessionStatus,
+    deny_all_pending, new_pending_approvals, run_channel_session,
 };
 pub use session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
 pub use tool::{FnTool, Tool, ToolRegistry};
 pub use types::{
-    AgentConfig, AgentError, AgentEvent, Message, ModelOutput, Role, StopReason, ToolCall,
-    ToolResult, ToolSpec, TurnOutcome,
+    AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, ModelOutput, PermissionMode,
+    Role, StopReason, ToolCall, ToolResult, ToolRisk, ToolSpec, TurnOutcome, needs_approval,
 };
 pub use web::{WebServer, WebShutdownHandle};
 pub use workspace::{Workspace, register_workspace_tools};

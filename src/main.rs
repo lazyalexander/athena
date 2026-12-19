@@ -5,12 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use athena::wire::event_to_json;
 use athena::{
-    Agent, AgentConfig, AgentFactory, Event, FnTool, Message, Model, ModelOutput, Op, Role,
-    SessionManager, StopReason, ToolCall, ToolRegistry, ToolSpec, WebServer, Workspace,
-    register_workspace_tools,
+    Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, Message, Model, ModelOutput,
+    Op, PermissionMode, Role, SessionManager, StopReason, ToolCall, ToolRegistry, ToolSpec,
+    WebServer, Workspace, register_workspace_tools,
 };
 
-/// Minimal built-in demo model wired to workspace tools (`list_files`, `read_file`, `unix_time`, `echo`).
+/// Minimal built-in demo model wired to workspace tools (`list_files`, `read_file`, `write_file`, `unix_time`, `echo`).
 struct DemoModel {
     next_call_id: usize,
 }
@@ -74,6 +74,20 @@ impl Model for DemoModel {
             ));
         }
 
+        if let Some(rest) = input.strip_prefix("write ") {
+            let parts = rest.trim().split_once(' ');
+            if let Some((path, content)) = parts {
+                return Ok(ModelOutput::with_tools(
+                    "",
+                    vec![ToolCall {
+                        id: self.next_id(),
+                        name: "write_file".to_string(),
+                        args: format!("{}\n{}", path.trim(), content),
+                    }],
+                ));
+            }
+        }
+
         if let Some(rest) = input.strip_prefix("echo ") {
             return Ok(ModelOutput::with_tools(
                 "",
@@ -86,7 +100,7 @@ impl Model for DemoModel {
         }
 
         Ok(ModelOutput::text(format!(
-            "[demo] received: {input}\nTry: 'ls', 'read Cargo.toml', 'echo hello', 'time'"
+            "[demo] received: {input}\nTry: 'ls', 'read Cargo.toml', 'write note.txt hello', 'echo hello', 'time'"
         )))
     }
 }
@@ -119,6 +133,7 @@ fn is_terminal_event(event: &Event) -> bool {
     matches!(
         event,
         Event::TurnCompleted { .. }
+            | Event::PermissionModeChanged { .. }
             | Event::SessionReset { .. }
             | Event::ToolsList { .. }
             | Event::HistorySnapshot { .. }
@@ -129,11 +144,26 @@ fn is_terminal_event(event: &Event) -> bool {
 
 fn render_tui_event(event: &Event) {
     match event {
-        Event::SessionReady { session_id, tools } => {
+        Event::SessionReady {
+            session_id,
+            tools,
+            permission_mode,
+        } => {
             println!(
-                "Athena session [{session_id}] ready ({} tools). Type /tools, /reset, or /exit.",
-                tools.len()
+                "Athena session [{session_id}] ready ({} tools, permission: {}). Type /perm, /tools, /reset, or /exit.",
+                tools.len(),
+                permission_mode.as_str()
             );
+        }
+        Event::PermissionModeChanged { mode, .. } => {
+            println!("Permission mode set to: {}", mode.as_str());
+        }
+        Event::ApprovalResolved {
+            approval_id,
+            decision,
+            ..
+        } => {
+            println!("  [approval {approval_id}] -> {}", decision.as_str());
         }
         Event::ToolStarted { step, call, .. } => {
             println!("  [step {step}] -> {}({})", call.name, call.args);
@@ -156,7 +186,12 @@ fn render_tui_event(event: &Event) {
         }
         Event::ToolsList { tools, .. } => {
             for tool in tools {
-                println!("  - {}: {}", tool.name, tool.description);
+                println!(
+                    "  - {} [{}]: {}",
+                    tool.name,
+                    tool.risk.as_str(),
+                    tool.description
+                );
             }
         }
         Event::SessionReset { .. } => {
@@ -189,6 +224,28 @@ fn parse_web_addr(args: &[String]) -> Option<String> {
 
 fn resolve_initial_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn prompt_cli_approval(
+    stdin: &io::Stdin,
+    stdout: &mut io::Stdout,
+    json_mode: bool,
+    step: usize,
+    call: &athena::ToolCall,
+    reason: &str,
+) -> ApprovalDecision {
+    if !json_mode {
+        print!(
+            "  [step {step}] ? permission required for {}({})\n    reason: {reason}\n    Allow? [y/N]: ",
+            call.name, call.args
+        );
+        let _ = stdout.flush();
+    }
+    let mut answer = String::new();
+    match stdin.lock().read_line(&mut answer) {
+        Ok(0) | Err(_) => ApprovalDecision::Deny,
+        Ok(_) => ApprovalDecision::parse(&answer).unwrap_or(ApprovalDecision::Deny),
+    }
 }
 
 fn main() {
@@ -249,7 +306,6 @@ fn main() {
         }
     };
 
-    // Wait for SessionReady emitted by the dedicated session thread.
     if let Ok((_, ready)) = ev_rx.recv() {
         emit_event(&ready);
     }
@@ -296,17 +352,37 @@ fn main() {
             continue;
         }
 
+        if input == "/perm" {
+            let mode = manager
+                .session_info(&session.id)
+                .map(|s| s.permission_mode)
+                .unwrap_or_default();
+            println!(
+                "Current permission mode: {} (usage: /perm never|necessary|always)",
+                mode.as_str()
+            );
+            continue;
+        }
+
         let op_id = format!("op_{next_op}");
         next_op += 1;
 
-        let op = match input {
-            "/exit" => Op::Shutdown { id: op_id },
-            "/reset" => Op::Reset { id: op_id },
-            "/tools" => Op::ListTools { id: op_id },
-            _ => Op::Prompt {
-                id: op_id,
-                input: input.to_string(),
-            },
+        let op = if let Some(raw_mode) = input.strip_prefix("/perm ") {
+            let Some(mode) = PermissionMode::parse(raw_mode) else {
+                println!("Invalid mode. Use: /perm never | necessary | always");
+                continue;
+            };
+            Op::SetPermissionMode { id: op_id, mode }
+        } else {
+            match input {
+                "/exit" => Op::Shutdown { id: op_id },
+                "/reset" => Op::Reset { id: op_id },
+                "/tools" => Op::ListTools { id: op_id },
+                _ => Op::Prompt {
+                    id: op_id,
+                    input: input.to_string(),
+                },
+            }
         };
 
         let is_shutdown = matches!(op, Op::Shutdown { .. });
@@ -317,6 +393,18 @@ fn main() {
 
         while let Ok((_, ev)) = ev_rx.recv() {
             emit_event(&ev);
+            if let Event::ApprovalRequired {
+                approval_id,
+                step,
+                call,
+                reason,
+                ..
+            } = &ev
+            {
+                let decision =
+                    prompt_cli_approval(&stdin, &mut stdout, json_mode, *step, call, reason);
+                let _ = manager.resolve_approval(&session.id, &client_id, approval_id, decision);
+            }
             if is_terminal_event(&ev) {
                 break;
             }

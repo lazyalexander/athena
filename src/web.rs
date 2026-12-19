@@ -14,6 +14,7 @@ use crate::protocol::{Event, Op};
 use crate::session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
+use crate::types::{ApprovalDecision, PermissionMode};
 use crate::wire::{
     format_raw_sse, format_sse, json_escape, session_locked_json, session_to_json, state_to_json,
     workspace_to_json,
@@ -40,6 +41,13 @@ trait SessionBackend: Send {
     ) -> Result<SessionInfo, SessionError>;
     fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool;
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
+    fn resolve_approval(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), SessionError>;
     fn snapshot(&self) -> StateSnapshot;
     fn session_info(&self, session_id: &str) -> Option<SessionInfo>;
 }
@@ -71,6 +79,16 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
 
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
         SessionManager::dispatch(self, session_id, client_id, op)
+    }
+
+    fn resolve_approval(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), SessionError> {
+        SessionManager::resolve_approval(self, session_id, client_id, approval_id, decision)
     }
 
     fn snapshot(&self) -> StateSnapshot {
@@ -518,6 +536,111 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 &format!(r#"{{"ok":true,"released":{released}}}"#),
             )
         }
+        ("POST", "/permissions") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let Some(mode) = parse_json_string_field(&body_str, "mode")
+                .and_then(|raw| PermissionMode::parse(&raw))
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"mode must be never, when_necessary, or always"}"#,
+                );
+            };
+            let op_id = state.next_op_id();
+            let res = dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::SetPermissionMode {
+                    id: op_id.clone(),
+                    mode,
+                },
+                &op_id,
+            );
+            state.broadcast_state();
+            res
+        }
+        ("POST", "/approvals") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let Some(approval_id) =
+                parse_json_string_field(&body_str, "approval_id").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"approval_id is required"}"#,
+                );
+            };
+            let Some(decision) = parse_json_string_field(&body_str, "decision")
+                .and_then(|raw| ApprovalDecision::parse(&raw))
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"decision must be allow or deny"}"#,
+                );
+            };
+
+            let res = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.resolve_approval(&session_id, &client_id, &approval_id, decision)
+            };
+
+            match res {
+                Ok(()) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"approval_id":{},"decision":"{}"}}"#,
+                        json_escape(&approval_id),
+                        decision.as_str()
+                    ),
+                ),
+                Err(SessionError::Locked {
+                    session_id,
+                    locked_by,
+                }) => write_json(
+                    &mut stream,
+                    "423 Locked",
+                    &format!(
+                        r#"{{"ok":false,"error":"session_locked","session_id":{},"locked_by":{}}}"#,
+                        json_escape(&session_id),
+                        json_escape(&locked_by)
+                    ),
+                ),
+                Err(SessionError::ApprovalNotFound(_)) | Err(SessionError::SessionNotFound(_)) => {
+                    write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        r#"{"ok":false,"error":"approval_not_found"}"#,
+                    )
+                }
+                Err(err) => write_json(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_escape(&err.to_string())
+                    ),
+                ),
+            }
+        }
         ("GET", "/events") => {
             let session_id = query
                 .get("session_id")
@@ -549,6 +672,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                     let ready = Event::SessionReady {
                         session_id: info.id.clone(),
                         tools: info.tools.clone(),
+                        permission_mode: info.permission_mode,
                     };
                     stream.write_all(format_sse(&ready).as_bytes())?;
                     stream.write_all(

@@ -1,11 +1,14 @@
 // ../../Desktop/athena/web/src/protocol.ts
 var EVENT_TYPES = [
   "session_ready",
+  "permission_mode_changed",
   "session_locked",
   "state_snapshot",
   "turn_started",
   "step_started",
   "model_output",
+  "approval_required",
+  "approval_resolved",
   "tool_started",
   "tool_finished",
   "turn_completed",
@@ -100,6 +103,31 @@ async function releaseSession(sessionId, clientId) {
     keepalive: true
   });
 }
+async function setPermissionMode(sessionId, clientId, mode) {
+  const res = await fetch("/permissions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId, mode })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
+async function resolveApproval(sessionId, clientId, approvalId, decision) {
+  const res = await fetch("/approvals", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      approval_id: approvalId,
+      decision
+    })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
 async function requestHistory(sessionId, clientId) {
   const params = new URLSearchParams({
     session_id: sessionId,
@@ -158,6 +186,7 @@ var workspacePathEl = requireEl("workspace-path");
 var sessionMeta = requireEl("session-meta");
 var threadMeta = requireEl("thread-meta");
 var toolsBar = requireEl("tools-bar");
+var permButtons = Array.from(document.querySelectorAll("[data-perm]"));
 var workspaceListEl = requireEl("workspace-list");
 var sessionListEl = requireEl("session-list");
 var workspaceForm = requireEl("workspace-form");
@@ -180,8 +209,10 @@ var activeWorkspaceId = "ws-1";
 var activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "sess-1";
 var activeSource = null;
 var lockedByOther = null;
+var currentPermissionMode = "when_necessary";
 var activeTurnCount = 0;
 var turns = new Map;
+var approvals = new Map;
 var pendingPrompts = new Map;
 clientBadge.textContent = clientId;
 function requireEl(id) {
@@ -200,6 +231,14 @@ function setConnected(connected) {
   statusDot.dataset.state = connected ? "online" : "offline";
   statusText.textContent = connected ? "Connected" : "Reconnecting...";
 }
+function renderPermissionButtons() {
+  const isLocked = lockedByOther !== null;
+  for (const btn of permButtons) {
+    const mode = btn.dataset.perm;
+    btn.classList.toggle("is-active", mode === currentPermissionMode);
+    btn.disabled = isLocked;
+  }
+}
 function updateLockUi() {
   const isLocked = lockedByOther !== null;
   lockBanner.hidden = !isLocked;
@@ -210,6 +249,7 @@ function updateLockUi() {
   }
   inputEl.disabled = isLocked;
   resetBtn.disabled = isLocked;
+  renderPermissionButtons();
   updateSubmitState();
 }
 function updateSubmitState() {
@@ -219,9 +259,9 @@ function renderTools(tools) {
   toolsBar.replaceChildren();
   for (const tool of tools) {
     const badge = document.createElement("span");
-    badge.className = "tool-badge";
-    badge.title = tool.description;
-    badge.textContent = tool.name;
+    badge.className = `tool-badge${tool.risk === "sensitive" ? " tool-sensitive" : ""}`;
+    badge.title = `${tool.description} (${tool.risk})`;
+    badge.textContent = tool.risk === "sensitive" ? `${tool.name} *` : tool.name;
     toolsBar.appendChild(badge);
   }
 }
@@ -229,8 +269,10 @@ function renderSidebar() {
   const activeSession = sessions.find((s) => s.id === activeSessionId);
   if (activeSession) {
     activeWorkspaceId = activeSession.workspace_id;
+    currentPermissionMode = activeSession.permission_mode;
     sessionMeta.textContent = `${activeSession.title} (${activeSession.id})`;
     threadMeta.textContent = `thread: ${activeSession.thread_name}`;
+    renderPermissionButtons();
   }
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
   if (activeWs) {
@@ -286,7 +328,7 @@ function renderSidebar() {
     top.append(title, pill);
     const sub = document.createElement("span");
     sub.className = "nav-sub";
-    sub.textContent = `${sess.id} · ${sess.thread_name}`;
+    sub.textContent = `${sess.id} · ${sess.permission_mode}`;
     btn.append(top, sub);
     btn.addEventListener("click", () => {
       if (sess.id !== activeSessionId) {
@@ -298,6 +340,7 @@ function renderSidebar() {
 }
 function clearTimeline() {
   turns.clear();
+  approvals.clear();
   pendingPrompts.clear();
   activeTurnCount = 0;
   timeline.replaceChildren(emptyState);
@@ -357,6 +400,53 @@ function appendStepLine(card, label, body, kind) {
   card.stepsEl.appendChild(line);
   scrollToBottom();
 }
+function appendApprovalCard(card, approvalId, step, toolName, args, reason) {
+  const box = document.createElement("div");
+  box.className = "approval-box";
+  const header = document.createElement("div");
+  header.className = "approval-head";
+  const title = document.createElement("strong");
+  title.textContent = `Approval required (step ${step}): ${toolName}`;
+  const badgeEl = document.createElement("span");
+  badgeEl.className = "approval-badge approval-pending";
+  badgeEl.textContent = "pending";
+  header.append(title, badgeEl);
+  const reasonEl = document.createElement("div");
+  reasonEl.className = "approval-reason";
+  reasonEl.textContent = reason;
+  const argsEl = document.createElement("pre");
+  argsEl.className = "approval-args";
+  argsEl.textContent = args || "(no args)";
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+  const allowBtn = document.createElement("button");
+  allowBtn.type = "button";
+  allowBtn.className = "btn-allow";
+  allowBtn.textContent = "Allow";
+  const denyBtn = document.createElement("button");
+  denyBtn.type = "button";
+  denyBtn.className = "btn-deny";
+  denyBtn.textContent = "Deny";
+  const sendDecision = async (decision) => {
+    allowBtn.disabled = true;
+    denyBtn.disabled = true;
+    badgeEl.textContent = "submitting...";
+    try {
+      await resolveApproval(activeSessionId, clientId, approvalId, decision);
+    } catch (err) {
+      badgeEl.textContent = err instanceof Error ? err.message : "failed";
+      allowBtn.disabled = false;
+      denyBtn.disabled = false;
+    }
+  };
+  allowBtn.addEventListener("click", () => void sendDecision("allow"));
+  denyBtn.addEventListener("click", () => void sendDecision("deny"));
+  actions.append(allowBtn, denyBtn);
+  box.append(header, reasonEl, argsEl, actions);
+  card.stepsEl.appendChild(box);
+  approvals.set(approvalId, { root: box, badgeEl, allowBtn, denyBtn });
+  scrollToBottom();
+}
 function renderHistorySnapshot(messages) {
   const nonSystem = messages.filter((m) => m.role !== "system");
   if (nonSystem.length === 0) {
@@ -390,10 +480,16 @@ function handleEvent(event) {
   switch (event.type) {
     case "session_ready": {
       lockedByOther = null;
+      currentPermissionMode = event.permission_mode;
       updateLockUi();
       setConnected(true);
       renderTools(event.tools);
       requestHistory(event.session_id, clientId);
+      break;
+    }
+    case "permission_mode_changed": {
+      currentPermissionMode = event.mode;
+      renderPermissionButtons();
       break;
     }
     case "session_locked": {
@@ -428,6 +524,22 @@ function handleEvent(event) {
     case "step_started": {
       const card = ensureTurnCard(event.op_id);
       card.statusEl.textContent = `step ${event.step}`;
+      break;
+    }
+    case "approval_required": {
+      const card = ensureTurnCard(event.op_id);
+      card.statusEl.textContent = `step ${event.step} · waiting for approval`;
+      appendApprovalCard(card, event.approval_id, event.step, event.call.name, event.call.args, event.reason);
+      break;
+    }
+    case "approval_resolved": {
+      const box = approvals.get(event.approval_id);
+      if (box) {
+        box.allowBtn.disabled = true;
+        box.denyBtn.disabled = true;
+        box.badgeEl.className = `approval-badge approval-${event.decision}`;
+        box.badgeEl.textContent = event.decision === "allow" ? "allowed" : "denied";
+      }
       break;
     }
     case "tool_started": {
@@ -536,6 +648,20 @@ resetBtn.addEventListener("click", () => {
     }
   });
 });
+for (const btn of permButtons) {
+  btn.addEventListener("click", () => {
+    const mode = btn.dataset.perm;
+    if (!mode || lockedByOther !== null) {
+      return;
+    }
+    setPermissionMode(activeSessionId, clientId, mode).catch((err) => {
+      if (err instanceof SessionLockedError) {
+        lockedByOther = err.lockedBy;
+        updateLockUi();
+      }
+    });
+  });
+}
 newSessionBtn.addEventListener("click", () => {
   handleCreateNewSession();
 });

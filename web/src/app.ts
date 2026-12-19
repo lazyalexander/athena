@@ -1,5 +1,7 @@
 import {
+  type ApprovalDecision,
   type Message,
+  type PermissionMode,
   type ProtocolEvent,
   type SessionInfo,
   SessionLockedError,
@@ -11,7 +13,9 @@ import {
   releaseSession,
   requestHistory,
   resetSession,
+  resolveApproval,
   sendPrompt,
+  setPermissionMode,
   subscribeSessionEvents,
 } from "./protocol.ts";
 
@@ -21,6 +25,13 @@ interface TurnCard {
   stepsEl: HTMLElement;
   replyEl: HTMLElement;
   statusEl: HTMLElement;
+}
+
+interface ApprovalBox {
+  root: HTMLElement;
+  badgeEl: HTMLElement;
+  allowBtn: HTMLButtonElement;
+  denyBtn: HTMLButtonElement;
 }
 
 const CLIENT_STORAGE_KEY = "athena_tab_client_id";
@@ -49,6 +60,9 @@ const workspacePathEl = requireEl<HTMLElement>("workspace-path");
 const sessionMeta = requireEl<HTMLElement>("session-meta");
 const threadMeta = requireEl<HTMLElement>("thread-meta");
 const toolsBar = requireEl<HTMLElement>("tools-bar");
+const permButtons = Array.from(
+  document.querySelectorAll<HTMLButtonElement>("[data-perm]")
+);
 const workspaceListEl = requireEl<HTMLElement>("workspace-list");
 const sessionListEl = requireEl<HTMLElement>("session-list");
 const workspaceForm = requireEl<HTMLFormElement>("workspace-form");
@@ -72,9 +86,11 @@ let activeWorkspaceId = "ws-1";
 let activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "sess-1";
 let activeSource: EventSource | null = null;
 let lockedByOther: string | null = null;
+let currentPermissionMode: PermissionMode = "when_necessary";
 let activeTurnCount = 0;
 
 const turns = new Map<string, TurnCard>();
+const approvals = new Map<string, ApprovalBox>();
 const pendingPrompts = new Map<string, string>();
 
 clientBadge.textContent = clientId;
@@ -97,6 +113,15 @@ function setConnected(connected: boolean): void {
   statusText.textContent = connected ? "Connected" : "Reconnecting...";
 }
 
+function renderPermissionButtons(): void {
+  const isLocked = lockedByOther !== null;
+  for (const btn of permButtons) {
+    const mode = btn.dataset.perm as PermissionMode | undefined;
+    btn.classList.toggle("is-active", mode === currentPermissionMode);
+    btn.disabled = isLocked;
+  }
+}
+
 function updateLockUi(): void {
   const isLocked = lockedByOther !== null;
   lockBanner.hidden = !isLocked;
@@ -107,6 +132,7 @@ function updateLockUi(): void {
   }
   inputEl.disabled = isLocked;
   resetBtn.disabled = isLocked;
+  renderPermissionButtons();
   updateSubmitState();
 }
 
@@ -118,9 +144,9 @@ function renderTools(tools: ToolSpec[]): void {
   toolsBar.replaceChildren();
   for (const tool of tools) {
     const badge = document.createElement("span");
-    badge.className = "tool-badge";
-    badge.title = tool.description;
-    badge.textContent = tool.name;
+    badge.className = `tool-badge${tool.risk === "sensitive" ? " tool-sensitive" : ""}`;
+    badge.title = `${tool.description} (${tool.risk})`;
+    badge.textContent = tool.risk === "sensitive" ? `${tool.name} *` : tool.name;
     toolsBar.appendChild(badge);
   }
 }
@@ -129,8 +155,10 @@ function renderSidebar(): void {
   const activeSession = sessions.find((s) => s.id === activeSessionId);
   if (activeSession) {
     activeWorkspaceId = activeSession.workspace_id;
+    currentPermissionMode = activeSession.permission_mode;
     sessionMeta.textContent = `${activeSession.title} (${activeSession.id})`;
     threadMeta.textContent = `thread: ${activeSession.thread_name}`;
+    renderPermissionButtons();
   }
 
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
@@ -197,7 +225,7 @@ function renderSidebar(): void {
 
     const sub = document.createElement("span");
     sub.className = "nav-sub";
-    sub.textContent = `${sess.id} · ${sess.thread_name}`;
+    sub.textContent = `${sess.id} · ${sess.permission_mode}`;
 
     btn.append(top, sub);
     btn.addEventListener("click", () => {
@@ -211,6 +239,7 @@ function renderSidebar(): void {
 
 function clearTimeline(): void {
   turns.clear();
+  approvals.clear();
   pendingPrompts.clear();
   activeTurnCount = 0;
   timeline.replaceChildren(emptyState);
@@ -284,6 +313,70 @@ function appendStepLine(card: TurnCard, label: string, body: string, kind: "info
   scrollToBottom();
 }
 
+function appendApprovalCard(
+  card: TurnCard,
+  approvalId: string,
+  step: number,
+  toolName: string,
+  args: string,
+  reason: string
+): void {
+  const box = document.createElement("div");
+  box.className = "approval-box";
+
+  const header = document.createElement("div");
+  header.className = "approval-head";
+  const title = document.createElement("strong");
+  title.textContent = `Approval required (step ${step}): ${toolName}`;
+  const badgeEl = document.createElement("span");
+  badgeEl.className = "approval-badge approval-pending";
+  badgeEl.textContent = "pending";
+  header.append(title, badgeEl);
+
+  const reasonEl = document.createElement("div");
+  reasonEl.className = "approval-reason";
+  reasonEl.textContent = reason;
+
+  const argsEl = document.createElement("pre");
+  argsEl.className = "approval-args";
+  argsEl.textContent = args || "(no args)";
+
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+
+  const allowBtn = document.createElement("button");
+  allowBtn.type = "button";
+  allowBtn.className = "btn-allow";
+  allowBtn.textContent = "Allow";
+
+  const denyBtn = document.createElement("button");
+  denyBtn.type = "button";
+  denyBtn.className = "btn-deny";
+  denyBtn.textContent = "Deny";
+
+  const sendDecision = async (decision: ApprovalDecision) => {
+    allowBtn.disabled = true;
+    denyBtn.disabled = true;
+    badgeEl.textContent = "submitting...";
+    try {
+      await resolveApproval(activeSessionId, clientId, approvalId, decision);
+    } catch (err) {
+      badgeEl.textContent = err instanceof Error ? err.message : "failed";
+      allowBtn.disabled = false;
+      denyBtn.disabled = false;
+    }
+  };
+
+  allowBtn.addEventListener("click", () => void sendDecision("allow"));
+  denyBtn.addEventListener("click", () => void sendDecision("deny"));
+
+  actions.append(allowBtn, denyBtn);
+  box.append(header, reasonEl, argsEl, actions);
+  card.stepsEl.appendChild(box);
+  approvals.set(approvalId, { root: box, badgeEl, allowBtn, denyBtn });
+  scrollToBottom();
+}
+
 function renderHistorySnapshot(messages: Message[]): void {
   const nonSystem = messages.filter((m) => m.role !== "system");
   if (nonSystem.length === 0) {
@@ -331,10 +424,16 @@ function handleEvent(event: ProtocolEvent): void {
   switch (event.type) {
     case "session_ready": {
       lockedByOther = null;
+      currentPermissionMode = event.permission_mode;
       updateLockUi();
       setConnected(true);
       renderTools(event.tools);
       void requestHistory(event.session_id, clientId);
+      break;
+    }
+    case "permission_mode_changed": {
+      currentPermissionMode = event.mode;
+      renderPermissionButtons();
       break;
     }
     case "session_locked": {
@@ -369,6 +468,29 @@ function handleEvent(event: ProtocolEvent): void {
     case "step_started": {
       const card = ensureTurnCard(event.op_id);
       card.statusEl.textContent = `step ${event.step}`;
+      break;
+    }
+    case "approval_required": {
+      const card = ensureTurnCard(event.op_id);
+      card.statusEl.textContent = `step ${event.step} · waiting for approval`;
+      appendApprovalCard(
+        card,
+        event.approval_id,
+        event.step,
+        event.call.name,
+        event.call.args,
+        event.reason
+      );
+      break;
+    }
+    case "approval_resolved": {
+      const box = approvals.get(event.approval_id);
+      if (box) {
+        box.allowBtn.disabled = true;
+        box.denyBtn.disabled = true;
+        box.badgeEl.className = `approval-badge approval-${event.decision}`;
+        box.badgeEl.textContent = event.decision === "allow" ? "allowed" : "denied";
+      }
       break;
     }
     case "tool_started": {
@@ -497,6 +619,21 @@ resetBtn.addEventListener("click", () => {
     }
   });
 });
+
+for (const btn of permButtons) {
+  btn.addEventListener("click", () => {
+    const mode = btn.dataset.perm as PermissionMode | undefined;
+    if (!mode || lockedByOther !== null) {
+      return;
+    }
+    void setPermissionMode(activeSessionId, clientId, mode).catch((err) => {
+      if (err instanceof SessionLockedError) {
+        lockedByOther = err.lockedBy;
+        updateLockUi();
+      }
+    });
+  });
+}
 
 newSessionBtn.addEventListener("click", () => {
   void handleCreateNewSession();

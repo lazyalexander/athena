@@ -1,13 +1,36 @@
-use std::sync::mpsc::{Receiver, Sender};
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use crate::agent::Agent;
+use crate::agent_loop::ApprovalGate;
 use crate::model::Model;
-use crate::types::{AgentError, AgentEvent, Message, StopReason, ToolCall, ToolResult, ToolSpec};
+use crate::types::{
+    AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason, ToolCall,
+    ToolResult, ToolSpec,
+};
+
+/// Shared out-of-band approval registry so frontends can unblock a paused session thread.
+pub type PendingApprovals = Arc<Mutex<HashMap<String, Sender<ApprovalDecision>>>>;
+
+pub fn new_pending_approvals() -> PendingApprovals {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// Denies all pending approval waiters (used on lock release or session shutdown).
+pub fn deny_all_pending(pending: &PendingApprovals) {
+    if let Ok(mut map) = pending.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(ApprovalDecision::Deny);
+        }
+    }
+}
 
 /// Operations sent by any frontend (TUI, Web, RPC) into an agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Prompt { id: String, input: String },
+    SetPermissionMode { id: String, mode: PermissionMode },
     Reset { id: String },
     GetHistory { id: String },
     ListTools { id: String },
@@ -18,6 +41,7 @@ impl Op {
     pub fn id(&self) -> &str {
         match self {
             Self::Prompt { id, .. }
+            | Self::SetPermissionMode { id, .. }
             | Self::Reset { id }
             | Self::GetHistory { id }
             | Self::ListTools { id }
@@ -51,6 +75,11 @@ pub enum Event {
     SessionReady {
         session_id: String,
         tools: Vec<ToolSpec>,
+        permission_mode: PermissionMode,
+    },
+    PermissionModeChanged {
+        op_id: String,
+        mode: PermissionMode,
     },
     TurnStarted {
         op_id: String,
@@ -64,6 +93,18 @@ pub enum Event {
         step: usize,
         text: String,
         tool_call_count: usize,
+    },
+    ApprovalRequired {
+        op_id: String,
+        approval_id: String,
+        step: usize,
+        call: ToolCall,
+        reason: String,
+    },
+    ApprovalResolved {
+        op_id: String,
+        approval_id: String,
+        decision: ApprovalDecision,
     },
     ToolStarted {
         op_id: String,
@@ -135,17 +176,68 @@ pub enum SessionStatus {
     Shutdown,
 }
 
+struct OutOfBandApprovalGate {
+    pending: PendingApprovals,
+    waiters: HashMap<String, Receiver<ApprovalDecision>>,
+}
+
+impl OutOfBandApprovalGate {
+    fn new(pending: PendingApprovals) -> Self {
+        Self {
+            pending,
+            waiters: HashMap::new(),
+        }
+    }
+}
+
+impl ApprovalGate for OutOfBandApprovalGate {
+    fn prepare(&mut self, approval_id: &str) {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(approval_id.to_string(), tx);
+        }
+        self.waiters.insert(approval_id.to_string(), rx);
+    }
+
+    fn request(
+        &mut self,
+        _step: usize,
+        approval_id: &str,
+        _call: &ToolCall,
+        _reason: &str,
+    ) -> ApprovalDecision {
+        let Some(rx) = self.waiters.remove(approval_id) else {
+            return ApprovalDecision::Deny;
+        };
+        let decision = rx.recv().unwrap_or(ApprovalDecision::Deny);
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(approval_id);
+        }
+        decision
+    }
+}
+
 /// Protocol boundary bridging frontends (`Op`/`Event`) and the core `Agent` loop.
 pub struct AgentSession<M: Model> {
     session_id: String,
     agent: Agent<M>,
+    pending_approvals: PendingApprovals,
 }
 
 impl<M: Model> AgentSession<M> {
     pub fn new(session_id: impl Into<String>, agent: Agent<M>) -> Self {
+        Self::with_approvals(session_id, agent, new_pending_approvals())
+    }
+
+    pub fn with_approvals(
+        session_id: impl Into<String>,
+        agent: Agent<M>,
+        pending_approvals: PendingApprovals,
+    ) -> Self {
         Self {
             session_id: session_id.into(),
             agent,
+            pending_approvals,
         }
     }
 
@@ -153,11 +245,16 @@ impl<M: Model> AgentSession<M> {
         &self.session_id
     }
 
+    pub fn pending_approvals(&self) -> PendingApprovals {
+        Arc::clone(&self.pending_approvals)
+    }
+
     /// Emits the initial handshake event describing the session and registered tools.
     pub fn start(&self, sink: &mut impl EventSink) {
         sink.emit(Event::SessionReady {
             session_id: self.session_id.clone(),
             tools: self.agent.tool_specs(),
+            permission_mode: self.agent.permission_mode(),
         });
     }
 
@@ -165,11 +262,16 @@ impl<M: Model> AgentSession<M> {
     pub fn handle(&mut self, op: Op, sink: &mut impl EventSink) -> SessionStatus {
         match op {
             Op::Prompt { id, input } => {
-                let result = self.agent.prompt_with_events(&input, |event| {
-                    if let Some(mapped) = map_agent_event(&id, event) {
-                        sink.emit(mapped);
-                    }
-                });
+                let mut gate = OutOfBandApprovalGate::new(Arc::clone(&self.pending_approvals));
+                let result = self.agent.prompt_with_gate(
+                    &input,
+                    |event| {
+                        if let Some(mapped) = map_agent_event(&id, event) {
+                            sink.emit(mapped);
+                        }
+                    },
+                    &mut gate,
+                );
                 match result {
                     Ok(outcome) => {
                         sink.emit(Event::TurnCompleted {
@@ -189,7 +291,13 @@ impl<M: Model> AgentSession<M> {
                 }
                 SessionStatus::Active
             }
+            Op::SetPermissionMode { id, mode } => {
+                self.agent.set_permission_mode(mode);
+                sink.emit(Event::PermissionModeChanged { op_id: id, mode });
+                SessionStatus::Active
+            }
             Op::Reset { id } => {
+                deny_all_pending(&self.pending_approvals);
                 self.agent.reset();
                 sink.emit(Event::SessionReset { op_id: id });
                 SessionStatus::Active
@@ -209,6 +317,7 @@ impl<M: Model> AgentSession<M> {
                 SessionStatus::Active
             }
             Op::Shutdown { id } => {
+                deny_all_pending(&self.pending_approvals);
                 sink.emit(Event::ShutdownAck { op_id: id });
                 SessionStatus::Shutdown
             }
@@ -245,13 +354,33 @@ fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
             text,
             tool_call_count,
         }),
+        AgentEvent::ApprovalRequired {
+            step,
+            approval_id,
+            call,
+            reason,
+        } => Some(Event::ApprovalRequired {
+            op_id,
+            approval_id,
+            step,
+            call,
+            reason,
+        }),
+        AgentEvent::ApprovalResolved {
+            approval_id,
+            decision,
+            ..
+        } => Some(Event::ApprovalResolved {
+            op_id,
+            approval_id,
+            decision,
+        }),
         AgentEvent::ToolStart { step, call } => Some(Event::ToolStarted { op_id, step, call }),
         AgentEvent::ToolEnd { step, result } => Some(Event::ToolFinished {
             op_id,
             step,
             result,
         }),
-        // TurnCompleted carries the final reply and is emitted right after prompt_with_events returns.
         AgentEvent::TurnEnd { .. } => None,
     }
 }

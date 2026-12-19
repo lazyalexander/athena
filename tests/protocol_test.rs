@@ -56,7 +56,7 @@ fn session_maps_prompt_tools_and_control_ops_to_events() {
     session.start(&mut events);
     assert!(matches!(
         &events[0],
-        Event::SessionReady { session_id, tools } if session_id == "s-1" && tools.len() == 1
+        Event::SessionReady { session_id, tools, .. } if session_id == "s-1" && tools.len() == 1
     ));
 
     events.clear();

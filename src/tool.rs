@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
-use crate::types::{ToolCall, ToolResult, ToolSpec};
+use crate::types::{ToolCall, ToolResult, ToolRisk, ToolSpec};
 
 /// Minimal synchronous tool contract.
 pub trait Tool: Send {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ReadOnly
+    }
     fn execute(&self, args: &str) -> Result<String, String>;
 }
 
@@ -16,6 +19,7 @@ where
 {
     name: String,
     description: String,
+    risk: ToolRisk,
     handler: F,
 }
 
@@ -27,6 +31,16 @@ where
         Self {
             name: name.into(),
             description: description.into(),
+            risk: ToolRisk::ReadOnly,
+            handler,
+        }
+    }
+
+    pub fn sensitive(name: impl Into<String>, description: impl Into<String>, handler: F) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            risk: ToolRisk::Sensitive,
             handler,
         }
     }
@@ -42,6 +56,10 @@ where
 
     fn description(&self) -> &str {
         &self.description
+    }
+
+    fn risk(&self) -> ToolRisk {
+        self.risk
     }
 
     fn execute(&self, args: &str) -> Result<String, String> {
@@ -70,8 +88,17 @@ impl ToolRegistry {
             .map(|tool| ToolSpec {
                 name: tool.name().to_string(),
                 description: tool.description().to_string(),
+                risk: tool.risk(),
             })
             .collect()
+    }
+
+    /// Returns the declared risk level of `name` (`ReadOnly` if unregistered so unknown calls fail fast).
+    pub fn risk_of(&self, name: &str) -> ToolRisk {
+        self.tools
+            .get(name)
+            .map(|tool| tool.risk())
+            .unwrap_or(ToolRisk::ReadOnly)
     }
 
     /// Executes a tool call. Unknown tools and execution failures are returned as

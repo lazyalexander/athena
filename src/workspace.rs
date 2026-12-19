@@ -81,6 +81,16 @@ impl Workspace {
             return Ok(real);
         }
 
+        if let Some(parent) = normalized.parent()
+            && parent.exists()
+        {
+            let real_parent = fs::canonicalize(parent)
+                .map_err(|e| format!("failed to resolve parent path: {e}"))?;
+            if !real_parent.starts_with(&self.root) {
+                return Err("symlink parent escapes workspace root".into());
+            }
+        }
+
         Ok(normalized)
     }
 
@@ -127,9 +137,23 @@ impl Workspace {
         }
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
+
+    pub fn write_file(&self, rel: &str, content: &str) -> Result<String, String> {
+        let trimmed = rel.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return Err("file path is required".into());
+        }
+        let target = self.resolve_inside(trimmed)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create parent directory: {e}"))?;
+        }
+        fs::write(&target, content).map_err(|e| format!("failed to write {trimmed}: {e}"))?;
+        Ok(format!("wrote {} bytes to {trimmed}", content.len()))
+    }
 }
 
-/// Registers workspace-scoped file inspection tools on a `ToolRegistry`.
+/// Registers workspace-scoped file inspection and write tools on a `ToolRegistry`.
 pub fn register_workspace_tools(tools: &mut ToolRegistry, workspace: Workspace) {
     let ws_list = workspace.clone();
     tools.register(FnTool::new(
@@ -145,10 +169,22 @@ pub fn register_workspace_tools(tools: &mut ToolRegistry, workspace: Workspace) 
         },
     ));
 
-    let ws_read = workspace;
+    let ws_read = workspace.clone();
     tools.register(FnTool::new(
         "read_file",
         "Reads a UTF-8 file relative to the current workspace root.",
         move |args| ws_read.read_file(args),
+    ));
+
+    let ws_write = workspace;
+    tools.register(FnTool::sensitive(
+        "write_file",
+        "Writes content to a relative file path inside the workspace (format: '<path>\\n<content>').",
+        move |args| {
+            let (path, content) = args
+                .split_once('\n')
+                .ok_or_else(|| "expected '<path>\\n<content>'".to_string())?;
+            ws_write.write_file(path, content)
+        },
     ));
 }

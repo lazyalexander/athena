@@ -9,6 +9,87 @@ pub enum Role {
     Tool,
 }
 
+/// Permission prompting policy for tool calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionMode {
+    /// Execute all tools without prompting.
+    Never,
+    /// Prompt only for tools marked `ToolRisk::Sensitive`.
+    #[default]
+    WhenNecessary,
+    /// Prompt before every tool execution.
+    Always,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::WhenNecessary => "when_necessary",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "never" | "none" | "off" => Some(Self::Never),
+            "when_necessary" | "necessary" | "auto" => Some(Self::WhenNecessary),
+            "always" | "all" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
+/// Risk level declared by a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolRisk {
+    #[default]
+    ReadOnly,
+    Sensitive,
+}
+
+impl ToolRisk {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Sensitive => "sensitive",
+        }
+    }
+}
+
+/// Evaluates whether a tool call requires interactive user approval under `mode`.
+pub fn needs_approval(mode: PermissionMode, risk: ToolRisk) -> bool {
+    match mode {
+        PermissionMode::Never => false,
+        PermissionMode::WhenNecessary => risk == ToolRisk::Sensitive,
+        PermissionMode::Always => true,
+    }
+}
+
+/// Decision returned by a user/frontend for a pending tool approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+}
+
+impl ApprovalDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "allow" | "yes" | "y" | "approve" => Some(Self::Allow),
+            "deny" | "no" | "n" | "reject" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
 /// A single tool invocation requested by the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
@@ -78,11 +159,12 @@ impl Message {
     }
 }
 
-/// Metadata exposed to the model describing an available tool.
+/// Metadata exposed to the model and frontends describing an available tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
+    pub risk: ToolRisk,
 }
 
 /// Normalized response returned from a single model call.
@@ -127,6 +209,17 @@ pub enum AgentEvent {
         text: String,
         tool_call_count: usize,
     },
+    ApprovalRequired {
+        step: usize,
+        approval_id: String,
+        call: ToolCall,
+        reason: String,
+    },
+    ApprovalResolved {
+        step: usize,
+        approval_id: String,
+        decision: ApprovalDecision,
+    },
     ToolStart {
         step: usize,
         call: ToolCall,
@@ -154,6 +247,7 @@ pub struct TurnOutcome {
 pub struct AgentConfig {
     pub system_prompt: String,
     pub max_steps: usize,
+    pub permission_mode: PermissionMode,
 }
 
 impl Default for AgentConfig {
@@ -162,6 +256,7 @@ impl Default for AgentConfig {
             system_prompt: "You are Athena, a minimalist personal assistant. Use tools when needed and answer concisely."
                 .to_string(),
             max_steps: 12,
+            permission_mode: PermissionMode::WhenNecessary,
         }
     }
 }

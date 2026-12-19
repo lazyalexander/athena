@@ -1,19 +1,86 @@
 use crate::model::Model;
 use crate::tool::ToolRegistry;
-use crate::types::{AgentConfig, AgentError, AgentEvent, Message, StopReason, TurnOutcome};
+use crate::types::{
+    AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason,
+    ToolCall, ToolResult, TurnOutcome, needs_approval,
+};
 
-/// Runs a single user turn through the model <-> tool ReAct loop.
+/// Hook invoked by `run_turn_with_gate` whenever `PermissionMode` requires user approval.
+pub trait ApprovalGate {
+    /// Called immediately before `AgentEvent::ApprovalRequired` is emitted so async
+    /// channels can register the pending `approval_id` before any frontend observes it.
+    fn prepare(&mut self, _approval_id: &str) {}
+
+    fn request(
+        &mut self,
+        step: usize,
+        approval_id: &str,
+        call: &ToolCall,
+        reason: &str,
+    ) -> ApprovalDecision;
+}
+
+impl<F> ApprovalGate for F
+where
+    F: FnMut(usize, &str, &ToolCall, &str) -> ApprovalDecision,
+{
+    fn request(
+        &mut self,
+        step: usize,
+        approval_id: &str,
+        call: &ToolCall,
+        reason: &str,
+    ) -> ApprovalDecision {
+        self(step, approval_id, call, reason)
+    }
+}
+
+/// Gate that automatically approves every tool call (used by direct non-interactive `run_turn`).
+pub struct AllowAllGate;
+
+impl ApprovalGate for AllowAllGate {
+    fn request(
+        &mut self,
+        _step: usize,
+        _approval_id: &str,
+        _call: &ToolCall,
+        _reason: &str,
+    ) -> ApprovalDecision {
+        ApprovalDecision::Allow
+    }
+}
+
+/// Runs a single user turn through the model <-> tool ReAct loop without interactive prompting.
 pub fn run_turn<M, F>(
     model: &mut M,
     tools: &ToolRegistry,
     config: &AgentConfig,
     history: &mut Vec<Message>,
     input: &str,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<TurnOutcome, AgentError>
 where
     M: Model + ?Sized,
     F: FnMut(AgentEvent),
+{
+    let mut gate = AllowAllGate;
+    run_turn_with_gate(model, tools, config, history, input, on_event, &mut gate)
+}
+
+/// Runs a single user turn with a pluggable `ApprovalGate` for permission enforcement.
+pub fn run_turn_with_gate<M, F, G>(
+    model: &mut M,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
+    history: &mut Vec<Message>,
+    input: &str,
+    mut on_event: F,
+    gate: &mut G,
+) -> Result<TurnOutcome, AgentError>
+where
+    M: Model + ?Sized,
+    F: FnMut(AgentEvent),
+    G: ApprovalGate + ?Sized,
 {
     if config.max_steps == 0 {
         return Err(AgentError::InvalidConfig(
@@ -59,7 +126,48 @@ where
             });
         }
 
-        for call in &output.tool_calls {
+        for (idx, call) in output.tool_calls.iter().enumerate() {
+            let risk = tools.risk_of(&call.name);
+            if needs_approval(config.permission_mode, risk) {
+                let approval_id = format!("appr_{step}_{}", idx + 1);
+                let reason = match config.permission_mode {
+                    PermissionMode::Always => "always-ask policy requires approval",
+                    PermissionMode::WhenNecessary => "sensitive tool requires approval",
+                    PermissionMode::Never => unreachable!(),
+                };
+
+                gate.prepare(&approval_id);
+                on_event(AgentEvent::ApprovalRequired {
+                    step,
+                    approval_id: approval_id.clone(),
+                    call: call.clone(),
+                    reason: reason.to_string(),
+                });
+
+                let decision = gate.request(step, &approval_id, call, reason);
+
+                on_event(AgentEvent::ApprovalResolved {
+                    step,
+                    approval_id,
+                    decision,
+                });
+
+                if decision == ApprovalDecision::Deny {
+                    let result = ToolResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: format!("permission denied by user for tool: {}", call.name),
+                        is_error: true,
+                    };
+                    on_event(AgentEvent::ToolEnd {
+                        step,
+                        result: result.clone(),
+                    });
+                    history.push(Message::tool_result(&result));
+                    continue;
+                }
+            }
+
             on_event(AgentEvent::ToolStart {
                 step,
                 call: call.clone(),

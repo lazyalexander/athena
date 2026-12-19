@@ -54,6 +54,11 @@
           </div>
 
           <div class="topbar-actions">
+            <div class="perm-switch" role="group" aria-label="Permission mode">
+              <button type="button" class="perm-btn" data-perm="never">Never</button>
+              <button type="button" class="perm-btn" data-perm="when_necessary">When Needed</button>
+              <button type="button" class="perm-btn" data-perm="always">Always</button>
+            </div>
             <div id="tools-bar" class="tools-bar" aria-label="Registered tools"></div>
             <div class="conn-pill">
               <span id="status-dot" class="status-dot" data-state="offline"></span>
@@ -76,15 +81,15 @@
 
         <main id="timeline" class="timeline">
           <section id="empty-state" class="empty-state">
-            <div class="empty-badge">1 Session · 1 Thread · Workspace Scoped</div>
+            <div class="empty-badge">1 Session · 1 Thread · Permission Gated</div>
             <h2>Ready inside your workspace</h2>
             <p>
-              Each workspace maps to a local folder, and each session runs on its own dedicated thread with an exclusive lock across tabs.
+              Switch between <strong>Never</strong>, <strong>When Needed</strong> (prompts on sensitive tools like <code>write_file</code>), and <strong>Always</strong>.
             </p>
             <div class="demo-chips">
               <button type="button" class="chip" data-demo="ls">ls</button>
               <button type="button" class="chip" data-demo="read Cargo.toml">read Cargo.toml</button>
-              <button type="button" class="chip" data-demo="echo hello athena">echo hello athena</button>
+              <button type="button" class="chip" data-demo="write .athena-note.txt hello from athena">write .athena-note.txt</button>
               <button type="button" class="chip" data-demo="time">time</button>
             </div>
           </section>
@@ -94,7 +99,7 @@
           <textarea
             id="prompt-input"
             rows="2"
-            placeholder="Ask Athena or try 'ls', 'read Cargo.toml'... (Enter to send)"
+            placeholder="Ask Athena or try 'ls', 'write .athena-note.txt hello'... (Enter to send)"
           ></textarea>
           <button id="send-btn" class="btn-primary" type="submit">Send</button>
         </form>

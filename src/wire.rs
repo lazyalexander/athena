@@ -8,9 +8,12 @@ use crate::types::{Message, Role, StopReason, ToolCall, ToolResult, ToolSpec};
 pub fn event_type(event: &Event) -> &'static str {
     match event {
         Event::SessionReady { .. } => "session_ready",
+        Event::PermissionModeChanged { .. } => "permission_mode_changed",
         Event::TurnStarted { .. } => "turn_started",
         Event::StepStarted { .. } => "step_started",
         Event::ModelOutput { .. } => "model_output",
+        Event::ApprovalRequired { .. } => "approval_required",
+        Event::ApprovalResolved { .. } => "approval_resolved",
         Event::ToolStarted { .. } => "tool_started",
         Event::ToolFinished { .. } => "tool_finished",
         Event::TurnCompleted { .. } => "turn_completed",
@@ -88,12 +91,24 @@ pub fn event_to_json(event: &Event) -> String {
     push_kv_str(&mut out, "type", event_type(event));
 
     match event {
-        Event::SessionReady { session_id, tools } => {
+        Event::SessionReady {
+            session_id,
+            tools,
+            permission_mode,
+        } => {
             out.push(',');
             push_kv_str(&mut out, "session_id", session_id);
             out.push(',');
+            push_kv_str(&mut out, "permission_mode", permission_mode.as_str());
+            out.push(',');
             push_key(&mut out, "tools");
             push_array(&mut out, tools, push_tool_spec);
+        }
+        Event::PermissionModeChanged { op_id, mode } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(&mut out, "mode", mode.as_str());
         }
         Event::TurnStarted { op_id } => {
             out.push(',');
@@ -119,6 +134,37 @@ pub fn event_to_json(event: &Event) -> String {
             push_kv_str(&mut out, "text", text);
             out.push(',');
             push_kv_usize(&mut out, "tool_call_count", *tool_call_count);
+        }
+        Event::ApprovalRequired {
+            op_id,
+            approval_id,
+            step,
+            call,
+            reason,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(&mut out, "approval_id", approval_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+            out.push(',');
+            push_key(&mut out, "call");
+            push_tool_call(&mut out, call);
+            out.push(',');
+            push_kv_str(&mut out, "reason", reason);
+        }
+        Event::ApprovalResolved {
+            op_id,
+            approval_id,
+            decision,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(&mut out, "approval_id", approval_id);
+            out.push(',');
+            push_kv_str(&mut out, "decision", decision.as_str());
         }
         Event::ToolStarted { op_id, step, call } => {
             out.push(',');
@@ -223,6 +269,8 @@ fn push_session_info(out: &mut String, info: &SessionInfo) {
         None => out.push_str("null"),
     }
     out.push(',');
+    push_kv_str(out, "permission_mode", info.permission_mode.as_str());
+    out.push(',');
     push_key(out, "tools");
     push_array(out, &info.tools, push_tool_spec);
     out.push('}');
@@ -249,6 +297,8 @@ fn push_tool_spec(out: &mut String, spec: &ToolSpec) {
     push_kv_str(out, "name", &spec.name);
     out.push(',');
     push_kv_str(out, "description", &spec.description);
+    out.push(',');
+    push_kv_str(out, "risk", spec.risk.as_str());
     out.push('}');
 }
 
