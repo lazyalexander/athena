@@ -185,6 +185,10 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     let mut reader2 = BufReader::new(sse_tab2);
     let buf2 = read_sse_until(&mut reader2, "\"type\":\"session_locked\"");
     assert!(buf2.contains("\"locked_by\":\"tab-1\""));
+    let buf2_state = read_sse_until(&mut reader2, "\"type\":\"state_snapshot\"");
+    assert!(buf2_state.contains("\"observer_count\":1"));
+    let tab1_presence = read_sse_until(&mut reader1, "\"observer_count\":1");
+    assert!(tab1_presence.contains("\"observer_count\":1"));
 
     let locked_perm = json_post(
         addr,

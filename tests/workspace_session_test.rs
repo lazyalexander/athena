@@ -153,3 +153,50 @@ fn one_session_uses_one_dedicated_thread_and_locks_concurrent_clients() {
     drop(mgr);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stale_conn_disconnect_does_not_drop_newer_lock_and_observers_deduplicate() {
+    let dir = temp_dir("athena_conn_guard");
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let factory = Box::new(|ws: &Workspace| {
+        let mut tools = ToolRegistry::new();
+        register_workspace_tools(&mut tools, ws.clone());
+        Agent::new(ThreadRecordingModel, tools, AgentConfig::default())
+    });
+
+    let mut mgr = SessionManager::new(factory, ev_tx);
+    let ws = mgr.open_workspace(&dir).unwrap();
+    let s1 = mgr.create_session(&ws.id, None).unwrap();
+    let _ = ev_rx.recv().unwrap();
+
+    // Tab A connects with conn_id=1, then refreshes -> conn_id=2 arrives BEFORE conn_id=1 closes.
+    mgr.acquire_lock_with_conn(&s1.id, "tab-a", 1).unwrap();
+    mgr.acquire_lock_with_conn(&s1.id, "tab-a", 2).unwrap();
+
+    // Stale disconnect for conn_id=1 must NOT release the lock held by conn_id=2!
+    assert!(!mgr.release_if_conn(&s1.id, "tab-a", 1));
+    assert_eq!(
+        mgr.session_info(&s1.id).unwrap().locked_by.as_deref(),
+        Some("tab-a")
+    );
+
+    // Tab B connects twice (reconnecting) -> counted once as observer.
+    assert!(mgr.acquire_lock_with_conn(&s1.id, "tab-b", 10).is_err());
+    assert!(mgr.acquire_lock_with_conn(&s1.id, "tab-b", 11).is_err());
+    assert_eq!(mgr.session_info(&s1.id).unwrap().observer_count, 1);
+
+    // Stale observer conn_id=10 disconnect must NOT remove conn_id=11.
+    assert!(!mgr.release_if_conn(&s1.id, "tab-b", 10));
+    assert_eq!(mgr.session_info(&s1.id).unwrap().observer_count, 1);
+
+    // Matching conn_id=11 removes observer cleanly.
+    assert!(mgr.release_if_conn(&s1.id, "tab-b", 11));
+    assert_eq!(mgr.session_info(&s1.id).unwrap().observer_count, 0);
+
+    // Matching conn_id=2 releases writer lock cleanly.
+    assert!(mgr.release_if_conn(&s1.id, "tab-a", 2));
+    assert_eq!(mgr.session_info(&s1.id).unwrap().locked_by, None);
+
+    drop(mgr);
+    let _ = fs::remove_dir_all(&dir);
+}

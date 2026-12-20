@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -39,7 +39,14 @@ trait SessionBackend: Send {
         session_id: &str,
         client_id: &str,
     ) -> Result<SessionInfo, SessionError>;
+    fn acquire_lock_with_conn(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        conn_id: u64,
+    ) -> Result<SessionInfo, SessionError>;
     fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool;
+    fn release_if_conn(&mut self, session_id: &str, client_id: &str, conn_id: u64) -> bool;
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
     fn resolve_approval(
         &mut self,
@@ -73,8 +80,21 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
         SessionManager::acquire_lock(self, session_id, client_id)
     }
 
+    fn acquire_lock_with_conn(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        conn_id: u64,
+    ) -> Result<SessionInfo, SessionError> {
+        SessionManager::acquire_lock_with_conn(self, session_id, client_id, conn_id)
+    }
+
     fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool {
         SessionManager::release_lock(self, session_id, client_id)
+    }
+
+    fn release_if_conn(&mut self, session_id: &str, client_id: &str, conn_id: u64) -> bool {
+        SessionManager::release_if_conn(self, session_id, client_id, conn_id)
     }
 
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
@@ -103,6 +123,7 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
 struct SseSubscriber {
     session_id: String,
     client_id: String,
+    conn_id: u64,
     holds_lock: bool,
     stream: TcpStream,
 }
@@ -112,6 +133,7 @@ struct SharedState {
     subscribers: Mutex<Vec<SseSubscriber>>,
     next_op_id: AtomicUsize,
     next_client_id: AtomicUsize,
+    next_conn_id: AtomicU64,
     shutting_down: AtomicBool,
 }
 
@@ -126,6 +148,10 @@ impl SharedState {
         format!("client_{id}")
     }
 
+    fn next_conn_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn broadcast_state(&self) {
         let snap = match self.manager.lock() {
             Ok(mgr) => mgr.snapshot(),
@@ -136,59 +162,67 @@ impl SharedState {
     }
 
     fn write_to_session(&self, session_id: &str, frame: &str) {
-        let released = {
+        let dropped = {
             let Ok(mut subs) = self.subscribers.lock() else {
                 return;
             };
-            let mut dropped_holders = Vec::new();
+            let mut dropped_conns = Vec::new();
             subs.retain_mut(|sub| {
                 if sub.session_id != session_id || !sub.holds_lock {
                     return true;
                 }
                 let ok =
                     sub.stream.write_all(frame.as_bytes()).is_ok() && sub.stream.flush().is_ok();
-                if !ok && sub.holds_lock {
-                    dropped_holders.push((sub.session_id.clone(), sub.client_id.clone()));
+                if !ok {
+                    dropped_conns.push((
+                        sub.session_id.clone(),
+                        sub.client_id.clone(),
+                        sub.conn_id,
+                    ));
                 }
                 ok
             });
-            dropped_holders
+            dropped_conns
         };
-        self.release_dropped(released);
+        self.release_dropped(dropped);
     }
 
     fn write_to_all(&self, frame: &str) {
-        let released = {
+        let dropped = {
             let Ok(mut subs) = self.subscribers.lock() else {
                 return;
             };
-            let mut dropped_holders = Vec::new();
+            let mut dropped_conns = Vec::new();
             subs.retain_mut(|sub| {
                 let ok =
                     sub.stream.write_all(frame.as_bytes()).is_ok() && sub.stream.flush().is_ok();
-                if !ok && sub.holds_lock {
-                    dropped_holders.push((sub.session_id.clone(), sub.client_id.clone()));
+                if !ok {
+                    dropped_conns.push((
+                        sub.session_id.clone(),
+                        sub.client_id.clone(),
+                        sub.conn_id,
+                    ));
                 }
                 ok
             });
-            dropped_holders
+            dropped_conns
         };
-        self.release_dropped(released);
+        self.release_dropped(dropped);
     }
 
-    fn release_dropped(&self, dropped: Vec<(String, String)>) {
+    fn release_dropped(&self, dropped: Vec<(String, String, u64)>) {
         if dropped.is_empty() {
             return;
         }
-        let mut any_released = false;
+        let mut any_changed = false;
         if let Ok(mut mgr) = self.manager.lock() {
-            for (sid, cid) in dropped {
-                if mgr.release_lock(&sid, &cid) {
-                    any_released = true;
+            for (sid, cid, conn_id) in dropped {
+                if mgr.release_if_conn(&sid, &cid, conn_id) {
+                    any_changed = true;
                 }
             }
         }
-        if any_released {
+        if any_changed {
             let snap = match self.manager.lock() {
                 Ok(mgr) => mgr.snapshot(),
                 Err(_) => return,
@@ -234,6 +268,7 @@ impl WebServer {
             subscribers: Mutex::new(Vec::new()),
             next_op_id: AtomicUsize::new(1),
             next_client_id: AtomicUsize::new(1),
+            next_conn_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
         });
 
@@ -650,6 +685,9 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 .get("client_id")
                 .cloned()
                 .unwrap_or_else(|| state.next_client_id());
+            let conn_id = state.next_conn_id();
+
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
             let (lock_res, snap) = {
                 let Ok(mut mgr) = state.manager.lock() else {
@@ -659,7 +697,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                         r#"{"ok":false,"error":"lock_poisoned"}"#,
                     );
                 };
-                let lock_res = mgr.acquire_lock(&session_id, &client_id);
+                let lock_res = mgr.acquire_lock_with_conn(&session_id, &client_id, conn_id);
                 let snap = mgr.snapshot();
                 (lock_res, snap)
             };
@@ -667,7 +705,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
             match lock_res {
                 Ok(info) => {
                     stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n",
                     )?;
                     let ready = Event::SessionReady {
                         session_id: info.id.clone(),
@@ -681,9 +719,11 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                     stream.flush()?;
 
                     if let Ok(mut subs) = state.subscribers.lock() {
+                        subs.retain(|s| !(s.session_id == session_id && s.client_id == client_id));
                         subs.push(SseSubscriber {
                             session_id,
                             client_id,
+                            conn_id,
                             holds_lock: true,
                             stream,
                         });
@@ -696,7 +736,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                     locked_by,
                 }) => {
                     stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n",
                     )?;
                     stream.write_all(
                         format_raw_sse(
@@ -711,13 +751,16 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                     stream.flush()?;
 
                     if let Ok(mut subs) = state.subscribers.lock() {
+                        subs.retain(|s| !(s.session_id == session_id && s.client_id == client_id));
                         subs.push(SseSubscriber {
                             session_id,
                             client_id,
+                            conn_id,
                             holds_lock: false,
                             stream,
                         });
                     }
+                    state.broadcast_state();
                     Ok(())
                 }
                 Err(err) => write_json(

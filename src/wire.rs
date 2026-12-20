@@ -269,6 +269,8 @@ fn push_session_info(out: &mut String, info: &SessionInfo) {
         None => out.push_str("null"),
     }
     out.push(',');
+    push_kv_usize(out, "observer_count", info.observer_count);
+    out.push(',');
     push_kv_str(out, "permission_mode", info.permission_mode.as_str());
     out.push(',');
     push_key(out, "tools");

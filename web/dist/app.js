@@ -764,6 +764,7 @@ var clientBadge = requireEl("client-badge");
 var workspacePathEl = requireEl("workspace-path");
 var sessionMeta = requireEl("session-meta");
 var threadMeta = requireEl("thread-meta");
+var presencePill = requireEl("presence-pill");
 var toolsBar = requireEl("tools-bar");
 var permButtons = Array.from(document.querySelectorAll("[data-perm]"));
 var workspaceListEl = requireEl("workspace-list");
@@ -890,6 +891,11 @@ function renderSidebar() {
     currentPermissionMode = activeSession.permission_mode;
     sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
     threadMeta.replaceChildren(createPixelIcon("thread", 12), document.createTextNode(activeSession.thread_name));
+    const activeOps = activeSession.locked_by ? 1 : 0;
+    const watchers = activeSession.observer_count ?? 0;
+    const presenceLabel = watchers > 0 ? `${activeOps} active · ${watchers} watching` : `${activeOps} active`;
+    presencePill.classList.toggle("has-watchers", watchers > 0);
+    presencePill.replaceChildren(createPixelIcon("user", 12), document.createTextNode(presenceLabel));
     renderPermissionButtons();
   }
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
@@ -954,7 +960,7 @@ function renderSidebar() {
     top.append(head, pill);
     const sub = document.createElement("span");
     sub.className = "nav-sub";
-    sub.textContent = `${sess.id} · ${sess.permission_mode}`;
+    sub.textContent = `${sess.id} · ${sess.permission_mode}${sess.observer_count > 0 ? ` · +${sess.observer_count} watching` : ""}`;
     btn.append(top, sub);
     btn.addEventListener("click", () => {
       if (sess.id !== activeSessionId) {

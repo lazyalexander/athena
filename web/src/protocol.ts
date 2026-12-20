@@ -41,6 +41,7 @@ export interface SessionInfo {
   title: string;
   thread_name: string;
   locked_by: string | null;
+  observer_count: number;
   permission_mode: PermissionMode;
   tools: ToolSpec[];
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -33,6 +33,7 @@ pub struct SessionInfo {
     pub title: String,
     pub thread_name: String,
     pub locked_by: Option<String>,
+    pub observer_count: usize,
     pub permission_mode: PermissionMode,
     pub tools: Vec<ToolSpec>,
 }
@@ -157,6 +158,8 @@ struct SessionEntry {
     workspace_root: PathBuf,
     op_tx: Sender<Op>,
     pending_approvals: PendingApprovals,
+    writer_conn_id: Option<u64>,
+    observer_conns: HashMap<String, u64>,
     worker: Option<thread::JoinHandle<()>>,
     file_lock: Option<SessionFileLock>,
 }
@@ -178,6 +181,7 @@ impl Drop for SessionEntry {
 /// Guarantees:
 /// 1. Each session is owned and executed exclusively by a single dedicated worker thread.
 /// 2. Each session can only be locked/controlled by one client/UI at a time.
+/// 3. Tracks active observers with per-connection IDs to prevent refresh race conditions.
 pub struct SessionManager<M: Model + Send + 'static> {
     workspaces: BTreeMap<String, Workspace>,
     sessions: BTreeMap<String, SessionEntry>,
@@ -281,6 +285,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             title,
             thread_name,
             locked_by: None,
+            observer_count: 0,
             permission_mode,
             tools,
         };
@@ -292,6 +297,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                 workspace_root: ws.root,
                 op_tx,
                 pending_approvals,
+                writer_conn_id: None,
+                observer_conns: HashMap::new(),
                 worker: Some(worker),
                 file_lock: None,
             },
@@ -300,12 +307,32 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         Ok(info)
     }
 
-    /// Acquires exclusive control of `session_id` for `client_id`.
-    /// Fails with `SessionError::Locked` if held by a different client or another OS process.
+    /// Acquires exclusive control of `session_id` for `client_id` without a specific connection ID.
     pub fn acquire_lock(
         &mut self,
         session_id: &str,
         client_id: &str,
+    ) -> Result<SessionInfo, SessionError> {
+        self.acquire_lock_internal(session_id, client_id, None)
+    }
+
+    /// Acquires exclusive control for a specific connection (`conn_id`).
+    /// If already locked by another client, registers `client_id` as a deduplicated passive observer
+    /// and returns `SessionError::Locked`.
+    pub fn acquire_lock_with_conn(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        conn_id: u64,
+    ) -> Result<SessionInfo, SessionError> {
+        self.acquire_lock_internal(session_id, client_id, Some(conn_id))
+    }
+
+    fn acquire_lock_internal(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        conn_id: Option<u64>,
     ) -> Result<SessionInfo, SessionError> {
         let entry = self
             .sessions
@@ -314,8 +341,19 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
         if let Some(holder) = &entry.info.locked_by {
             if holder == client_id {
+                if let Some(cid) = conn_id {
+                    entry.writer_conn_id = Some(cid);
+                }
+                entry.observer_conns.remove(client_id);
+                entry.info.observer_count = entry.observer_conns.len();
                 return Ok(entry.info.clone());
             }
+
+            if let Some(cid) = conn_id {
+                entry.observer_conns.insert(client_id.to_string(), cid);
+                entry.info.observer_count = entry.observer_conns.len();
+            }
+
             return Err(SessionError::Locked {
                 session_id: session_id.to_string(),
                 locked_by: holder.clone(),
@@ -326,6 +364,10 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             match SessionFileLock::acquire(&entry.workspace_root, session_id, client_id) {
                 Ok(lock) => entry.file_lock = Some(lock),
                 Err(holder) => {
+                    if let Some(cid) = conn_id {
+                        entry.observer_conns.insert(client_id.to_string(), cid);
+                        entry.info.observer_count = entry.observer_conns.len();
+                    }
                     return Err(SessionError::Locked {
                         session_id: session_id.to_string(),
                         locked_by: holder,
@@ -335,31 +377,78 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         }
 
         entry.info.locked_by = Some(client_id.to_string());
+        if let Some(cid) = conn_id {
+            entry.writer_conn_id = Some(cid);
+        }
+        entry.observer_conns.remove(client_id);
+        entry.info.observer_count = entry.observer_conns.len();
         Ok(entry.info.clone())
     }
 
-    /// Releases the exclusive lock if `client_id` currently owns it, denying any hanging approvals.
+    /// Unconditionally releases the exclusive lock if `client_id` currently owns it.
     pub fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool {
         let Some(entry) = self.sessions.get_mut(session_id) else {
             return false;
         };
+        let mut changed = false;
         if entry.info.locked_by.as_deref() == Some(client_id) {
             deny_all_pending(&entry.pending_approvals);
             entry.info.locked_by = None;
+            entry.writer_conn_id = None;
             entry.file_lock.take();
-            return true;
+            changed = true;
         }
-        false
+        if entry.observer_conns.remove(client_id).is_some() {
+            entry.info.observer_count = entry.observer_conns.len();
+            changed = true;
+        }
+        changed
     }
 
-    /// Releases every session lock held by `client_id`.
+    /// Releases a writer lock or observer entry ONLY if its stored `conn_id` matches.
+    /// Prevents a stale disconnect from an older page refresh from dropping a newer connection's lock.
+    pub fn release_if_conn(&mut self, session_id: &str, client_id: &str, conn_id: u64) -> bool {
+        let Some(entry) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        let mut changed = false;
+
+        if entry.info.locked_by.as_deref() == Some(client_id)
+            && entry.writer_conn_id == Some(conn_id)
+        {
+            deny_all_pending(&entry.pending_approvals);
+            entry.info.locked_by = None;
+            entry.writer_conn_id = None;
+            entry.file_lock.take();
+            changed = true;
+        }
+
+        if entry.observer_conns.get(client_id) == Some(&conn_id) {
+            entry.observer_conns.remove(client_id);
+            entry.info.observer_count = entry.observer_conns.len();
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Releases every session lock and observer record held by `client_id`.
     pub fn release_all_for_client(&mut self, client_id: &str) -> Vec<String> {
         let mut released = Vec::new();
         for (sid, entry) in &mut self.sessions {
+            let mut changed = false;
             if entry.info.locked_by.as_deref() == Some(client_id) {
                 deny_all_pending(&entry.pending_approvals);
                 entry.info.locked_by = None;
+                entry.writer_conn_id = None;
                 entry.file_lock.take();
+                changed = true;
+            }
+            if entry.observer_conns.remove(client_id).is_some() {
+                entry.info.observer_count = entry.observer_conns.len();
+                changed = true;
+            }
+            if changed {
                 released.push(sid.clone());
             }
         }

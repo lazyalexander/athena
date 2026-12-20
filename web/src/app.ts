@@ -77,6 +77,7 @@ const clientBadge = requireEl<HTMLElement>("client-badge");
 const workspacePathEl = requireEl<HTMLElement>("workspace-path");
 const sessionMeta = requireEl<HTMLElement>("session-meta");
 const threadMeta = requireEl<HTMLElement>("thread-meta");
+const presencePill = requireEl<HTMLElement>("presence-pill");
 const toolsBar = requireEl<HTMLElement>("tools-bar");
 const permButtons = Array.from(
   document.querySelectorAll<HTMLButtonElement>("[data-perm]")
@@ -226,6 +227,15 @@ function renderSidebar(): void {
       createPixelIcon("thread", 12),
       document.createTextNode(activeSession.thread_name)
     );
+    const activeOps = activeSession.locked_by ? 1 : 0;
+    const watchers = activeSession.observer_count ?? 0;
+    const presenceLabel =
+      watchers > 0 ? `${activeOps} active · ${watchers} watching` : `${activeOps} active`;
+    presencePill.classList.toggle("has-watchers", watchers > 0);
+    presencePill.replaceChildren(
+      createPixelIcon("user", 12),
+      document.createTextNode(presenceLabel)
+    );
     renderPermissionButtons();
   }
 
@@ -301,7 +311,7 @@ function renderSidebar(): void {
 
     const sub = document.createElement("span");
     sub.className = "nav-sub";
-    sub.textContent = `${sess.id} · ${sess.permission_mode}`;
+    sub.textContent = `${sess.id} · ${sess.permission_mode}${sess.observer_count > 0 ? ` · +${sess.observer_count} watching` : ""}`;
 
     btn.append(top, sub);
     btn.addEventListener("click", () => {
