@@ -815,11 +815,9 @@ var statusText = requireEl("status-text");
 var clientBadge = requireEl("client-badge");
 var workspacePathEl = requireEl("workspace-path");
 var sessionMeta = requireEl("session-meta");
+var sessionMetaSub = requireEl("session-meta-sub");
 var threadMeta = requireEl("thread-meta");
 var presencePill = requireEl("presence-pill");
-var modelPill = requireEl("model-pill");
-var toolsBar = requireEl("tools-bar");
-var permButtons = Array.from(document.querySelectorAll("[data-perm]"));
 var workspaceListEl = requireEl("workspace-list");
 var sessionListEl = requireEl("session-list");
 var workspaceForm = requireEl("workspace-form");
@@ -837,9 +835,6 @@ var slashMenu = requireEl("slash-menu");
 var form = requireEl("prompt-form");
 var inputEl = requireEl("prompt-input");
 var sendBtn = requireEl("send-btn");
-var resetBtn = requireEl("reset-btn");
-var themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
-var sigilButtons = Array.from(document.querySelectorAll("[data-sigil-choice]"));
 var workspaces = [];
 var sessions = [];
 var currentTools = [];
@@ -850,6 +845,7 @@ var lockedByOther = null;
 var currentPermissionMode = "when_necessary";
 var currentProvider = "demo";
 var currentModel = "demo";
+var currentSigil = "pallas";
 var activeTurnCount = 0;
 var slashMatches = [];
 var slashSelectedIdx = 0;
@@ -876,19 +872,14 @@ function hydrateStaticIcons() {
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-  for (const btn of themeButtons) {
-    btn.classList.toggle("is-active", btn.dataset.themeChoice === theme);
-  }
 }
 function applySigil(sigil) {
+  currentSigil = sigil;
   setActiveSigil(sigil);
   window.localStorage.setItem(SIGIL_STORAGE_KEY, sigil);
   hydrateStaticIcons();
   for (const slot of document.querySelectorAll(".role-agent")) {
     slot.replaceChildren(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
-  }
-  for (const btn of sigilButtons) {
-    btn.classList.toggle("is-active", btn.dataset.sigilChoice === sigil);
   }
 }
 function setConnected(connected) {
@@ -900,45 +891,24 @@ function setConnected(connected) {
   statusDot.dataset.state = connected ? "online" : "offline";
   statusText.textContent = connected ? "ONLINE" : "SYNC...";
 }
-function renderPermissionButtons() {
-  const isLocked = lockedByOther !== null;
-  for (const btn of permButtons) {
-    const mode = btn.dataset.perm;
-    btn.classList.toggle("is-active", mode === currentPermissionMode);
-    btn.disabled = isLocked;
-  }
+function updateSubbarMeta() {
+  sessionMetaSub.textContent = `${currentProvider}:${currentModel} · perm: ${currentPermissionMode} · ${currentTools.length} tools`;
 }
 function updateLockUi() {
   const isLocked = lockedByOther !== null;
   lockBanner.hidden = !isLocked;
   if (isLocked) {
-    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Use /new or /session <id>, or click + NEW SESSION.`;
+    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Use /takeover, /new, /session <id>, or click TAKEOVER.`;
     statusDot.dataset.state = "locked";
     statusText.textContent = "LOCKED";
-    inputEl.placeholder = "Session locked — use /new, /session <id>, /theme, or /help...";
+    inputEl.placeholder = "Session locked — use /takeover, /new, /session <id>, /theme, or /help...";
   } else {
     inputEl.placeholder = "Message Athena or type /help for commands... (Enter to send)";
   }
-  resetBtn.disabled = isLocked;
-  renderPermissionButtons();
   updateSubmitState();
 }
 function updateSubmitState() {
   sendBtn.disabled = activeTurnCount > 0;
-}
-function renderTools(tools) {
-  currentTools = tools;
-  toolsBar.replaceChildren();
-  for (const tool of tools) {
-    const badge = document.createElement("span");
-    badge.className = `tool-badge${tool.risk === "sensitive" ? " tool-sensitive" : ""}`;
-    badge.title = `${tool.description} (${tool.risk})`;
-    badge.append(createPixelIcon(iconForTool(tool.name), 13));
-    const label = document.createElement("span");
-    label.textContent = tool.name;
-    badge.append(label);
-    toolsBar.appendChild(badge);
-  }
 }
 function renderSidebar() {
   const activeSession = sessions.find((s) => s.id === activeSessionId);
@@ -947,7 +917,8 @@ function renderSidebar() {
     currentPermissionMode = activeSession.permission_mode;
     currentProvider = activeSession.provider;
     currentModel = activeSession.model;
-    modelPill.textContent = `${currentProvider}:${currentModel}`;
+    currentTools = activeSession.tools;
+    updateSubbarMeta();
     sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
     threadMeta.replaceChildren(createPixelIcon("thread", 12), document.createTextNode(activeSession.thread_name));
     const activeOps = activeSession.locked_by ? 1 : 0;
@@ -955,7 +926,6 @@ function renderSidebar() {
     const presenceLabel = watchers > 0 ? `${activeOps} active · ${watchers} watching` : `${activeOps} active`;
     presencePill.classList.toggle("has-watchers", watchers > 0);
     presencePill.replaceChildren(createPixelIcon("user", 12), document.createTextNode(presenceLabel));
-    renderPermissionButtons();
   }
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
   if (activeWs) {
@@ -1360,7 +1330,8 @@ Options: white-purple | ivory-gold | nocturne | olive-bronze`);
     }
     case "sigil": {
       if (!parsed.args) {
-        appendNoticeCard("ATHENA SIGIL", "Options: pallas | glaux | aegis | nous | serpent");
+        appendNoticeCard("ATHENA SIGIL", `Current: ${currentSigil}
+Options: pallas | glaux | aegis | nous | serpent`);
         return true;
       }
       const sigil = parseSigilArg(parsed.args);
@@ -1385,22 +1356,22 @@ function handleEvent(event) {
       currentPermissionMode = event.permission_mode;
       currentProvider = event.provider;
       currentModel = event.model;
-      modelPill.textContent = `${currentProvider}:${currentModel}`;
+      currentTools = event.tools;
+      updateSubbarMeta();
       updateLockUi();
       setConnected(true);
-      renderTools(event.tools);
       requestHistory(event.session_id, clientId);
       break;
     }
     case "permission_mode_changed": {
       currentPermissionMode = event.mode;
-      renderPermissionButtons();
+      updateSubbarMeta();
       break;
     }
     case "model_changed": {
       currentProvider = event.provider;
       currentModel = event.model;
-      modelPill.textContent = `${currentProvider}:${currentModel}`;
+      updateSubbarMeta();
       appendNoticeCard("MODEL SWITCHED", `Active model: ${currentProvider}:${currentModel}`);
       break;
     }
@@ -1632,31 +1603,6 @@ inputEl.addEventListener("keydown", (e) => {
     submitPromptText(inputEl.value);
   }
 });
-modelPill.addEventListener("click", () => {
-  submitPromptText("/model");
-});
-resetBtn.addEventListener("click", () => {
-  resetSession(activeSessionId, clientId).catch((err) => {
-    if (err instanceof SessionLockedError) {
-      lockedByOther = err.lockedBy;
-      updateLockUi();
-    }
-  });
-});
-for (const btn of permButtons) {
-  btn.addEventListener("click", () => {
-    const mode = btn.dataset.perm;
-    if (!mode || lockedByOther !== null) {
-      return;
-    }
-    setPermissionMode(activeSessionId, clientId, mode).catch((err) => {
-      if (err instanceof SessionLockedError) {
-        lockedByOther = err.lockedBy;
-        updateLockUi();
-      }
-    });
-  });
-}
 newSessionBtn.addEventListener("click", () => {
   handleCreateNewSession();
 });
@@ -1686,30 +1632,6 @@ workspaceForm.addEventListener("submit", async (e) => {
     workspaceErrorEl.hidden = false;
   }
 });
-for (const chip of document.querySelectorAll("[data-demo]")) {
-  chip.addEventListener("click", () => {
-    const prompt = chip.dataset.demo;
-    if (prompt) {
-      submitPromptText(prompt);
-    }
-  });
-}
-for (const btn of themeButtons) {
-  btn.addEventListener("click", () => {
-    const theme = btn.dataset.themeChoice;
-    if (theme) {
-      applyTheme(theme);
-    }
-  });
-}
-for (const btn of sigilButtons) {
-  btn.addEventListener("click", () => {
-    const sigil = btn.dataset.sigilChoice;
-    if (sigil) {
-      applySigil(sigil);
-    }
-  });
-}
 window.addEventListener("pagehide", () => {
   if (lockedByOther === null && activeSessionId) {
     navigator.sendBeacon("/sessions/release", JSON.stringify({ session_id: activeSessionId, client_id: clientId }));

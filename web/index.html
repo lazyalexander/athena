@@ -41,28 +41,6 @@
           </div>
           <div id="session-list" class="nav-list"></div>
         </section>
-
-        <section class="sidebar-section sidebar-appearance">
-          <div class="section-head">
-            <h2>THEME</h2>
-          </div>
-          <div class="appearance-grid" role="group" aria-label="Theme selector">
-            <button type="button" class="mini-choice" data-theme-choice="white-purple">白紫</button>
-            <button type="button" class="mini-choice" data-theme-choice="ivory-gold">白金</button>
-            <button type="button" class="mini-choice" data-theme-choice="nocturne">暗夜紫</button>
-            <button type="button" class="mini-choice" data-theme-choice="olive-bronze">橄榄铜</button>
-          </div>
-          <div class="section-head">
-            <h2>SIGIL</h2>
-          </div>
-          <div class="appearance-grid sigil-grid" role="group" aria-label="Athena sigil selector">
-            <button type="button" class="mini-choice" data-sigil-choice="pallas">Pallas</button>
-            <button type="button" class="mini-choice" data-sigil-choice="glaux">Glaux</button>
-            <button type="button" class="mini-choice" data-sigil-choice="aegis">Aegis</button>
-            <button type="button" class="mini-choice" data-sigil-choice="alchemical">Nous</button>
-            <button type="button" class="mini-choice" data-sigil-choice="parthenos">Serpent</button>
-          </div>
-        </section>
       </aside>
 
       <div class="main-shell">
@@ -71,39 +49,20 @@
             <div class="topbar-info">
               <strong id="session-meta">Main Session [sess-1]</strong>
               <span id="thread-meta" class="thread-pill">athena-sess-1</span>
-              <button id="model-pill" type="button" class="model-pill" title="Click to list providers (/model)">model</button>
               <span id="presence-pill" class="presence-pill" title="Active operators & observers">1 active</span>
             </div>
 
             <div class="topbar-actions">
-              <div class="perm-switch" role="group" aria-label="Permission mode">
-                <button type="button" class="perm-btn" data-perm="never">
-                  <span data-icon="bolt" data-icon-size="12"></span>
-                  <span>NEVER</span>
-                </button>
-                <button type="button" class="perm-btn" data-perm="when_necessary">
-                  <span data-icon="shield" data-icon-size="12"></span>
-                  <span>NEEDED</span>
-                </button>
-                <button type="button" class="perm-btn" data-perm="always">
-                  <span data-icon="guard" data-icon-size="12"></span>
-                  <span>ALWAYS</span>
-                </button>
-              </div>
               <div class="conn-pill">
                 <span id="status-dot" class="status-dot" data-state="offline"></span>
                 <span id="status-text">SYNC</span>
               </div>
-              <button id="reset-btn" class="btn-secondary" type="button">
-                <span data-icon="reset" data-icon-size="13"></span>
-                <span>RESET</span>
-              </button>
             </div>
           </div>
 
           <div class="subbar">
             <p id="workspace-path" class="workspace-path">loading workspace...</p>
-            <div id="tools-bar" class="tools-bar" aria-label="Registered tools"></div>
+            <span id="session-meta-sub" class="session-meta-sub"></span>
           </div>
         </header>
 
@@ -126,11 +85,7 @@
           <section id="empty-state" class="empty-state">
             <div class="empty-sigil" data-icon="athena" data-icon-size="56"></div>
             <h2>Athena</h2>
-            <div class="demo-chips">
-              <button type="button" class="chip" data-demo="ls">ls</button>
-              <button type="button" class="chip" data-demo="read Cargo.toml">read Cargo.toml</button>
-              <button type="button" class="chip" data-demo="write .athena-note.txt hello from athena">write .athena-note.txt</button>
-            </div>
+            <p class="empty-hint">Type a message or <code>/help</code> for commands</p>
           </section>
         </main>
 
