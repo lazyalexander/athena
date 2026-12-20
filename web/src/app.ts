@@ -1,4 +1,4 @@
-import { type PixelIconName, createPixelIcon, iconForTool } from "./icons.ts";
+import { type AthenaSigilName, type PixelIconName, createPixelIcon, iconForTool, setActiveSigil } from "./icons.ts";
 import {
   type ApprovalDecision,
   type Message,
@@ -37,6 +37,8 @@ interface ApprovalBox {
 
 const CLIENT_STORAGE_KEY = "athena_tab_client_id";
 const SESSION_STORAGE_KEY = "athena_tab_session_id";
+const THEME_STORAGE_KEY = "athena_ui_theme";
+const SIGIL_STORAGE_KEY = "athena_ui_sigil";
 
 function getOrCreateClientId(): string {
   const existing = window.sessionStorage.getItem(CLIENT_STORAGE_KEY);
@@ -304,7 +306,7 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   assistantHeader.className = "assistant-header";
   const assistantTag = document.createElement("span");
   assistantTag.className = "role-tag role-agent";
-  assistantTag.append(createPixelIcon("athena", 13), document.createTextNode("ATHENA"));
+  assistantTag.append(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
   const statusEl = document.createElement("span");
   statusEl.className = "turn-status";
   statusEl.textContent = "RUNNING";
@@ -740,5 +742,45 @@ async function bootstrap(): Promise<void> {
 
   activeSource = subscribeSessionEvents(activeSessionId, clientId, handleEvent, setConnected);
 }
+
+const themeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-theme-choice]"));
+const sigilButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-sigil-choice]"));
+
+function applyTheme(theme: string): void {
+  document.documentElement.dataset.theme = theme;
+  window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  for (const btn of themeButtons) {
+    btn.classList.toggle("is-active", btn.dataset.themeChoice === theme);
+  }
+}
+
+function applySigil(sigil: AthenaSigilName): void {
+  setActiveSigil(sigil);
+  window.localStorage.setItem(SIGIL_STORAGE_KEY, sigil);
+  hydrateStaticIcons();
+  for (const slot of document.querySelectorAll<HTMLElement>(".role-agent")) {
+    slot.replaceChildren(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
+  }
+  for (const btn of sigilButtons) {
+    btn.classList.toggle("is-active", btn.dataset.sigilChoice === sigil);
+  }
+}
+
+for (const btn of themeButtons) {
+  btn.addEventListener("click", () => {
+    const theme = btn.dataset.themeChoice;
+    if (theme) applyTheme(theme);
+  });
+}
+
+for (const btn of sigilButtons) {
+  btn.addEventListener("click", () => {
+    const sigil = btn.dataset.sigilChoice as AthenaSigilName | undefined;
+    if (sigil) applySigil(sigil);
+  });
+}
+
+applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) ?? "white-purple");
+applySigil((window.localStorage.getItem(SIGIL_STORAGE_KEY) as AthenaSigilName | null) ?? "pallas");
 
 void bootstrap();

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="white-purple">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,7 +10,7 @@
     <div class="layout">
       <aside class="sidebar">
         <div class="sidebar-brand">
-          <span class="brand-mark" data-icon="athena" data-icon-size="24"></span>
+          <span class="brand-mark" data-icon="athena" data-icon-size="28"></span>
           <div class="brand-copy">
             <h1>ATHENA</h1>
             <span id="client-badge" class="client-id">tab</span>
@@ -40,6 +40,28 @@
             <button id="new-session-btn" type="button" class="btn-mini">+ NEW</button>
           </div>
           <div id="session-list" class="nav-list"></div>
+        </section>
+
+        <section class="sidebar-section sidebar-appearance">
+          <div class="section-head">
+            <h2>THEME</h2>
+          </div>
+          <div class="appearance-grid" role="group" aria-label="Theme selector">
+            <button type="button" class="mini-choice" data-theme-choice="white-purple">白紫</button>
+            <button type="button" class="mini-choice" data-theme-choice="ivory-gold">白金</button>
+            <button type="button" class="mini-choice" data-theme-choice="nocturne">暗夜紫</button>
+            <button type="button" class="mini-choice" data-theme-choice="olive-bronze">橄榄铜</button>
+          </div>
+          <div class="section-head">
+            <h2>SIGIL</h2>
+          </div>
+          <div class="appearance-grid sigil-grid" role="group" aria-label="Athena sigil selector">
+            <button type="button" class="mini-choice" data-sigil-choice="pallas">Pallas</button>
+            <button type="button" class="mini-choice" data-sigil-choice="glaux">Glaux</button>
+            <button type="button" class="mini-choice" data-sigil-choice="aegis">Aegis</button>
+            <button type="button" class="mini-choice" data-sigil-choice="alchemical">Nous</button>
+            <button type="button" class="mini-choice" data-sigil-choice="parthenos">Serpent</button>
+          </div>
         </section>
       </aside>
 
@@ -99,7 +121,7 @@
 
         <main id="timeline" class="timeline">
           <section id="empty-state" class="empty-state">
-            <div class="empty-sigil" data-icon="athena" data-icon-size="44"></div>
+            <div class="empty-sigil" data-icon="athena" data-icon-size="56"></div>
             <h2>Athena</h2>
             <div class="demo-chips">
               <button type="button" class="chip" data-demo="ls">ls</button>
