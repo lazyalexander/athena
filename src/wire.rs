@@ -3,6 +3,7 @@ use std::fmt::Write;
 use crate::protocol::Event;
 use crate::providers::ProviderDescriptor;
 use crate::session::{SessionInfo, StateSnapshot, WorkspaceSnapshot};
+use crate::thread_manager::{ThreadSnapshot, ThreadState};
 use crate::types::{Message, Role, StopReason, ToolCall, ToolResult, ToolSpec};
 
 /// Returns the stable protocol event name used for Web SSE and JSONL transports.
@@ -436,6 +437,68 @@ pub fn providers_to_json(providers: &[ProviderDescriptor]) -> String {
     push_array(&mut out, providers, push_provider_descriptor);
     out.push('}');
     out
+}
+
+pub fn threads_to_json(threads: &[ThreadSnapshot]) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"threads\":");
+    push_array(&mut out, threads, push_thread_snapshot);
+    out.push('}');
+    out
+}
+
+fn push_thread_snapshot(out: &mut String, t: &ThreadSnapshot) {
+    out.push('{');
+    push_kv_str(out, "id", &t.id);
+    out.push(',');
+    push_kv_str(out, "name", &t.name);
+    out.push(',');
+    push_kv_str(out, "kind", t.kind.as_str());
+    out.push(',');
+    push_kv_str(out, "state", t.state.as_str());
+    out.push(',');
+    push_kv_bool(out, "alive", t.alive);
+    out.push(',');
+    push_kv_usize(out, "pending_ops", t.pending_ops);
+    out.push(',');
+    push_kv_u64(out, "completed_turns", t.completed_turns);
+    out.push(',');
+    push_kv_u64(out, "started_at_ms", t.started_at_ms);
+    out.push(',');
+    push_kv_u64(out, "last_activity_ms", t.last_activity_ms);
+    out.push(',');
+    push_kv_u64(out, "restart_count", t.restart_count as u64);
+    match &t.state {
+        ThreadState::Running { op_id, step } => {
+            out.push(',');
+            push_kv_str(out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(out, "step", *step);
+        }
+        ThreadState::WaitingApproval {
+            op_id,
+            approval_id,
+            step,
+        } => {
+            out.push(',');
+            push_kv_str(out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(out, "approval_id", approval_id);
+            out.push(',');
+            push_kv_usize(out, "step", *step);
+        }
+        ThreadState::Panicked { message } => {
+            out.push(',');
+            push_kv_str(out, "error", message);
+        }
+        _ => {}
+    }
+    out.push('}');
+}
+
+fn push_kv_u64(out: &mut String, key: &str, val: u64) {
+    push_key(out, key);
+    let _ = write!(out, "{val}");
 }
 
 fn push_provider_descriptor(out: &mut String, desc: &ProviderDescriptor) {

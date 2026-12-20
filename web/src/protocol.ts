@@ -297,22 +297,6 @@ export async function createSession(
   return data.session;
 }
 
-export async function deleteSession(
-  sessionId: string,
-  clientId: string
-): Promise<string> {
-  const res = await fetch("/sessions/delete", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
-  });
-  if (!res.ok) {
-    await parseErrorOrThrow(res);
-  }
-  const data = (await res.json()) as { deleted: string };
-  return data.deleted;
-}
-
 export async function releaseSession(
   sessionId: string,
   clientId: string
@@ -355,6 +339,62 @@ export async function deleteSession(
   }
   const data = (await res.json()) as { deleted: string };
   return data.deleted;
+}
+
+export interface ThreadSnapshot {
+  id: string;
+  name: string;
+  kind: "session" | "background_task";
+  state: string;
+  alive: boolean;
+  pending_ops: number;
+  completed_turns: number;
+  started_at_ms: number;
+  last_activity_ms: number;
+  restart_count: number;
+  op_id?: string;
+  step?: number;
+  approval_id?: string;
+  error?: string;
+}
+
+export async function fetchThreads(): Promise<ThreadSnapshot[]> {
+  const res = await fetch("/threads");
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = (await res.json()) as { threads: ThreadSnapshot[] };
+  return data.threads;
+}
+
+export async function interruptSession(
+  sessionId: string,
+  clientId: string
+): Promise<void> {
+  const res = await fetch("/sessions/interrupt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
+
+export async function restartSession(
+  sessionId: string,
+  clientId: string
+): Promise<SessionInfo> {
+  const res = await fetch("/sessions/restart", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = (await res.json()) as { session: SessionInfo };
+  return data.session;
 }
 
 export async function setPermissionMode(

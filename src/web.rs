@@ -15,10 +15,11 @@ use crate::providers::ProviderRegistry;
 use crate::session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
+use crate::thread_manager::ThreadSnapshot;
 use crate::types::{ApprovalDecision, PermissionMode};
 use crate::wire::{
     format_raw_sse, format_sse, json_escape, providers_to_json, session_locked_json,
-    session_to_json, state_to_json, workspace_to_json,
+    session_to_json, state_to_json, threads_to_json, workspace_to_json,
 };
 
 const EMBEDDED_HTML: &str = include_str!("../web/index.html");
@@ -55,6 +56,14 @@ trait SessionBackend: Send {
         new_conn_id: Option<u64>,
     ) -> Result<(Option<String>, SessionInfo), SessionError>;
     fn delete_session(&mut self, session_id: &str, client_id: &str) -> Result<(), SessionError>;
+    fn interrupt_session(&mut self, session_id: &str, client_id: &str) -> Result<(), SessionError>;
+    fn restart_session(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<SessionInfo, SessionError>;
+    fn park_session(&mut self, session_id: &str) -> Result<bool, SessionError>;
+    fn list_threads(&self) -> Vec<ThreadSnapshot>;
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
     fn resolve_approval(
         &mut self,
@@ -117,6 +126,26 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
 
     fn delete_session(&mut self, session_id: &str, client_id: &str) -> Result<(), SessionError> {
         SessionManager::delete_session(self, session_id, client_id)
+    }
+
+    fn interrupt_session(&mut self, session_id: &str, client_id: &str) -> Result<(), SessionError> {
+        SessionManager::interrupt_session(self, session_id, client_id)
+    }
+
+    fn restart_session(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<SessionInfo, SessionError> {
+        SessionManager::restart_session(self, session_id, client_id)
+    }
+
+    fn park_session(&mut self, session_id: &str) -> Result<bool, SessionError> {
+        SessionManager::park_session(self, session_id)
+    }
+
+    fn list_threads(&self) -> Vec<ThreadSnapshot> {
+        SessionManager::list_threads(self)
     }
 
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
@@ -479,6 +508,17 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 ),
             }
         }
+        ("GET", "/threads") => {
+            let list = state.manager.lock().map(|m| m.list_threads()).ok();
+            match list {
+                Some(threads) => write_json(&mut stream, "200 OK", &threads_to_json(&threads)),
+                None => write_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    r#"{"ok":false,"error":"lock_poisoned"}"#,
+                ),
+            }
+        }
         ("POST", "/workspaces") => {
             let body_str = String::from_utf8_lossy(&req.body);
             let Some(folder) =
@@ -819,14 +859,100 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                         json_escape(&locked_by)
                     ),
                 ),
-                Err(err) => write_json(
+                Err(err) => write_session_error(&mut stream, err),
+            }
+        }
+        ("POST", "/sessions/interrupt") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id").unwrap_or_default();
+
+            let res = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.interrupt_session(&session_id, &client_id)
+            };
+
+            match res {
+                Ok(()) => write_json(
                     &mut stream,
-                    "404 Not Found",
+                    "200 OK",
                     &format!(
-                        r#"{{"ok":false,"error":{}}}"#,
-                        json_escape(&err.to_string())
+                        r#"{{"ok":true,"interrupted":true,"session_id":{}}}"#,
+                        json_escape(&session_id)
                     ),
                 ),
+                Err(err) => write_session_error(&mut stream, err),
+            }
+        }
+        ("POST", "/sessions/restart") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id").unwrap_or_default();
+
+            let res = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.restart_session(&session_id, &client_id)
+            };
+
+            match res {
+                Ok(info) => {
+                    state.broadcast_state();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &format!(r#"{{"ok":true,"session":{}}}"#, session_to_json(&info)),
+                    )
+                }
+                Err(err) => write_session_error(&mut stream, err),
+            }
+        }
+        ("POST", "/threads/park") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let Some(session_id) =
+                parse_json_string_field(&body_str, "session_id").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"session_id is required"}"#,
+                );
+            };
+
+            let res = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.park_session(&session_id)
+            };
+
+            match res {
+                Ok(parked) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"parked":{parked},"session_id":{}}}"#,
+                        json_escape(&session_id)
+                    ),
+                ),
+                Err(err) => write_session_error(&mut stream, err),
             }
         }
         ("POST", "/permissions") => {
@@ -1369,4 +1495,29 @@ fn parse_json_string_field(json: &str, field: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn write_session_error(stream: &mut TcpStream, err: SessionError) -> io::Result<()> {
+    match err {
+        SessionError::Locked {
+            session_id,
+            locked_by,
+        } => write_json(
+            stream,
+            "423 Locked",
+            &format!(
+                r#"{{"ok":false,"error":"session_locked","session_id":{},"locked_by":{}}}"#,
+                json_escape(&session_id),
+                json_escape(&locked_by)
+            ),
+        ),
+        other => write_json(
+            stream,
+            "404 Not Found",
+            &format!(
+                r#"{{"ok":false,"error":{}}}"#,
+                json_escape(&other.to_string())
+            ),
+        ),
+    }
 }

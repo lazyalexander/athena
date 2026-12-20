@@ -311,8 +311,24 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /threads, /tools, /reset, /exit"
             );
+            continue;
+        }
+
+        if input == "/threads" {
+            for t in manager.list_threads() {
+                println!(
+                    "  - {} ({}) [{} | {}] turns={} pending={} restarts={}",
+                    t.id,
+                    t.name,
+                    t.kind.as_str(),
+                    t.state.as_str(),
+                    t.completed_turns,
+                    t.pending_ops,
+                    t.restart_count
+                );
+            }
             continue;
         }
 

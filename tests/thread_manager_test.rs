@@ -276,3 +276,182 @@ fn thread_manager_interrupts_waiting_approval_and_reaps_slow_thread_non_blocking
     assert!(tm.remove_thread("s-slow"));
     assert!(start.elapsed() < Duration::from_millis(180));
 }
+
+#[test]
+fn epoch_interrupt_cancels_queued_prompts_and_resets_cleanly_for_next_turn() {
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let mut tm = ThreadManager::new(ev_tx);
+
+    let agent = Agent::new(
+        ModeModel {
+            behavior: Behavior::Slow(Duration::from_millis(60)),
+        },
+        ToolRegistry::new(),
+        AgentConfig::default(),
+    );
+    tm.spawn_session_worker("s-ep", "athena-s-ep", AgentSession::new("s-ep", agent))
+        .unwrap();
+    assert!(matches!(
+        ev_rx.recv().unwrap(),
+        (_, Event::SessionReady { .. })
+    ));
+
+    // Enqueue two prompts back-to-back, then interrupt before op_queued runs.
+    tm.send_op(
+        "s-ep",
+        Op::Prompt {
+            id: "op_1".into(),
+            input: "first".into(),
+        },
+    )
+    .unwrap();
+    tm.send_op(
+        "s-ep",
+        Op::Prompt {
+            id: "op_queued".into(),
+            input: "second".into(),
+        },
+    )
+    .unwrap();
+
+    while let Ok((_, ev)) = ev_rx.recv() {
+        if matches!(ev, Event::TurnStarted { .. }) {
+            break;
+        }
+    }
+    tm.interrupt("s-ep").unwrap();
+
+    let mut interrupted_ids = Vec::new();
+    while interrupted_ids.len() < 2 {
+        if let (
+            _,
+            Event::Error {
+                op_id: Some(id),
+                code: ErrorCode::Interrupted,
+                ..
+            },
+        ) = ev_rx.recv().unwrap()
+        {
+            interrupted_ids.push(id);
+        }
+    }
+    assert_eq!(interrupted_ids, vec!["op_1", "op_queued"]);
+
+    // A brand-new prompt sent AFTER interrupt executes normally without stale cancel_flag!
+    tm.send_op(
+        "s-ep",
+        Op::Prompt {
+            id: "op_3".into(),
+            input: "third".into(),
+        },
+    )
+    .unwrap();
+
+    let mut op3_completed = false;
+    while let Ok((_, ev)) = ev_rx.recv() {
+        if matches!(ev, Event::TurnCompleted { op_id, .. } if op_id == "op_3") {
+            op3_completed = true;
+            break;
+        }
+    }
+    assert!(op3_completed);
+}
+
+#[test]
+fn thread_manager_runs_background_tasks_and_enforces_concurrency_cap() {
+    use athena::{ThreadKind, ThreadManagerConfig};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PeakTrackingModel {
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    impl Model for PeakTrackingModel {
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(40));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ModelOutput::text("ok"))
+        }
+    }
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let config = ThreadManagerConfig {
+        max_concurrent_turns: Some(1),
+        ..ThreadManagerConfig::default()
+    };
+    let mut tm = ThreadManager::with_config(ev_tx, config);
+
+    // 1. Background task runs and reports kind=BackgroundTask + Event.
+    tm.spawn_task("bg-1", "athena-bg-1", |ctx| {
+        ctx.set_step("bg", 1);
+        ctx.emit(Event::TurnCompleted {
+            op_id: "bg".into(),
+            reply: "bg done".into(),
+            steps: 1,
+            stop_reason: athena::StopReason::FinalAnswer,
+        });
+    })
+    .unwrap();
+
+    assert!(matches!(
+        ev_rx.recv().unwrap(),
+        (id, Event::TurnCompleted { reply, .. }) if id == "bg-1" && reply == "bg done"
+    ));
+    assert_eq!(
+        tm.snapshot("bg-1").unwrap().kind,
+        ThreadKind::BackgroundTask
+    );
+
+    // 2. Concurrent turns across 2 sessions serialize when max_concurrent_turns == 1.
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    for sid in ["s-cap-1", "s-cap-2"] {
+        let agent = Agent::new(
+            PeakTrackingModel {
+                active: Arc::clone(&active),
+                peak: Arc::clone(&peak),
+            },
+            ToolRegistry::new(),
+            AgentConfig::default(),
+        );
+        tm.spawn_session_worker(sid, sid, AgentSession::new(sid, agent))
+            .unwrap();
+        assert!(matches!(
+            ev_rx.recv().unwrap(),
+            (_, Event::SessionReady { .. })
+        ));
+    }
+
+    tm.send_op(
+        "s-cap-1",
+        Op::Prompt {
+            id: "c1".into(),
+            input: "go".into(),
+        },
+    )
+    .unwrap();
+    tm.send_op(
+        "s-cap-2",
+        Op::Prompt {
+            id: "c2".into(),
+            input: "go".into(),
+        },
+    )
+    .unwrap();
+
+    let mut done = 0;
+    while done < 2 {
+        if matches!(ev_rx.recv().unwrap(), (_, Event::TurnCompleted { .. })) {
+            done += 1;
+        }
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+}

@@ -457,3 +457,149 @@ fn persisted_sessions_restore_across_restart_and_support_deletion() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lazy_spawn_park_lru_cap_and_panic_auto_recovery() {
+    use athena::ThreadManagerConfig;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = temp_dir("athena_lazy_recover");
+
+    // Seed two persisted sessions on disk first.
+    {
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let factory = Box::new(|ws: &Workspace| {
+            let mut tools = ToolRegistry::new();
+            register_workspace_tools(&mut tools, ws.clone());
+            Agent::new(ThreadRecordingModel, tools, AgentConfig::default())
+        });
+        let mut mgr = SessionManager::new(factory, ev_tx);
+        let ws = mgr.open_workspace(&dir).unwrap();
+        mgr.create_session(&ws.id, Some("Seed 1".into())).unwrap();
+        mgr.create_session(&ws.id, Some("Seed 2".into())).unwrap();
+    }
+
+    // Reopen with lazy spawn + max_active_threads=2 + panic auto-recovery.
+    let panic_next = Arc::new(AtomicBool::new(false));
+    let panic_flag = Arc::clone(&panic_next);
+
+    struct MaybePanicModel {
+        panic_flag: Arc<AtomicBool>,
+    }
+    impl Model for MaybePanicModel {
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            if self.panic_flag.swap(false, Ordering::SeqCst) {
+                panic!("boom for auto-recovery");
+            }
+            Ok(ModelOutput::text("ok-recovered"))
+        }
+    }
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let cfg = ThreadManagerConfig {
+        max_active_threads: Some(2),
+        max_restarts: 2,
+        ..ThreadManagerConfig::default()
+    };
+    let factory = Box::new(move |ws: &Workspace| {
+        let mut tools = ToolRegistry::new();
+        register_workspace_tools(&mut tools, ws.clone());
+        Agent::new(
+            MaybePanicModel {
+                panic_flag: Arc::clone(&panic_flag),
+            },
+            tools,
+            AgentConfig::default(),
+        )
+    });
+
+    let mut mgr = SessionManager::with_thread_config(factory, ev_tx, cfg);
+    let ws = mgr.open_workspace(&dir).unwrap();
+    assert_eq!(mgr.snapshot().sessions.len(), 2);
+    // Lazy spawn: 0 OS threads running until a session is attached/dispatched!
+    assert_eq!(mgr.list_threads().len(), 0);
+
+    // Attach to sess-1 -> wakes sess-1 ONLY.
+    mgr.acquire_lock("sess-1", "tab-a").unwrap();
+    assert_eq!(mgr.list_threads().len(), 1);
+    assert!(matches!(
+        ev_rx.recv().unwrap(),
+        (sid, athena::Event::SessionReady { .. }) if sid == "sess-1"
+    ));
+
+    // Attach to sess-2 (unlocked then released) and create sess-3 -> LRU evicts unlocked sess-2,
+    // preserving locked sess-1 within max_active_threads=2!
+    mgr.acquire_lock("sess-2", "tab-b").unwrap();
+    let _ = ev_rx.recv().unwrap();
+    assert!(mgr.release_lock("sess-2", "tab-b"));
+    assert_eq!(mgr.list_threads().len(), 2);
+
+    let s3 = mgr.create_session(&ws.id, Some("Seed 3".into())).unwrap();
+    let _ = ev_rx.recv().unwrap();
+    assert_eq!(mgr.list_threads().len(), 2);
+    assert!(mgr.thread_snapshot("sess-1").is_some());
+    assert!(mgr.thread_snapshot(&s3.id).is_some());
+    assert!(mgr.thread_snapshot("sess-2").is_none());
+
+    // Cannot park locked sess-1, CAN park unlocked s3.
+    assert!(matches!(
+        mgr.park_session("sess-1"),
+        Err(SessionError::Locked { .. })
+    ));
+    assert!(mgr.park_session(&s3.id).unwrap());
+
+    // Trigger panic on sess-1 -> verify auto-recovery on next dispatch!
+    panic_next.store(true, Ordering::SeqCst);
+    mgr.dispatch(
+        "sess-1",
+        "tab-a",
+        Op::Prompt {
+            id: "op_boom".into(),
+            input: "crash".into(),
+        },
+    )
+    .unwrap();
+    while let Ok((_, ev)) = ev_rx.recv() {
+        if let athena::Event::Error { message, .. } = ev
+            && message.contains("boom for auto-recovery")
+        {
+            break;
+        }
+    }
+    while mgr.thread_snapshot("sess-1").is_some_and(|t| t.alive) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Next dispatch automatically revives sess-1 from disk and completes normally!
+    mgr.dispatch(
+        "sess-1",
+        "tab-a",
+        Op::Prompt {
+            id: "op_heal".into(),
+            input: "hello".into(),
+        },
+    )
+    .unwrap();
+    let mut healed = false;
+    while let Ok((_, ev)) = ev_rx.recv() {
+        if let athena::Event::TurnCompleted { op_id, reply, .. } = ev
+            && op_id == "op_heal"
+            && reply == "ok-recovered"
+        {
+            healed = true;
+            break;
+        }
+    }
+    assert!(healed);
+    assert_eq!(mgr.thread_snapshot("sess-1").unwrap().restart_count, 1);
+
+    drop(mgr);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -64,6 +64,27 @@ var SLASH_COMMANDS = [
     needsLock: false
   },
   {
+    name: "threads",
+    usage: "/threads",
+    description: "Inspect supervised worker threads and states (alias: /ps)",
+    takesArgs: false,
+    needsLock: false
+  },
+  {
+    name: "stop",
+    usage: "/stop",
+    description: "Interrupt active turn or approval wait (alias: /abort)",
+    takesArgs: false,
+    needsLock: true
+  },
+  {
+    name: "restart",
+    usage: "/restart",
+    description: "Restart current session worker thread from disk history",
+    takesArgs: false,
+    needsLock: true
+  },
+  {
     name: "history",
     usage: "/history",
     description: "Reload conversation history from session",
@@ -107,7 +128,9 @@ var COMMAND_ALIASES = {
   p: "perm",
   m: "model",
   del: "delete",
-  rm: "delete"
+  rm: "delete",
+  ps: "threads",
+  abort: "stop"
 };
 function parseSlashCommand(raw) {
   const trimmed = raw.trim();
@@ -730,6 +753,36 @@ async function deleteSession(sessionId, clientId) {
   const data = await res.json();
   return data.deleted;
 }
+async function fetchThreads() {
+  const res = await fetch("/threads");
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = await res.json();
+  return data.threads;
+}
+async function interruptSession(sessionId, clientId) {
+  const res = await fetch("/sessions/interrupt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
+async function restartSession(sessionId, clientId) {
+  const res = await fetch("/sessions/restart", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = await res.json();
+  return data.session;
+}
 async function setPermissionMode(sessionId, clientId, mode) {
   const res = await fetch("/permissions", {
     method: "POST",
@@ -1285,6 +1338,28 @@ Try /new or /session <id>.`, true);
       const lines = currentTools.length === 0 ? "(no tools registered)" : currentTools.map((t) => `- ${t.name} [${t.risk}]: ${t.description}`).join(`
 `);
       appendNoticeCard(`TOOLS (${currentTools.length})`, lines);
+      return true;
+    }
+    case "threads": {
+      const list = await fetchThreads();
+      const lines = list.length === 0 ? "(no active threads — dormant sessions wake automatically on attach)" : list.map((t) => {
+        const stepInfo = t.step !== undefined ? ` step=${t.step}` : "";
+        const errInfo = t.error ? ` err=${t.error}` : "";
+        return `- ${t.id} (${t.name}) [${t.kind} | ${t.state}${stepInfo}] turns=${t.completed_turns} pending=${t.pending_ops} restarts=${t.restart_count}${errInfo}`;
+      }).join(`
+`);
+      appendNoticeCard(`THREADS (${list.length})`, lines);
+      return true;
+    }
+    case "stop": {
+      await interruptSession(activeSessionId, clientId);
+      appendNoticeCard("INTERRUPT SENT", `Signalled interruption for session [${activeSessionId}].`);
+      return true;
+    }
+    case "restart": {
+      const info = await restartSession(activeSessionId, clientId);
+      await switchToSession(info.id);
+      appendNoticeCard("SESSION RESTARTED", `Worker restarted for ${info.id} (${info.provider}:${info.model}).`);
       return true;
     }
     case "clear": {

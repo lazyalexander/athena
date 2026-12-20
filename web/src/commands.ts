@@ -74,6 +74,27 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: false,
   },
   {
+    name: "threads",
+    usage: "/threads",
+    description: "Inspect supervised worker threads and states (alias: /ps)",
+    takesArgs: false,
+    needsLock: false,
+  },
+  {
+    name: "stop",
+    usage: "/stop",
+    description: "Interrupt active turn or approval wait (alias: /abort)",
+    takesArgs: false,
+    needsLock: true,
+  },
+  {
+    name: "restart",
+    usage: "/restart",
+    description: "Restart current session worker thread from disk history",
+    takesArgs: false,
+    needsLock: true,
+  },
+  {
     name: "history",
     usage: "/history",
     description: "Reload conversation history from session",
@@ -125,6 +146,8 @@ const COMMAND_ALIASES: Record<string, string> = {
   m: "model",
   del: "delete",
   rm: "delete",
+  ps: "threads",
+  abort: "stop",
 };
 
 export function parseSlashCommand(raw: string): ParsedSlashCommand | null {

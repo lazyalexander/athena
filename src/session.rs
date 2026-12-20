@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use crate::agent::Agent;
 use crate::history::{
@@ -12,7 +13,7 @@ use crate::history::{
 };
 use crate::model::Model;
 use crate::protocol::{AgentSession, Event, Op, deny_all_pending, new_pending_approvals};
-use crate::thread_manager::{ThreadManager, ThreadSnapshot};
+use crate::thread_manager::{ThreadManager, ThreadManagerConfig, ThreadSnapshot};
 use crate::types::{ApprovalDecision, PermissionMode, ToolSpec};
 use crate::workspace::Workspace;
 
@@ -157,6 +158,7 @@ fn is_process_alive(_pid: u32) -> bool {
 
 struct SessionEntry {
     info: SessionInfo,
+    workspace_id: String,
     workspace_root: PathBuf,
     writer_conn_id: Option<u64>,
     observer_conns: HashMap<String, u64>,
@@ -165,9 +167,9 @@ struct SessionEntry {
 
 /// Manages workspaces (folders), session metadata/locks, and routes ops into `ThreadManager`.
 /// Guarantees:
-/// 1. Each session runs exclusively inside one supervised `Threader` via `ThreadManager`.
-/// 2. Each session can only be locked/controlled by one client/UI at a time.
-/// 3. Tracks active observers with per-connection IDs to prevent refresh race conditions.
+/// 1. Each active session runs exclusively inside one supervised `Threader` via `ThreadManager`.
+/// 2. Restored persisted sessions stay dormant until attached/dispatched (lazy spawn) and can park when idle.
+/// 3. Panicked `Threader`s auto-recover cleanly from disk up to `ThreadManagerConfig::max_restarts`.
 pub struct SessionManager<M: Model + Send + 'static> {
     // Declared before `sessions` so workers shut down cleanly before releasing `.lock` files.
     thread_manager: ThreadManager,
@@ -180,14 +182,26 @@ pub struct SessionManager<M: Model + Send + 'static> {
 
 impl<M: Model + Send + 'static> SessionManager<M> {
     pub fn new(factory: AgentFactory<M>, event_forwarder: Sender<(String, Event)>) -> Self {
+        Self::with_thread_config(factory, event_forwarder, ThreadManagerConfig::default())
+    }
+
+    pub fn with_thread_config(
+        factory: AgentFactory<M>,
+        event_forwarder: Sender<(String, Event)>,
+        config: ThreadManagerConfig,
+    ) -> Self {
         Self {
-            thread_manager: ThreadManager::new(event_forwarder),
+            thread_manager: ThreadManager::with_config(event_forwarder, config),
             workspaces: BTreeMap::new(),
             sessions: BTreeMap::new(),
             factory,
             next_workspace_seq: 1,
             next_session_seq: 1,
         }
+    }
+
+    pub fn set_thread_config(&mut self, config: ThreadManagerConfig) {
+        self.thread_manager.set_config(config);
     }
 
     /// Registers an existing directory as a workspace (reuses existing workspace if canonical path matches).
@@ -218,9 +232,13 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         };
         self.workspaces.insert(id, ws.clone());
 
-        // Restore any previously persisted sessions inside `<workspace>/.athena/sessions/`.
+        // Restore persisted session metadata lazily (0 threads spawned until attached/dispatched).
         let store = JsonlSessionStore::for_workspace(&ws.root);
-        if let Ok(metas) = store.list_sessions() {
+        if let Ok(metas) = store.list_sessions()
+            && !metas.is_empty()
+        {
+            let probe = (self.factory)(&ws);
+            let default_tools = probe.tool_specs();
             for meta in metas {
                 if self.sessions.contains_key(&meta.id) {
                     continue;
@@ -232,7 +250,30 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                 {
                     self.next_session_seq = self.next_session_seq.max(num + 1);
                 }
-                let _ = self.spawn_session(&ws, meta, store.clone());
+                let thread_name = format!("athena-{}", meta.id);
+                let info = SessionInfo {
+                    id: meta.id.clone(),
+                    workspace_id: ws.id.clone(),
+                    title: meta.title,
+                    thread_name,
+                    locked_by: None,
+                    observer_count: 0,
+                    permission_mode: meta.permission_mode,
+                    provider: meta.provider,
+                    model: meta.model,
+                    tools: default_tools.clone(),
+                };
+                self.sessions.insert(
+                    info.id.clone(),
+                    SessionEntry {
+                        info,
+                        workspace_id: ws.id.clone(),
+                        workspace_root: ws.root.clone(),
+                        writer_conn_id: None,
+                        observer_conns: HashMap::new(),
+                        file_lock: None,
+                    },
+                );
             }
         }
 
@@ -253,6 +294,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
         let session_id = format!("sess-{}", self.next_session_seq);
         self.next_session_seq += 1;
+
+        self.enforce_thread_cap(Some(&session_id));
 
         let title = title.unwrap_or_else(|| format!("Session {}", self.next_session_seq - 1));
         let now = now_millis();
@@ -315,18 +358,104 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         Ok(())
     }
 
-    fn spawn_session(
-        &mut self,
-        ws: &Workspace,
-        meta: SessionMeta,
-        store: JsonlSessionStore,
-    ) -> Result<SessionInfo, SessionError> {
-        let base = (self.factory)(ws);
+    /// Ensures `session_id` has an active supervised `Threader` (lazy-waking dormant sessions
+    /// and auto-recovering crashed/panicked sessions up to `max_restarts`).
+    pub fn ensure_session_thread(&mut self, session_id: &str) -> Result<(), SessionError> {
+        if self.thread_manager.is_alive(session_id) {
+            return Ok(());
+        }
+        if !self.thread_manager.can_auto_restart(session_id) {
+            return Err(SessionError::ChannelClosed(format!(
+                "session [{session_id}] exceeded max restarts"
+            )));
+        }
+
+        let (ws_id, ws_root, fallback_info) = {
+            let entry = self
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+            (
+                entry.workspace_id.clone(),
+                entry.workspace_root.clone(),
+                entry.info.clone(),
+            )
+        };
+        let ws = self
+            .workspaces
+            .get(&ws_id)
+            .cloned()
+            .unwrap_or_else(|| Workspace {
+                id: ws_id,
+                name: ws_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("workspace")
+                    .to_string(),
+                root: ws_root.clone(),
+            });
+
+        self.enforce_thread_cap(Some(session_id));
+
+        let store = JsonlSessionStore::for_workspace(&ws.root);
+        let meta = store
+            .load_meta(session_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                let now = now_millis();
+                SessionMeta {
+                    id: fallback_info.id.clone(),
+                    title: fallback_info.title.clone(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    permission_mode: fallback_info.permission_mode,
+                    provider: fallback_info.provider.clone(),
+                    model: fallback_info.model.clone(),
+                }
+            });
+
+        let base = (self.factory)(&ws);
         let (model_backend, tools, config) = base.into_parts();
         let history =
             ConversationHistory::with_store(&meta.id, &config.system_prompt, Box::new(store));
-        let agent = Agent::with_history(model_backend, tools, config, history, Some(meta.clone()));
-        self.register_agent_session(ws, meta, agent)
+        let agent = Agent::with_history(model_backend, tools, config, history, Some(meta));
+        let restored_tools = agent.tool_specs();
+        let restored_perm = agent.permission_mode();
+        let (restored_provider, restored_model) = agent.model_label();
+
+        let pending_approvals = new_pending_approvals();
+        let agent_session = AgentSession::with_approvals(
+            session_id.to_string(),
+            agent,
+            std::sync::Arc::clone(&pending_approvals),
+        );
+        let thread_name = fallback_info.thread_name;
+        self.thread_manager
+            .spawn_session_worker(session_id, &thread_name, agent_session)
+            .map_err(SessionError::ChannelClosed)?;
+
+        if let Some(entry) = self.sessions.get_mut(session_id) {
+            entry.info.tools = restored_tools;
+            entry.info.permission_mode = restored_perm;
+            entry.info.provider = restored_provider;
+            entry.info.model = restored_model;
+        }
+        Ok(())
+    }
+
+    fn enforce_thread_cap(&mut self, protected_id: Option<&str>) {
+        let Some(max_threads) = self.thread_manager.config().max_active_threads else {
+            return;
+        };
+        let target = max_threads.saturating_sub(1);
+        let locked_ids: std::collections::HashSet<String> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, e)| e.info.locked_by.as_ref().map(|_| id.clone()))
+            .collect();
+        self.thread_manager
+            .evict_lru_until(target, protected_id, |id| locked_ids.contains(id));
     }
 
     fn register_agent_session(
@@ -368,6 +497,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             session_id,
             SessionEntry {
                 info: info.clone(),
+                workspace_id: ws.id.clone(),
                 workspace_root: ws.root.clone(),
                 writer_conn_id: None,
                 observer_conns: HashMap::new(),
@@ -417,7 +547,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                 }
                 entry.observer_conns.remove(client_id);
                 entry.info.observer_count = entry.observer_conns.len();
-                return Ok(entry.info.clone());
+                self.ensure_session_thread(session_id)?;
+                return Ok(self.sessions.get(session_id).unwrap().info.clone());
             }
 
             if let Some(cid) = conn_id {
@@ -453,7 +584,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         }
         entry.observer_conns.remove(client_id);
         entry.info.observer_count = entry.observer_conns.len();
-        Ok(entry.info.clone())
+        self.ensure_session_thread(session_id)?;
+        Ok(self.sessions.get(session_id).unwrap().info.clone())
     }
 
     /// Transfers exclusive control of `session_id` to `new_client_id`, demoting any
@@ -570,7 +702,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         released
     }
 
-    /// Dispatches an `Op` to a session's supervised `Threader`, enforcing exclusive client lock.
+    /// Dispatches an `Op` to a session's supervised `Threader`, enforcing exclusive client lock
+    /// and auto-waking/auto-recovering the session worker if dormant or previously panicked.
     pub fn dispatch(
         &mut self,
         session_id: &str,
@@ -578,6 +711,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         op: Op,
     ) -> Result<(), SessionError> {
         self.acquire_lock(session_id, client_id)?;
+        self.ensure_session_thread(session_id)?;
 
         let entry = self
             .sessions
@@ -603,6 +737,45 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         self.thread_manager
             .interrupt(session_id)
             .map_err(|_| SessionError::SessionNotFound(session_id.to_string()))
+    }
+
+    /// Explicitly restarts `session_id`'s worker thread from disk history (requires lock).
+    pub fn restart_session(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<SessionInfo, SessionError> {
+        self.acquire_lock(session_id, client_id)?;
+        self.thread_manager.remove_thread(session_id);
+        self.ensure_session_thread(session_id)?;
+        self.session_info(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))
+    }
+
+    /// Parks an unlocked idle session by stopping its worker thread while preserving disk state.
+    pub fn park_session(&mut self, session_id: &str) -> Result<bool, SessionError> {
+        let entry = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+        if let Some(holder) = &entry.info.locked_by {
+            return Err(SessionError::Locked {
+                session_id: session_id.to_string(),
+                locked_by: holder.clone(),
+            });
+        }
+        Ok(self.thread_manager.remove_thread(session_id))
+    }
+
+    /// Parks unlocked idle sessions inactive for at least `idle_ttl`.
+    pub fn evict_idle_threads(&mut self, idle_ttl: Duration) -> Vec<String> {
+        let locked_ids: std::collections::HashSet<String> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, e)| e.info.locked_by.as_ref().map(|_| id.clone()))
+            .collect();
+        self.thread_manager
+            .evict_idle(idle_ttl, |id| locked_ids.contains(id))
     }
 
     /// Resolves a pending out-of-band tool approval request without blocking on the session's op queue.

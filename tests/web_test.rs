@@ -343,6 +343,31 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     let state_after_del = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(!state_after_del.contains(&s2_id));
 
+    // 10. Thread manager endpoints: GET /threads, POST /sessions/interrupt, POST /sessions/restart, POST /threads/park.
+    let threads_res = http_request(addr, "GET /threads HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(threads_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(threads_res.contains("\"name\":\"athena-sess-1\""));
+    assert!(threads_res.contains("\"kind\":\"session\""));
+
+    let int_res = json_post(
+        addr,
+        "/sessions/interrupt",
+        r#"{"session_id":"sess-1","client_id":"tab-1"}"#,
+    );
+    assert!(int_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(int_res.contains("\"interrupted\":true"));
+
+    let restart_res = json_post(
+        addr,
+        "/sessions/restart",
+        r#"{"session_id":"sess-1","client_id":"tab-1"}"#,
+    );
+    assert!(restart_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(restart_res.contains("\"id\":\"sess-1\""));
+
+    let park_locked = json_post(addr, "/threads/park", r#"{"session_id":"sess-1"}"#);
+    assert!(park_locked.starts_with("HTTP/1.1 423 Locked"));
+
     shutdown.shutdown();
     let _ = server_thread.join();
     let _ = fs::remove_dir_all(&ws_dir);

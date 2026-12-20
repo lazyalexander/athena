@@ -327,7 +327,6 @@ impl<M: Model> AgentSession<M> {
                     },
                     &mut gate,
                 );
-                self.cancel_flag.store(false, Ordering::SeqCst);
                 match result {
                     Ok(outcome) => {
                         sink.emit(Event::TurnCompleted {

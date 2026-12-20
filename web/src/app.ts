@@ -28,12 +28,15 @@ import {
   deleteSession,
   fetchProviders,
   fetchState,
+  fetchThreads,
+  interruptSession,
   switchModel,
   openWorkspace,
   releaseSession,
   requestHistory,
   resetSession,
   resolveApproval,
+  restartSession,
   sendPrompt,
   setPermissionMode,
   subscribeSessionEvents,
@@ -651,6 +654,32 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
               .map((t) => `- ${t.name} [${t.risk}]: ${t.description}`)
               .join("\n");
       appendNoticeCard(`TOOLS (${currentTools.length})`, lines);
+      return true;
+    }
+    case "threads": {
+      const list = await fetchThreads();
+      const lines =
+        list.length === 0
+          ? "(no active threads — dormant sessions wake automatically on attach)"
+          : list
+              .map((t) => {
+                const stepInfo = t.step !== undefined ? ` step=${t.step}` : "";
+                const errInfo = t.error ? ` err=${t.error}` : "";
+                return `- ${t.id} (${t.name}) [${t.kind} | ${t.state}${stepInfo}] turns=${t.completed_turns} pending=${t.pending_ops} restarts=${t.restart_count}${errInfo}`;
+              })
+              .join("\n");
+      appendNoticeCard(`THREADS (${list.length})`, lines);
+      return true;
+    }
+    case "stop": {
+      await interruptSession(activeSessionId, clientId);
+      appendNoticeCard("INTERRUPT SENT", `Signalled interruption for session [${activeSessionId}].`);
+      return true;
+    }
+    case "restart": {
+      const info = await restartSession(activeSessionId, clientId);
+      await switchToSession(info.id);
+      appendNoticeCard("SESSION RESTARTED", `Worker restarted for ${info.id} (${info.provider}:${info.model}).`);
       return true;
     }
     case "clear": {
