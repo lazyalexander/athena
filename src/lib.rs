@@ -5,6 +5,7 @@ pub mod model;
 pub mod protocol;
 pub mod providers;
 pub mod session;
+pub mod thread_manager;
 pub mod tool;
 pub mod types;
 pub mod web;
@@ -29,6 +30,7 @@ pub use providers::{
 pub use session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
+pub use thread_manager::{ThreadManager, ThreadSnapshot, ThreadState, Threader};
 pub use tool::{FnTool, Tool, ToolRegistry};
 pub use types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, ModelOutput, PermissionMode,

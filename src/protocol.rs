@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -77,6 +78,7 @@ pub enum ErrorCode {
     EmptyInput,
     InvalidConfig,
     ModelFailure,
+    Interrupted,
 }
 
 impl ErrorCode {
@@ -85,6 +87,7 @@ impl ErrorCode {
             Self::EmptyInput => "empty_input",
             Self::InvalidConfig => "invalid_config",
             Self::ModelFailure => "model_failure",
+            Self::Interrupted => "interrupted",
         }
     }
 }
@@ -208,13 +211,15 @@ pub enum SessionStatus {
 struct OutOfBandApprovalGate {
     pending: PendingApprovals,
     waiters: HashMap<String, Receiver<ApprovalDecision>>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl OutOfBandApprovalGate {
-    fn new(pending: PendingApprovals) -> Self {
+    fn new(pending: PendingApprovals, cancel_flag: Arc<AtomicBool>) -> Self {
         Self {
             pending,
             waiters: HashMap::new(),
+            cancel_flag,
         }
     }
 }
@@ -244,6 +249,10 @@ impl ApprovalGate for OutOfBandApprovalGate {
         }
         decision
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
 }
 
 /// Protocol boundary bridging frontends (`Op`/`Event`) and the core `Agent` loop.
@@ -251,6 +260,7 @@ pub struct AgentSession<M: Model> {
     session_id: String,
     agent: Agent<M>,
     pending_approvals: PendingApprovals,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl<M: Model> AgentSession<M> {
@@ -267,7 +277,13 @@ impl<M: Model> AgentSession<M> {
             session_id: session_id.into(),
             agent,
             pending_approvals,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_cancel_signal(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = cancel_flag;
+        self
     }
 
     pub fn session_id(&self) -> &str {
@@ -276,6 +292,10 @@ impl<M: Model> AgentSession<M> {
 
     pub fn pending_approvals(&self) -> PendingApprovals {
         Arc::clone(&self.pending_approvals)
+    }
+
+    pub fn cancel_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
     }
 
     /// Emits the initial handshake event describing the session and registered tools.
@@ -294,7 +314,10 @@ impl<M: Model> AgentSession<M> {
     pub fn handle(&mut self, op: Op, sink: &mut impl EventSink) -> SessionStatus {
         match op {
             Op::Prompt { id, input } => {
-                let mut gate = OutOfBandApprovalGate::new(Arc::clone(&self.pending_approvals));
+                let mut gate = OutOfBandApprovalGate::new(
+                    Arc::clone(&self.pending_approvals),
+                    Arc::clone(&self.cancel_flag),
+                );
                 let result = self.agent.prompt_with_gate(
                     &input,
                     |event| {
@@ -304,6 +327,7 @@ impl<M: Model> AgentSession<M> {
                     },
                     &mut gate,
                 );
+                self.cancel_flag.store(false, Ordering::SeqCst);
                 match result {
                     Ok(outcome) => {
                         sink.emit(Event::TurnCompleted {
@@ -385,7 +409,7 @@ impl<M: Model> AgentSession<M> {
 pub fn run_channel_session<M: Model>(
     mut session: AgentSession<M>,
     ops: Receiver<Op>,
-    mut events: Sender<Event>,
+    mut events: impl EventSink,
 ) {
     session.start(&mut events);
     while let Ok(op) = ops.recv() {
@@ -446,5 +470,6 @@ fn map_error_code(err: &AgentError) -> ErrorCode {
         AgentError::EmptyInput => ErrorCode::EmptyInput,
         AgentError::InvalidConfig(_) => ErrorCode::InvalidConfig,
         AgentError::ModelFailure(_) => ErrorCode::ModelFailure,
+        AgentError::Interrupted => ErrorCode::Interrupted,
     }
 }

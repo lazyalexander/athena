@@ -4,18 +4,15 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::mpsc::Sender;
 
 use crate::agent::Agent;
 use crate::history::{
     ConversationHistory, JsonlSessionStore, SessionMeta, SessionStore, now_millis,
 };
 use crate::model::Model;
-use crate::protocol::{
-    AgentSession, Event, Op, PendingApprovals, deny_all_pending, new_pending_approvals,
-    run_channel_session,
-};
+use crate::protocol::{AgentSession, Event, Op, deny_all_pending, new_pending_approvals};
+use crate::thread_manager::{ThreadManager, ThreadSnapshot};
 use crate::types::{ApprovalDecision, PermissionMode, ToolSpec};
 use crate::workspace::Workspace;
 
@@ -161,37 +158,22 @@ fn is_process_alive(_pid: u32) -> bool {
 struct SessionEntry {
     info: SessionInfo,
     workspace_root: PathBuf,
-    op_tx: Sender<Op>,
-    pending_approvals: PendingApprovals,
     writer_conn_id: Option<u64>,
     observer_conns: HashMap<String, u64>,
-    worker: Option<thread::JoinHandle<()>>,
     file_lock: Option<SessionFileLock>,
 }
 
-impl Drop for SessionEntry {
-    fn drop(&mut self) {
-        deny_all_pending(&self.pending_approvals);
-        self.file_lock.take();
-        let _ = self.op_tx.send(Op::Shutdown {
-            id: "session_drop".to_string(),
-        });
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Manages workspaces (folders) and sessions (conversations).
+/// Manages workspaces (folders), session metadata/locks, and routes ops into `ThreadManager`.
 /// Guarantees:
-/// 1. Each session is owned and executed exclusively by a single dedicated worker thread.
+/// 1. Each session runs exclusively inside one supervised `Threader` via `ThreadManager`.
 /// 2. Each session can only be locked/controlled by one client/UI at a time.
 /// 3. Tracks active observers with per-connection IDs to prevent refresh race conditions.
 pub struct SessionManager<M: Model + Send + 'static> {
+    // Declared before `sessions` so workers shut down cleanly before releasing `.lock` files.
+    thread_manager: ThreadManager,
     workspaces: BTreeMap<String, Workspace>,
     sessions: BTreeMap<String, SessionEntry>,
     factory: AgentFactory<M>,
-    event_forwarder: Sender<(String, Event)>,
     next_workspace_seq: usize,
     next_session_seq: usize,
 }
@@ -199,10 +181,10 @@ pub struct SessionManager<M: Model + Send + 'static> {
 impl<M: Model + Send + 'static> SessionManager<M> {
     pub fn new(factory: AgentFactory<M>, event_forwarder: Sender<(String, Event)>) -> Self {
         Self {
+            thread_manager: ThreadManager::new(event_forwarder),
             workspaces: BTreeMap::new(),
             sessions: BTreeMap::new(),
             factory,
-            event_forwarder,
             next_workspace_seq: 1,
             next_session_seq: 1,
         }
@@ -325,6 +307,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             .remove(session_id)
             .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
         let ws_root = removed.workspace_root.clone();
+        self.thread_manager.remove_thread(session_id);
         drop(removed);
 
         let mut store = JsonlSessionStore::for_workspace(&ws_root);
@@ -364,23 +347,9 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             std::sync::Arc::clone(&pending_approvals),
         );
 
-        let (op_tx, op_rx) = mpsc::channel();
-        let (local_ev_tx, local_ev_rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
-
-        let forwarder = self.event_forwarder.clone();
-        let sid_for_fwd = session_id.clone();
-        thread::spawn(move || {
-            while let Ok(ev) = local_ev_rx.recv() {
-                if forwarder.send((sid_for_fwd.clone(), ev)).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let worker = thread::Builder::new()
-            .name(thread_name.clone())
-            .spawn(move || run_channel_session(agent_session, op_rx, local_ev_tx))
-            .map_err(|e| SessionError::ChannelClosed(format!("{session_id}: {e}")))?;
+        self.thread_manager
+            .spawn_session_worker(&session_id, &thread_name, agent_session)
+            .map_err(SessionError::ChannelClosed)?;
 
         let info = SessionInfo {
             id: session_id.clone(),
@@ -400,11 +369,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             SessionEntry {
                 info: info.clone(),
                 workspace_root: ws.root.clone(),
-                op_tx,
-                pending_approvals,
                 writer_conn_id: None,
                 observer_conns: HashMap::new(),
-                worker: Some(worker),
                 file_lock: None,
             },
         );
@@ -513,7 +479,9 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             return Ok((None, entry.info.clone()));
         }
 
-        deny_all_pending(&entry.pending_approvals);
+        if let Some(pending) = self.thread_manager.pending_approvals(session_id) {
+            deny_all_pending(&pending);
+        }
 
         if let Some(old_client) = &prev_holder
             && let Some(old_conn) = entry.writer_conn_id.take()
@@ -548,10 +516,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         };
         let mut changed = false;
         if entry.info.locked_by.as_deref() == Some(client_id) {
-            deny_all_pending(&entry.pending_approvals);
-            entry.info.locked_by = None;
-            entry.writer_conn_id = None;
-            entry.file_lock.take();
+            release_writer_lock(entry, session_id, &self.thread_manager);
             changed = true;
         }
         if entry.observer_conns.remove(client_id).is_some() {
@@ -572,10 +537,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         if entry.info.locked_by.as_deref() == Some(client_id)
             && entry.writer_conn_id == Some(conn_id)
         {
-            deny_all_pending(&entry.pending_approvals);
-            entry.info.locked_by = None;
-            entry.writer_conn_id = None;
-            entry.file_lock.take();
+            release_writer_lock(entry, session_id, &self.thread_manager);
             changed = true;
         }
 
@@ -594,10 +556,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         for (sid, entry) in &mut self.sessions {
             let mut changed = false;
             if entry.info.locked_by.as_deref() == Some(client_id) {
-                deny_all_pending(&entry.pending_approvals);
-                entry.info.locked_by = None;
-                entry.writer_conn_id = None;
-                entry.file_lock.take();
+                release_writer_lock(entry, sid, &self.thread_manager);
                 changed = true;
             }
             if entry.observer_conns.remove(client_id).is_some() {
@@ -611,7 +570,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         released
     }
 
-    /// Dispatches an `Op` to a session's dedicated thread, enforcing exclusive client lock.
+    /// Dispatches an `Op` to a session's supervised `Threader`, enforcing exclusive client lock.
     pub fn dispatch(
         &mut self,
         session_id: &str,
@@ -629,10 +588,21 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             entry.info.permission_mode = *mode;
         }
 
-        entry
-            .op_tx
-            .send(op)
+        self.thread_manager
+            .send_op(session_id, op)
             .map_err(|_| SessionError::ChannelClosed(session_id.to_string()))
+    }
+
+    /// Requests interruption of the active turn running inside `session_id` (requires lock).
+    pub fn interrupt_session(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<(), SessionError> {
+        self.acquire_lock(session_id, client_id)?;
+        self.thread_manager
+            .interrupt(session_id)
+            .map_err(|_| SessionError::SessionNotFound(session_id.to_string()))
     }
 
     /// Resolves a pending out-of-band tool approval request without blocking on the session's op queue.
@@ -645,13 +615,12 @@ impl<M: Model + Send + 'static> SessionManager<M> {
     ) -> Result<(), SessionError> {
         self.acquire_lock(session_id, client_id)?;
 
-        let entry = self
-            .sessions
-            .get(session_id)
+        let pending = self
+            .thread_manager
+            .pending_approvals(session_id)
             .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
 
-        let tx = entry
-            .pending_approvals
+        let tx = pending
             .lock()
             .ok()
             .and_then(|mut map| map.remove(approval_id))
@@ -659,6 +628,14 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
         tx.send(decision)
             .map_err(|_| SessionError::ChannelClosed(session_id.to_string()))
+    }
+
+    pub fn list_threads(&self) -> Vec<ThreadSnapshot> {
+        self.thread_manager.list_threads()
+    }
+
+    pub fn thread_snapshot(&self, session_id: &str) -> Option<ThreadSnapshot> {
+        self.thread_manager.snapshot(session_id)
     }
 
     pub fn sync_model_info(&mut self, session_id: &str, provider: String, model: String) {
@@ -688,4 +665,13 @@ impl<M: Model + Send + 'static> SessionManager<M> {
     pub fn session_info(&self, session_id: &str) -> Option<SessionInfo> {
         self.sessions.get(session_id).map(|s| s.info.clone())
     }
+}
+
+fn release_writer_lock(entry: &mut SessionEntry, session_id: &str, threads: &ThreadManager) {
+    if let Some(pending) = threads.pending_approvals(session_id) {
+        deny_all_pending(&pending);
+    }
+    entry.info.locked_by = None;
+    entry.writer_conn_id = None;
+    entry.file_lock.take();
 }

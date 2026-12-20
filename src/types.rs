@@ -275,6 +275,7 @@ pub enum AgentError {
     EmptyInput,
     InvalidConfig(String),
     ModelFailure(String),
+    Interrupted,
 }
 
 impl fmt::Display for AgentError {
@@ -283,6 +284,7 @@ impl fmt::Display for AgentError {
             Self::EmptyInput => write!(f, "input cannot be empty"),
             Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
             Self::ModelFailure(msg) => write!(f, "model error: {msg}"),
+            Self::Interrupted => write!(f, "turn interrupted"),
         }
     }
 }

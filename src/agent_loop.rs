@@ -18,6 +18,11 @@ pub trait ApprovalGate {
         call: &ToolCall,
         reason: &str,
     ) -> ApprovalDecision;
+
+    /// Returns `true` when the caller requested cancelling the active turn.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 impl<F> ApprovalGate for F
@@ -97,11 +102,17 @@ where
     let tool_specs = tools.specs();
 
     for step in 1..=config.max_steps {
+        if gate.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
         on_event(AgentEvent::StepStart { step });
 
         let output = model
             .generate(history, &tool_specs)
             .map_err(AgentError::ModelFailure)?;
+        if gate.is_cancelled() {
+            return Err(AgentError::Interrupted);
+        }
 
         on_event(AgentEvent::ModelResponse {
             step,
@@ -145,6 +156,9 @@ where
                 });
 
                 let decision = gate.request(step, &approval_id, call, reason);
+                if gate.is_cancelled() {
+                    return Err(AgentError::Interrupted);
+                }
 
                 on_event(AgentEvent::ApprovalResolved {
                     step,
