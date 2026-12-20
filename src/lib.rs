@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod agent_loop;
+pub mod history;
 pub mod model;
 pub mod protocol;
 pub mod providers;
@@ -12,6 +13,10 @@ pub mod workspace;
 
 pub use agent::Agent;
 pub use agent_loop::{AllowAllGate, ApprovalGate, run_turn, run_turn_with_gate};
+pub use history::{
+    ConversationHistory, HistoryEntry, HistoryEntryKind, InMemoryStore, JsonlSessionStore,
+    SessionMeta, SessionStore, normalize_messages_for_model, now_millis,
+};
 pub use model::Model;
 pub use protocol::{
     AgentSession, ErrorCode, Event, EventSink, Op, PendingApprovals, SessionStatus,

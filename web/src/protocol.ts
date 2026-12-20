@@ -63,6 +63,42 @@ export interface StateSnapshot {
   sessions: SessionInfo[];
 }
 
+export type HistoryEntry =
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
+      kind: "message";
+      message: Message;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
+      kind: "model_switch";
+      from_provider: string;
+      from_model: string;
+      to_provider: string;
+      to_model: string;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
+      kind: "permission_change";
+      mode: PermissionMode;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
+      kind: "reset";
+    };
+
 export type StopReason = "final_answer" | "max_steps_reached";
 
 export type ProtocolEvent =
@@ -77,6 +113,7 @@ export type ProtocolEvent =
   | { type: "permission_mode_changed"; op_id: string; mode: PermissionMode }
   | { type: "model_changed"; op_id: string; provider: string; model: string }
   | { type: "session_locked"; session_id: string; locked_by: string }
+  | { type: "session_deleted"; session_id: string }
   | StateSnapshot
   | { type: "turn_started"; op_id: string }
   | { type: "step_started"; op_id: string; step: number }
@@ -110,7 +147,12 @@ export type ProtocolEvent =
       steps: number;
       stop_reason: StopReason;
     }
-  | { type: "history_snapshot"; op_id: string; messages: Message[] }
+  | {
+      type: "history_snapshot";
+      op_id: string;
+      messages: Message[];
+      entries?: HistoryEntry[];
+    }
   | { type: "tools_list"; op_id: string; tools: ToolSpec[] }
   | { type: "session_reset"; op_id: string }
   | {
@@ -126,6 +168,7 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "permission_mode_changed",
   "model_changed",
   "session_locked",
+  "session_deleted",
   "state_snapshot",
   "turn_started",
   "step_started",
@@ -254,6 +297,22 @@ export async function createSession(
   return data.session;
 }
 
+export async function deleteSession(
+  sessionId: string,
+  clientId: string
+): Promise<string> {
+  const res = await fetch("/sessions/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = (await res.json()) as { deleted: string };
+  return data.deleted;
+}
+
 export async function releaseSession(
   sessionId: string,
   clientId: string
@@ -280,6 +339,22 @@ export async function takeoverSession(
   }
   const data = (await res.json()) as { session: SessionInfo };
   return data.session;
+}
+
+export async function deleteSession(
+  sessionId: string,
+  clientId: string
+): Promise<string> {
+  const res = await fetch("/sessions/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = (await res.json()) as { deleted: string };
+  return data.deleted;
 }
 
 export async function setPermissionMode(

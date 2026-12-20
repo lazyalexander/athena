@@ -223,12 +223,21 @@ pub fn event_to_json(event: &Event) -> String {
             out.push(',');
             push_kv_str(&mut out, "stop_reason", stop_reason_str(*stop_reason));
         }
-        Event::HistorySnapshot { op_id, messages } => {
+        Event::HistorySnapshot {
+            op_id,
+            messages,
+            entries,
+        } => {
             out.push(',');
             push_kv_str(&mut out, "op_id", op_id);
             out.push(',');
             push_key(&mut out, "messages");
             push_array(&mut out, messages, push_message);
+            out.push(',');
+            push_key(&mut out, "entries");
+            let encoded_entries =
+                serde_json::to_string(entries).unwrap_or_else(|_| "[]".to_string());
+            out.push_str(&encoded_entries);
         }
         Event::ToolsList { op_id, tools } => {
             out.push(',');

@@ -16,6 +16,7 @@ import {
 } from "./icons.ts";
 import {
   type ApprovalDecision,
+  type HistoryEntry,
   type Message,
   type PermissionMode,
   type ProtocolEvent,
@@ -24,6 +25,7 @@ import {
   type ToolSpec,
   type WorkspaceSnapshot,
   createSession,
+  deleteSession,
   fetchProviders,
   fetchState,
   switchModel,
@@ -253,9 +255,10 @@ function renderSidebar(): void {
   sessionListEl.replaceChildren();
   const wsSessions = sessions.filter((s) => s.workspace_id === activeWorkspaceId);
   for (const sess of wsSessions) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `nav-item session-item${sess.id === activeSessionId ? " is-active" : ""}`;
+    const item = document.createElement("div");
+    item.className = `nav-item session-item${sess.id === activeSessionId ? " is-active" : ""}`;
+    item.role = "button";
+    item.tabIndex = 0;
 
     const top = document.createElement("div");
     top.className = "session-row";
@@ -267,6 +270,9 @@ function renderSidebar(): void {
     title.className = "nav-title";
     title.textContent = sess.title;
     head.append(title);
+
+    const actions = document.createElement("div");
+    actions.className = "session-row-actions";
 
     const pill = document.createElement("span");
     if (sess.locked_by === clientId) {
@@ -280,19 +286,36 @@ function renderSidebar(): void {
       pill.append(createPixelIcon("unlock", 11), document.createTextNode("FREE"));
     }
 
-    top.append(head, pill);
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "session-del-btn";
+    delBtn.title = `Delete ${sess.id} (/delete ${sess.id})`;
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void handleDeleteSession(sess.id);
+    });
+
+    actions.append(pill, delBtn);
+    top.append(head, actions);
 
     const sub = document.createElement("span");
     sub.className = "nav-sub";
-    sub.textContent = `${sess.id} · ${sess.permission_mode}${sess.observer_count > 0 ? ` · +${sess.observer_count} watching` : ""}`;
+    sub.textContent = `${sess.id} · ${sess.provider}:${sess.model}${sess.observer_count > 0 ? ` · +${sess.observer_count}` : ""}`;
 
-    btn.append(top, sub);
-    btn.addEventListener("click", () => {
+    item.append(top, sub);
+    item.addEventListener("click", () => {
       if (sess.id !== activeSessionId) {
         void switchToSession(sess.id);
       }
     });
-    sessionListEl.appendChild(btn);
+    item.addEventListener("keydown", (ev) => {
+      if ((ev.key === "Enter" || ev.key === " ") && sess.id !== activeSessionId) {
+        ev.preventDefault();
+        void switchToSession(sess.id);
+      }
+    });
+    sessionListEl.appendChild(item);
   }
 }
 
@@ -468,9 +491,23 @@ function appendApprovalCard(
   scrollToBottom();
 }
 
-function renderHistorySnapshot(messages: Message[]): void {
-  const nonSystem = messages.filter((m) => m.role !== "system");
-  if (nonSystem.length === 0) {
+function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): void {
+  const normalizedEntries: HistoryEntry[] =
+    entries && entries.length > 0
+      ? entries
+      : messages.map((message, idx) => ({
+          seq: idx + 1,
+          timestamp_ms: 0,
+          provider: "",
+          model: "",
+          kind: "message" as const,
+          message,
+        }));
+
+  const hasRenderable = normalizedEntries.some(
+    (e) => e.kind !== "message" || e.message.role !== "system"
+  );
+  if (!hasRenderable) {
     clearTimeline();
     return;
   }
@@ -479,11 +516,32 @@ function renderHistorySnapshot(messages: Message[]): void {
   let currentCard: TurnCard | null = null;
   let histIdx = 0;
 
-  for (const msg of nonSystem) {
+  for (const entry of normalizedEntries) {
+    if (entry.kind === "model_switch") {
+      appendNoticeCard(
+        "MODEL SWITCHED",
+        `${entry.from_provider}:${entry.from_model} -> ${entry.to_provider}:${entry.to_model}`
+      );
+      continue;
+    }
+    if (entry.kind === "permission_change") {
+      appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${entry.mode}`);
+      continue;
+    }
+    if (entry.kind !== "message") {
+      continue;
+    }
+    const msg = entry.message;
+    if (msg.role === "system") {
+      continue;
+    }
     if (msg.role === "user") {
       histIdx += 1;
       currentCard = ensureTurnCard(`hist_${histIdx}`, msg.content);
-      currentCard.statusEl.textContent = "RESTORED";
+      currentCard.statusEl.textContent =
+        entry.provider && entry.model
+          ? `${entry.provider}:${entry.model} · RESTORED`
+          : "RESTORED";
     } else if (msg.role === "assistant" && currentCard) {
       for (const call of msg.tool_calls) {
         appendStepLine(
@@ -631,6 +689,11 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
     }
     case "takeover": {
       await handleTakeover();
+      return true;
+    }
+    case "delete": {
+      const targetId = parsed.args || activeSessionId;
+      await handleDeleteSession(targetId);
       return true;
     }
     case "open": {
@@ -797,7 +860,26 @@ function handleEvent(event: ProtocolEvent): void {
       break;
     }
     case "history_snapshot": {
-      renderHistorySnapshot(event.messages);
+      renderHistorySnapshot(event.messages, event.entries);
+      break;
+    }
+    case "session_deleted": {
+      if (event.session_id === activeSessionId) {
+        if (activeSource) {
+          activeSource.close();
+          activeSource = null;
+        }
+        lockedByOther = null;
+        clearTimeline();
+        const fallback = sessions.find(
+          (s) => s.id !== event.session_id && s.workspace_id === activeWorkspaceId
+        ) ?? sessions.find((s) => s.id !== event.session_id);
+        if (fallback) {
+          void switchToSession(fallback.id);
+        } else {
+          appendNoticeCard("SESSION DELETED", `Session [${event.session_id}] was deleted. Use /new to create a session.`);
+        }
+      }
       break;
     }
     case "turn_started": {
@@ -902,6 +984,44 @@ async function handleTakeover(): Promise<void> {
     );
   } finally {
     lockTakeoverBtn.disabled = false;
+  }
+}
+
+async function handleDeleteSession(sessionId: string): Promise<void> {
+  if (!sessionId) {
+    return;
+  }
+  const deletingActive = sessionId === activeSessionId;
+  if (deletingActive && activeSource) {
+    activeSource.close();
+    activeSource = null;
+  }
+  try {
+    await deleteSession(sessionId, clientId);
+    const remaining = sessions.filter((s) => s.id !== sessionId);
+    sessions = remaining;
+    if (deletingActive) {
+      lockedByOther = null;
+      const nextSameWs = remaining.find((s) => s.workspace_id === activeWorkspaceId);
+      const nextAny = nextSameWs ?? remaining[0];
+      if (nextAny) {
+        await switchToSession(nextAny.id);
+      } else {
+        const fresh = await createSession(activeWorkspaceId, "Main Session");
+        await switchToSession(fresh.id);
+      }
+    } else {
+      renderSidebar();
+    }
+  } catch (err) {
+    if (deletingActive && !activeSource) {
+      await switchToSession(sessionId);
+    }
+    appendNoticeCard(
+      "DELETE FAILED",
+      err instanceof Error ? err.message : String(err),
+      true
+    );
   }
 }
 

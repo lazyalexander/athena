@@ -43,6 +43,13 @@ var SLASH_COMMANDS = [
     needsLock: false
   },
   {
+    name: "delete",
+    usage: "/delete [session_id]",
+    description: "Delete a session and its stored history (aliases: /del, /rm)",
+    takesArgs: true,
+    needsLock: false
+  },
+  {
     name: "open",
     usage: "/open <folder>",
     description: "Open a local folder as workspace (alias: /ws)",
@@ -98,7 +105,9 @@ var COMMAND_ALIASES = {
   s: "session",
   ws: "open",
   p: "perm",
-  m: "model"
+  m: "model",
+  del: "delete",
+  rm: "delete"
 };
 function parseSlashCommand(raw) {
   const trimmed = raw.trim();
@@ -596,6 +605,7 @@ var EVENT_TYPES = [
   "permission_mode_changed",
   "model_changed",
   "session_locked",
+  "session_deleted",
   "state_snapshot",
   "turn_started",
   "step_started",
@@ -707,6 +717,18 @@ async function takeoverSession(sessionId, clientId) {
   }
   const data = await res.json();
   return data.session;
+}
+async function deleteSession(sessionId, clientId) {
+  const res = await fetch("/sessions/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = await res.json();
+  return data.deleted;
 }
 async function setPermissionMode(sessionId, clientId, mode) {
   const res = await fetch("/permissions", {
@@ -963,9 +985,10 @@ function renderSidebar() {
   sessionListEl.replaceChildren();
   const wsSessions = sessions.filter((s) => s.workspace_id === activeWorkspaceId);
   for (const sess of wsSessions) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `nav-item session-item${sess.id === activeSessionId ? " is-active" : ""}`;
+    const item = document.createElement("div");
+    item.className = `nav-item session-item${sess.id === activeSessionId ? " is-active" : ""}`;
+    item.role = "button";
+    item.tabIndex = 0;
     const top = document.createElement("div");
     top.className = "session-row";
     const head = document.createElement("div");
@@ -975,6 +998,8 @@ function renderSidebar() {
     title.className = "nav-title";
     title.textContent = sess.title;
     head.append(title);
+    const actions = document.createElement("div");
+    actions.className = "session-row-actions";
     const pill = document.createElement("span");
     if (sess.locked_by === clientId) {
       pill.className = "lock-pill lock-mine";
@@ -986,17 +1011,33 @@ function renderSidebar() {
       pill.className = "lock-pill lock-free";
       pill.append(createPixelIcon("unlock", 11), document.createTextNode("FREE"));
     }
-    top.append(head, pill);
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "session-del-btn";
+    delBtn.title = `Delete ${sess.id} (/delete ${sess.id})`;
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      handleDeleteSession(sess.id);
+    });
+    actions.append(pill, delBtn);
+    top.append(head, actions);
     const sub = document.createElement("span");
     sub.className = "nav-sub";
-    sub.textContent = `${sess.id} · ${sess.permission_mode}${sess.observer_count > 0 ? ` · +${sess.observer_count} watching` : ""}`;
-    btn.append(top, sub);
-    btn.addEventListener("click", () => {
+    sub.textContent = `${sess.id} · ${sess.provider}:${sess.model}${sess.observer_count > 0 ? ` · +${sess.observer_count}` : ""}`;
+    item.append(top, sub);
+    item.addEventListener("click", () => {
       if (sess.id !== activeSessionId) {
         switchToSession(sess.id);
       }
     });
-    sessionListEl.appendChild(btn);
+    item.addEventListener("keydown", (ev) => {
+      if ((ev.key === "Enter" || ev.key === " ") && sess.id !== activeSessionId) {
+        ev.preventDefault();
+        switchToSession(sess.id);
+      }
+    });
+    sessionListEl.appendChild(item);
   }
 }
 function clearTimeline() {
@@ -1129,20 +1170,43 @@ function appendApprovalCard(card, approvalId, step, toolName, args, reason) {
   approvals.set(approvalId, { root: box, badgeEl, allowBtn, denyBtn });
   scrollToBottom();
 }
-function renderHistorySnapshot(messages) {
-  const nonSystem = messages.filter((m) => m.role !== "system");
-  if (nonSystem.length === 0) {
+function renderHistorySnapshot(messages, entries) {
+  const normalizedEntries = entries && entries.length > 0 ? entries : messages.map((message, idx) => ({
+    seq: idx + 1,
+    timestamp_ms: 0,
+    provider: "",
+    model: "",
+    kind: "message",
+    message
+  }));
+  const hasRenderable = normalizedEntries.some((e) => e.kind !== "message" || e.message.role !== "system");
+  if (!hasRenderable) {
     clearTimeline();
     return;
   }
   clearTimeline();
   let currentCard = null;
   let histIdx = 0;
-  for (const msg of nonSystem) {
+  for (const entry of normalizedEntries) {
+    if (entry.kind === "model_switch") {
+      appendNoticeCard("MODEL SWITCHED", `${entry.from_provider}:${entry.from_model} -> ${entry.to_provider}:${entry.to_model}`);
+      continue;
+    }
+    if (entry.kind === "permission_change") {
+      appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${entry.mode}`);
+      continue;
+    }
+    if (entry.kind !== "message") {
+      continue;
+    }
+    const msg = entry.message;
+    if (msg.role === "system") {
+      continue;
+    }
     if (msg.role === "user") {
       histIdx += 1;
       currentCard = ensureTurnCard(`hist_${histIdx}`, msg.content);
-      currentCard.statusEl.textContent = "RESTORED";
+      currentCard.statusEl.textContent = entry.provider && entry.model ? `${entry.provider}:${entry.model} · RESTORED` : "RESTORED";
     } else if (msg.role === "assistant" && currentCard) {
       for (const call of msg.tool_calls) {
         appendStepLine(currentCard, iconForTool(call.name), `${call.name}`, call.args || "(no args)", "info");
@@ -1258,6 +1322,11 @@ Try /new or /session <id>.`, true);
     }
     case "takeover": {
       await handleTakeover();
+      return true;
+    }
+    case "delete": {
+      const targetId = parsed.args || activeSessionId;
+      await handleDeleteSession(targetId);
       return true;
     }
     case "open": {
@@ -1395,7 +1464,24 @@ function handleEvent(event) {
       break;
     }
     case "history_snapshot": {
-      renderHistorySnapshot(event.messages);
+      renderHistorySnapshot(event.messages, event.entries);
+      break;
+    }
+    case "session_deleted": {
+      if (event.session_id === activeSessionId) {
+        if (activeSource) {
+          activeSource.close();
+          activeSource = null;
+        }
+        lockedByOther = null;
+        clearTimeline();
+        const fallback = sessions.find((s) => s.id !== event.session_id && s.workspace_id === activeWorkspaceId) ?? sessions.find((s) => s.id !== event.session_id);
+        if (fallback) {
+          switchToSession(fallback.id);
+        } else {
+          appendNoticeCard("SESSION DELETED", `Session [${event.session_id}] was deleted. Use /new to create a session.`);
+        }
+      }
       break;
     }
     case "turn_started": {
@@ -1476,6 +1562,39 @@ async function handleTakeover() {
     appendNoticeCard("TAKEOVER FAILED", err instanceof Error ? err.message : String(err), true);
   } finally {
     lockTakeoverBtn.disabled = false;
+  }
+}
+async function handleDeleteSession(sessionId) {
+  if (!sessionId) {
+    return;
+  }
+  const deletingActive = sessionId === activeSessionId;
+  if (deletingActive && activeSource) {
+    activeSource.close();
+    activeSource = null;
+  }
+  try {
+    await deleteSession(sessionId, clientId);
+    const remaining = sessions.filter((s) => s.id !== sessionId);
+    sessions = remaining;
+    if (deletingActive) {
+      lockedByOther = null;
+      const nextSameWs = remaining.find((s) => s.workspace_id === activeWorkspaceId);
+      const nextAny = nextSameWs ?? remaining[0];
+      if (nextAny) {
+        await switchToSession(nextAny.id);
+      } else {
+        const fresh = await createSession(activeWorkspaceId, "Main Session");
+        await switchToSession(fresh.id);
+      }
+    } else {
+      renderSidebar();
+    }
+  } catch (err) {
+    if (deletingActive && !activeSource) {
+      await switchToSession(sessionId);
+    }
+    appendNoticeCard("DELETE FAILED", err instanceof Error ? err.message : String(err), true);
   }
 }
 async function switchToSession(nextSessionId) {

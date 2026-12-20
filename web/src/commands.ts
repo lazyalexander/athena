@@ -53,6 +53,13 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: false,
   },
   {
+    name: "delete",
+    usage: "/delete [session_id]",
+    description: "Delete a session and its stored history (aliases: /del, /rm)",
+    takesArgs: true,
+    needsLock: false,
+  },
+  {
     name: "open",
     usage: "/open <folder>",
     description: "Open a local folder as workspace (alias: /ws)",
@@ -116,6 +123,8 @@ const COMMAND_ALIASES: Record<string, string> = {
   ws: "open",
   p: "perm",
   m: "model",
+  del: "delete",
+  rm: "delete",
 };
 
 export function parseSlashCommand(raw: string): ParsedSlashCommand | null {

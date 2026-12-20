@@ -54,6 +54,7 @@ trait SessionBackend: Send {
         new_client_id: &str,
         new_conn_id: Option<u64>,
     ) -> Result<(Option<String>, SessionInfo), SessionError>;
+    fn delete_session(&mut self, session_id: &str, client_id: &str) -> Result<(), SessionError>;
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
     fn resolve_approval(
         &mut self,
@@ -112,6 +113,10 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
         new_conn_id: Option<u64>,
     ) -> Result<(Option<String>, SessionInfo), SessionError> {
         SessionManager::force_takeover(self, session_id, new_client_id, new_conn_id)
+    }
+
+    fn delete_session(&mut self, session_id: &str, client_id: &str) -> Result<(), SessionError> {
+        SessionManager::delete_session(self, session_id, client_id)
     }
 
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
@@ -280,9 +285,16 @@ impl WebServer {
         let ws = manager
             .open_workspace(initial_workspace)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        manager
-            .create_session(&ws.id, Some("Main Session".to_string()))
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        if !manager
+            .snapshot()
+            .sessions
+            .iter()
+            .any(|s| s.workspace_id == ws.id)
+        {
+            manager
+                .create_session(&ws.id, Some("Main Session".to_string()))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        }
 
         let state = Arc::new(SharedState {
             manager: Mutex::new(Box::new(manager)),
@@ -719,6 +731,80 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                         &mut stream,
                         "200 OK",
                         &format!(r#"{{"ok":true,"session":{}}}"#, session_to_json(&info)),
+                    )
+                }
+                Err(SessionError::Locked {
+                    session_id,
+                    locked_by,
+                }) => write_json(
+                    &mut stream,
+                    "423 Locked",
+                    &format!(
+                        r#"{{"ok":false,"error":"session_locked","session_id":{},"locked_by":{}}}"#,
+                        json_escape(&session_id),
+                        json_escape(&locked_by)
+                    ),
+                ),
+                Err(err) => write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_escape(&err.to_string())
+                    ),
+                ),
+            }
+        }
+        ("POST", "/sessions/delete") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let Some(session_id) =
+                parse_json_string_field(&body_str, "session_id").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"session_id is required"}"#,
+                );
+            };
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_default();
+
+            let res = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.delete_session(&session_id, &client_id)
+            };
+
+            match res {
+                Ok(()) => {
+                    let deleted_frame = format_raw_sse(
+                        "session_deleted",
+                        &format!(
+                            r#"{{"type":"session_deleted","session_id":{}}}"#,
+                            json_escape(&session_id)
+                        ),
+                    );
+                    if let Ok(mut subs) = state.subscribers.lock() {
+                        subs.retain_mut(|sub| {
+                            if sub.session_id == session_id {
+                                let _ = sub.stream.write_all(deleted_frame.as_bytes());
+                                let _ = sub.stream.flush();
+                                return false;
+                            }
+                            true
+                        });
+                    }
+                    state.broadcast_state();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &format!(r#"{{"ok":true,"deleted":{}}}"#, json_escape(&session_id)),
                     )
                 }
                 Err(SessionError::Locked {

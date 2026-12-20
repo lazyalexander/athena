@@ -97,7 +97,8 @@ fn session_maps_prompt_tools_and_control_ops_to_events() {
     session.handle(Op::GetHistory { id: "op_2".into() }, &mut events);
     assert!(matches!(
         &events[0],
-        Event::HistorySnapshot { op_id, messages } if op_id == "op_2" && messages.len() == 5
+        Event::HistorySnapshot { op_id, messages, entries }
+            if op_id == "op_2" && messages.len() == 5 && entries.len() == 4
     ));
 
     events.clear();

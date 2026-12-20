@@ -315,6 +315,42 @@ body {
   gap: 8px;
 }
 
+.session-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.session-del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1.5px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--px-font);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  opacity: 0.45;
+  cursor: pointer;
+}
+
+.session-item:hover .session-del-btn,
+.session-del-btn:focus-visible {
+  opacity: 1;
+}
+
+.session-del-btn:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--surface-well);
+}
+
 .lock-pill {
   display: inline-flex;
   align-items: center;

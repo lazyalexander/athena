@@ -300,3 +300,160 @@ fn force_takeover_demotes_previous_holder_to_observer_and_denies_pending_approva
     drop(mgr);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persisted_sessions_restore_across_restart_and_support_deletion() {
+    use athena::{ProviderRegistry, SwitchableModel};
+    use std::sync::Arc;
+
+    let dir = temp_dir("athena_persist_delete");
+    let registry = Arc::new(ProviderRegistry {
+        ollama_host: "http://127.0.0.1:1".into(),
+        ollama_default_model: None,
+        openai_base_url: "https://api.openai.com/v1".into(),
+        openai_api_key: None,
+        openai_default_model: "gpt-4o-mini".into(),
+        deepseek_base_url: "https://api.deepseek.com/v1".into(),
+        deepseek_api_key: None,
+        deepseek_default_model: "deepseek-chat".into(),
+        preferred_provider: Some("demo".into()),
+        preferred_model: Some("demo".into()),
+    });
+
+    // Instance 1: create two sessions, mutate state & history, then shut down cleanly.
+    let s1_id;
+    let s2_id;
+    {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let reg_clone = Arc::clone(&registry);
+        let factory: athena::AgentFactory<SwitchableModel> = Box::new(move |ws: &Workspace| {
+            let mut tools = ToolRegistry::new();
+            register_workspace_tools(&mut tools, ws.clone());
+            Agent::new(
+                SwitchableModel::from_registry(Arc::clone(&reg_clone)),
+                tools,
+                AgentConfig::default(),
+            )
+        });
+        let mut mgr = SessionManager::new(factory, ev_tx);
+        let ws = mgr.open_workspace(&dir).unwrap();
+        let s1 = mgr
+            .create_session(&ws.id, Some("Persistent One".into()))
+            .unwrap();
+        let s2 = mgr
+            .create_session(&ws.id, Some("Temp Session".into()))
+            .unwrap();
+        s1_id = s1.id.clone();
+        s2_id = s2.id.clone();
+        let _ = ev_rx.recv().unwrap();
+        let _ = ev_rx.recv().unwrap();
+
+        mgr.acquire_lock(&s1_id, "tab-a").unwrap();
+        mgr.dispatch(
+            &s1_id,
+            "tab-a",
+            Op::SetPermissionMode {
+                id: "op_perm".into(),
+                mode: athena::PermissionMode::Never,
+            },
+        )
+        .unwrap();
+        let _ = ev_rx.recv().unwrap();
+
+        mgr.dispatch(
+            &s1_id,
+            "tab-a",
+            Op::Prompt {
+                id: "op_p1".into(),
+                input: "hello persist".into(),
+            },
+        )
+        .unwrap();
+        while let Ok((_, ev)) = ev_rx.recv() {
+            if matches!(ev, athena::Event::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        mgr.release_lock(&s1_id, "tab-a");
+    }
+
+    // Instance 2: reopen workspace -> restores both sessions, permissions, and history; then delete s2.
+    {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let reg_clone = Arc::clone(&registry);
+        let factory: athena::AgentFactory<SwitchableModel> = Box::new(move |ws: &Workspace| {
+            let mut tools = ToolRegistry::new();
+            register_workspace_tools(&mut tools, ws.clone());
+            Agent::new(
+                SwitchableModel::from_registry(Arc::clone(&reg_clone)),
+                tools,
+                AgentConfig::default(),
+            )
+        });
+        let mut mgr = SessionManager::new(factory, ev_tx);
+        let _ws = mgr.open_workspace(&dir).unwrap();
+        let snap = mgr.snapshot();
+        assert_eq!(snap.sessions.len(), 2);
+
+        let restored_s1 = snap.sessions.iter().find(|s| s.id == s1_id).unwrap();
+        assert_eq!(restored_s1.title, "Persistent One");
+        assert_eq!(restored_s1.permission_mode, athena::PermissionMode::Never);
+        assert_eq!(restored_s1.provider, "demo");
+
+        // History survives restart.
+        mgr.acquire_lock(&s1_id, "tab-b").unwrap();
+        mgr.dispatch(&s1_id, "tab-b", Op::GetHistory { id: "op_h".into() })
+            .unwrap();
+        let mut got_messages = Vec::new();
+        while let Ok((sid, ev)) = ev_rx.recv() {
+            if sid == s1_id
+                && let athena::Event::HistorySnapshot { messages, .. } = ev
+            {
+                got_messages = messages;
+                break;
+            }
+        }
+        assert!(got_messages.iter().any(|m| m.content == "hello persist"));
+
+        // Another client cannot delete a session locked by tab-b.
+        assert!(matches!(
+            mgr.delete_session(&s1_id, "tab-other"),
+            Err(SessionError::Locked { .. })
+        ));
+
+        // Unlocked session s2 can be deleted and disappears from disk.
+        mgr.delete_session(&s2_id, "tab-b").unwrap();
+        assert!(
+            !dir.join(".athena/sessions")
+                .join(format!("{s2_id}.meta.json"))
+                .exists()
+        );
+        assert!(
+            !dir.join(".athena/sessions")
+                .join(format!("{s2_id}.jsonl"))
+                .exists()
+        );
+        assert_eq!(mgr.snapshot().sessions.len(), 1);
+    }
+
+    // Instance 3: deleted session stays deleted after another restart.
+    {
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let factory: athena::AgentFactory<SwitchableModel> = Box::new(move |ws: &Workspace| {
+            let mut tools = ToolRegistry::new();
+            register_workspace_tools(&mut tools, ws.clone());
+            Agent::new(
+                SwitchableModel::from_registry(Arc::clone(&registry)),
+                tools,
+                AgentConfig::default(),
+            )
+        });
+        let mut mgr = SessionManager::new(factory, ev_tx);
+        let _ = mgr.open_workspace(&dir).unwrap();
+        let snap = mgr.snapshot();
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.sessions[0].id, s1_id);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

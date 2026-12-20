@@ -8,6 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crate::agent::Agent;
+use crate::history::{
+    ConversationHistory, JsonlSessionStore, SessionMeta, SessionStore, now_millis,
+};
 use crate::model::Model;
 use crate::protocol::{
     AgentSession, Event, Op, PendingApprovals, deny_all_pending, new_pending_approvals,
@@ -231,11 +234,30 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             name: ws.name.clone(),
             path: ws.root.display().to_string(),
         };
-        self.workspaces.insert(id, ws);
+        self.workspaces.insert(id, ws.clone());
+
+        // Restore any previously persisted sessions inside `<workspace>/.athena/sessions/`.
+        let store = JsonlSessionStore::for_workspace(&ws.root);
+        if let Ok(metas) = store.list_sessions() {
+            for meta in metas {
+                if self.sessions.contains_key(&meta.id) {
+                    continue;
+                }
+                if let Some(num) = meta
+                    .id
+                    .strip_prefix("sess-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.next_session_seq = self.next_session_seq.max(num + 1);
+                }
+                let _ = self.spawn_session(&ws, meta, store.clone());
+            }
+        }
+
         Ok(snap)
     }
 
-    /// Creates a new session inside `workspace_id` and spawns its dedicated worker thread.
+    /// Creates a new session inside `workspace_id`, persists metadata, and spawns its dedicated worker thread.
     pub fn create_session(
         &mut self,
         workspace_id: &str,
@@ -251,9 +273,87 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         self.next_session_seq += 1;
 
         let title = title.unwrap_or_else(|| format!("Session {}", self.next_session_seq - 1));
-        let thread_name = format!("athena-{session_id}");
+        let now = now_millis();
+        let mut store = JsonlSessionStore::for_workspace(&ws.root);
 
-        let agent = (self.factory)(&ws);
+        // Probe factory defaults once to record initial model/provider/permission metadata cleanly.
+        let base = (self.factory)(&ws);
+        let (model_backend, tools, config) = base.into_parts();
+        let (provider, model) = model_backend
+            .model_label()
+            .unwrap_or_else(|| ("custom".to_string(), "scripted".to_string()));
+        let meta = SessionMeta {
+            id: session_id,
+            title,
+            created_at_ms: now,
+            updated_at_ms: now,
+            permission_mode: config.permission_mode,
+            provider,
+            model,
+        };
+        let _ = store.save_meta(&meta);
+
+        let history =
+            ConversationHistory::with_store(&meta.id, &config.system_prompt, Box::new(store));
+        let agent = Agent::with_history(model_backend, tools, config, history, Some(meta.clone()));
+        self.register_agent_session(&ws, meta, agent)
+    }
+
+    /// Permanently deletes `session_id` (stops its worker thread and removes `.meta.json` / `.jsonl` / `.lock`).
+    /// Rejects deletion with `SessionError::Locked` if another client currently holds the session lock.
+    pub fn delete_session(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<(), SessionError> {
+        let entry = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+
+        if let Some(holder) = &entry.info.locked_by
+            && holder != client_id
+        {
+            return Err(SessionError::Locked {
+                session_id: session_id.to_string(),
+                locked_by: holder.clone(),
+            });
+        }
+
+        let removed = self
+            .sessions
+            .remove(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+        let ws_root = removed.workspace_root.clone();
+        drop(removed);
+
+        let mut store = JsonlSessionStore::for_workspace(&ws_root);
+        let _ = store.delete_session(session_id);
+        Ok(())
+    }
+
+    fn spawn_session(
+        &mut self,
+        ws: &Workspace,
+        meta: SessionMeta,
+        store: JsonlSessionStore,
+    ) -> Result<SessionInfo, SessionError> {
+        let base = (self.factory)(ws);
+        let (model_backend, tools, config) = base.into_parts();
+        let history =
+            ConversationHistory::with_store(&meta.id, &config.system_prompt, Box::new(store));
+        let agent = Agent::with_history(model_backend, tools, config, history, Some(meta.clone()));
+        self.register_agent_session(ws, meta, agent)
+    }
+
+    fn register_agent_session(
+        &mut self,
+        ws: &Workspace,
+        meta: SessionMeta,
+        agent: Agent<M>,
+    ) -> Result<SessionInfo, SessionError> {
+        let session_id = meta.id;
+        let thread_name = format!("athena-{session_id}");
         let tools = agent.tool_specs();
         let permission_mode = agent.permission_mode();
         let (provider, model) = agent.model_label();
@@ -285,7 +385,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         let info = SessionInfo {
             id: session_id.clone(),
             workspace_id: ws.id.clone(),
-            title,
+            title: meta.title,
             thread_name,
             locked_by: None,
             observer_count: 0,
@@ -299,7 +399,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             session_id,
             SessionEntry {
                 info: info.clone(),
-                workspace_root: ws.root,
+                workspace_root: ws.root.clone(),
                 op_tx,
                 pending_approvals,
                 writer_conn_id: None,

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::agent::Agent;
 use crate::agent_loop::ApprovalGate;
+use crate::history::HistoryEntry;
 use crate::model::Model;
 use crate::types::{
     AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason, ToolCall,
@@ -152,6 +153,7 @@ pub enum Event {
     HistorySnapshot {
         op_id: String,
         messages: Vec<Message>,
+        entries: Vec<HistoryEntry>,
     },
     ToolsList {
         op_id: String,
@@ -359,6 +361,7 @@ impl<M: Model> AgentSession<M> {
                 sink.emit(Event::HistorySnapshot {
                     op_id: id,
                     messages: self.agent.history().to_vec(),
+                    entries: self.agent.active_entries().to_vec(),
                 });
                 SessionStatus::Active
             }

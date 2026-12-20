@@ -309,6 +309,40 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     );
     assert!(attach_s1.starts_with("HTTP/1.1 200 OK"));
 
+    // 9. Create a second session, reject deletion from non-owner when locked, then delete cleanly.
+    let create_s2 = json_post(
+        addr,
+        "/sessions",
+        r#"{"workspace_id":"ws-1","title":"Disposable"}"#,
+    );
+    assert!(create_s2.starts_with("HTTP/1.1 200 OK"));
+    let s2_id = extract_json_field(&create_s2, "id").expect("created s2 id");
+
+    let attach_s2 = json_post(
+        addr,
+        "/sessions/attach",
+        &format!(r#"{{"session_id":"{s2_id}","client_id":"tab-1"}}"#),
+    );
+    assert!(attach_s2.starts_with("HTTP/1.1 200 OK"));
+
+    let del_locked = json_post(
+        addr,
+        "/sessions/delete",
+        &format!(r#"{{"session_id":"{s2_id}","client_id":"tab-2"}}"#),
+    );
+    assert!(del_locked.starts_with("HTTP/1.1 423 Locked"));
+
+    let del_ok = json_post(
+        addr,
+        "/sessions/delete",
+        &format!(r#"{{"session_id":"{s2_id}","client_id":"tab-1"}}"#),
+    );
+    assert!(del_ok.starts_with("HTTP/1.1 200 OK"));
+    assert!(del_ok.contains(&format!(r#""deleted":"{s2_id}""#)));
+
+    let state_after_del = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(!state_after_del.contains(&s2_id));
+
     shutdown.shutdown();
     let _ = server_thread.join();
     let _ = fs::remove_dir_all(&ws_dir);
