@@ -131,17 +131,20 @@
           </section>
         </main>
 
-        <form id="prompt-form" class="composer">
-          <textarea
-            id="prompt-input"
-            rows="2"
-            placeholder="Type a message or command... (Enter to send)"
-          ></textarea>
-          <button id="send-btn" class="btn-primary" type="submit">
-            <span data-icon="send" data-icon-size="14"></span>
-            <span>SEND</span>
-          </button>
-        </form>
+        <div class="composer-wrap">
+          <div id="slash-menu" class="slash-menu" hidden role="listbox" aria-label="Slash commands"></div>
+          <form id="prompt-form" class="composer">
+            <textarea
+              id="prompt-input"
+              rows="2"
+              placeholder="Message Athena or type /help for commands... (Enter to send)"
+            ></textarea>
+            <button id="send-btn" class="btn-primary" type="submit">
+              <span data-icon="send" data-icon-size="14"></span>
+              <span>SEND</span>
+            </button>
+          </form>
+        </div>
       </div>
     </div>
 

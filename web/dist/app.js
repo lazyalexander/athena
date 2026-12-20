@@ -1,3 +1,179 @@
+// ../../Desktop/athena/web/src/commands.ts
+var SLASH_COMMANDS = [
+  {
+    name: "help",
+    usage: "/help",
+    description: "List available slash commands",
+    takesArgs: false,
+    needsLock: false
+  },
+  {
+    name: "perm",
+    usage: "/perm [never|necessary|always]",
+    description: "Show or set tool approval policy",
+    takesArgs: true,
+    needsLock: true
+  },
+  {
+    name: "new",
+    usage: "/new [title]",
+    description: "Create a new session in current workspace",
+    takesArgs: true,
+    needsLock: false
+  },
+  {
+    name: "session",
+    usage: "/session <id>",
+    description: "Switch to another session (alias: /s)",
+    takesArgs: true,
+    needsLock: false
+  },
+  {
+    name: "open",
+    usage: "/open <folder>",
+    description: "Open a local folder as workspace (alias: /ws)",
+    takesArgs: true,
+    needsLock: false
+  },
+  {
+    name: "tools",
+    usage: "/tools",
+    description: "Show registered tools and risk level",
+    takesArgs: false,
+    needsLock: false
+  },
+  {
+    name: "history",
+    usage: "/history",
+    description: "Reload conversation history from session",
+    takesArgs: false,
+    needsLock: true
+  },
+  {
+    name: "reset",
+    usage: "/reset",
+    description: "Reset current session conversation",
+    takesArgs: false,
+    needsLock: true
+  },
+  {
+    name: "clear",
+    usage: "/clear",
+    description: "Clear timeline display locally",
+    takesArgs: false,
+    needsLock: false
+  },
+  {
+    name: "theme",
+    usage: "/theme <white-purple|ivory-gold|nocturne|olive-bronze>",
+    description: "Switch UI and sigil color theme",
+    takesArgs: true,
+    needsLock: false
+  },
+  {
+    name: "sigil",
+    usage: "/sigil <pallas|glaux|aegis|nous|serpent>",
+    description: "Switch Athena pixel crest symbol",
+    takesArgs: true,
+    needsLock: false
+  }
+];
+var COMMAND_ALIASES = {
+  h: "help",
+  "?": "help",
+  s: "session",
+  ws: "open",
+  p: "perm"
+};
+function parseSlashCommand(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) {
+    return null;
+  }
+  const withoutSlash = trimmed.slice(1);
+  const spaceIdx = withoutSlash.search(/\s/);
+  const rawName = (spaceIdx === -1 ? withoutSlash : withoutSlash.slice(0, spaceIdx)).toLowerCase();
+  const args = spaceIdx === -1 ? "" : withoutSlash.slice(spaceIdx).trim();
+  const canonical = COMMAND_ALIASES[rawName] ?? rawName;
+  const def = SLASH_COMMANDS.find((c) => c.name === canonical);
+  return { name: canonical, args, def };
+}
+function filterSlashCommands(raw) {
+  if (!raw.startsWith("/") || raw.includes(`
+`)) {
+    return [];
+  }
+  const body = raw.slice(1);
+  if (/\s/.test(body)) {
+    return [];
+  }
+  const query = body.toLowerCase();
+  return SLASH_COMMANDS.filter((cmd) => cmd.name.startsWith(query) || cmd.description.toLowerCase().includes(query));
+}
+function parsePermissionArg(raw) {
+  switch (raw.trim().toLowerCase()) {
+    case "never":
+    case "none":
+    case "off":
+      return "never";
+    case "when_necessary":
+    case "necessary":
+    case "needed":
+    case "auto":
+      return "when_necessary";
+    case "always":
+    case "all":
+      return "always";
+    default:
+      return null;
+  }
+}
+function parseThemeArg(raw) {
+  switch (raw.trim().toLowerCase()) {
+    case "white-purple":
+    case "purple":
+    case "白紫":
+      return "white-purple";
+    case "ivory-gold":
+    case "gold":
+    case "白金":
+      return "ivory-gold";
+    case "nocturne":
+    case "dark":
+    case "night":
+    case "暗夜紫":
+      return "nocturne";
+    case "olive-bronze":
+    case "olive":
+    case "bronze":
+    case "橄榄铜":
+      return "olive-bronze";
+    default:
+      return null;
+  }
+}
+function parseSigilArg(raw) {
+  switch (raw.trim().toLowerCase()) {
+    case "pallas":
+    case "helmet":
+      return "pallas";
+    case "glaux":
+    case "owl":
+      return "glaux";
+    case "aegis":
+    case "shield":
+      return "aegis";
+    case "alchemical":
+    case "nous":
+      return "alchemical";
+    case "parthenos":
+    case "serpent":
+      return "parthenos";
+    default:
+      return null;
+  }
+}
+
 // ../../Desktop/athena/web/src/icons.ts
 var SIGIL_VAR_PALETTE = {
   "5": "var(--sigil-5)",
@@ -602,23 +778,28 @@ var lockNewSessionBtn = requireEl("lock-new-session-btn");
 var lockRetryBtn = requireEl("lock-retry-btn");
 var timeline = requireEl("timeline");
 var emptyState = requireEl("empty-state");
+var slashMenu = requireEl("slash-menu");
 var form = requireEl("prompt-form");
 var inputEl = requireEl("prompt-input");
 var sendBtn = requireEl("send-btn");
 var resetBtn = requireEl("reset-btn");
+var themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
+var sigilButtons = Array.from(document.querySelectorAll("[data-sigil-choice]"));
 var workspaces = [];
 var sessions = [];
+var currentTools = [];
 var activeWorkspaceId = "ws-1";
 var activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "sess-1";
 var activeSource = null;
 var lockedByOther = null;
 var currentPermissionMode = "when_necessary";
 var activeTurnCount = 0;
+var slashMatches = [];
+var slashSelectedIdx = 0;
 var turns = new Map;
 var approvals = new Map;
 var pendingPrompts = new Map;
 clientBadge.textContent = clientId;
-hydrateStaticIcons();
 function requireEl(id) {
   const el = document.getElementById(id);
   if (!el) {
@@ -633,6 +814,24 @@ function hydrateStaticIcons() {
     if (name) {
       slot.replaceChildren(createPixelIcon(name, size));
     }
+  }
+}
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  for (const btn of themeButtons) {
+    btn.classList.toggle("is-active", btn.dataset.themeChoice === theme);
+  }
+}
+function applySigil(sigil) {
+  setActiveSigil(sigil);
+  window.localStorage.setItem(SIGIL_STORAGE_KEY, sigil);
+  hydrateStaticIcons();
+  for (const slot of document.querySelectorAll(".role-agent")) {
+    slot.replaceChildren(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
+  }
+  for (const btn of sigilButtons) {
+    btn.classList.toggle("is-active", btn.dataset.sigilChoice === sigil);
   }
 }
 function setConnected(connected) {
@@ -656,19 +855,22 @@ function updateLockUi() {
   const isLocked = lockedByOther !== null;
   lockBanner.hidden = !isLocked;
   if (isLocked) {
-    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Only one client and one thread may operate this session.`;
+    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Use /new or /session <id>, or click + NEW SESSION.`;
     statusDot.dataset.state = "locked";
     statusText.textContent = "LOCKED";
+    inputEl.placeholder = "Session locked — use /new, /session <id>, /theme, or /help...";
+  } else {
+    inputEl.placeholder = "Message Athena or type /help for commands... (Enter to send)";
   }
-  inputEl.disabled = isLocked;
   resetBtn.disabled = isLocked;
   renderPermissionButtons();
   updateSubmitState();
 }
 function updateSubmitState() {
-  sendBtn.disabled = lockedByOther !== null || activeTurnCount > 0;
+  sendBtn.disabled = activeTurnCount > 0;
 }
 function renderTools(tools) {
+  currentTools = tools;
   toolsBar.replaceChildren();
   for (const tool of tools) {
     const badge = document.createElement("span");
@@ -770,6 +972,23 @@ function clearTimeline() {
   timeline.replaceChildren(emptyState);
   emptyState.hidden = false;
   updateSubmitState();
+}
+function appendNoticeCard(title, body, isError = false) {
+  emptyState.hidden = true;
+  const card = document.createElement("article");
+  card.className = `notice-card${isError ? " notice-error" : ""}`;
+  const header = document.createElement("div");
+  header.className = "notice-head";
+  header.append(createPixelIcon(isError ? "cross" : "athena", 14));
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  header.append(heading);
+  const pre = document.createElement("pre");
+  pre.className = "notice-body";
+  pre.textContent = body;
+  card.append(header, pre);
+  timeline.appendChild(card);
+  scrollToBottom();
 }
 function ensureTurnCard(opId, initialPrompt) {
   const existing = turns.get(opId);
@@ -904,6 +1123,169 @@ function renderHistorySnapshot(messages) {
 function scrollToBottom() {
   timeline.scrollTop = timeline.scrollHeight;
 }
+function renderSlashMenu() {
+  slashMatches = filterSlashCommands(inputEl.value);
+  if (slashMatches.length === 0) {
+    slashMenu.hidden = true;
+    slashMenu.replaceChildren();
+    slashSelectedIdx = 0;
+    return;
+  }
+  if (slashSelectedIdx >= slashMatches.length) {
+    slashSelectedIdx = 0;
+  }
+  slashMenu.replaceChildren();
+  slashMatches.forEach((cmd, idx) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `slash-item${idx === slashSelectedIdx ? " is-selected" : ""}`;
+    item.role = "option";
+    const usage = document.createElement("code");
+    usage.className = "slash-usage";
+    usage.textContent = cmd.usage;
+    const desc = document.createElement("span");
+    desc.className = "slash-desc";
+    desc.textContent = cmd.description;
+    item.append(usage, desc);
+    item.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      applySlashCompletion(cmd);
+    });
+    slashMenu.appendChild(item);
+  });
+  slashMenu.hidden = false;
+}
+function hideSlashMenu() {
+  slashMatches = [];
+  slashSelectedIdx = 0;
+  slashMenu.hidden = true;
+}
+function applySlashCompletion(cmd) {
+  inputEl.value = cmd.takesArgs ? `/${cmd.name} ` : `/${cmd.name}`;
+  hideSlashMenu();
+  inputEl.focus();
+}
+async function executeSlashCommand(raw) {
+  const parsed = parseSlashCommand(raw);
+  if (!parsed) {
+    return false;
+  }
+  if (parsed.def?.needsLock && lockedByOther !== null) {
+    appendNoticeCard("SESSION LOCKED", `/${parsed.name} requires session control (currently held by ${lockedByOther}).
+Try /new or /session <id>.`, true);
+    return true;
+  }
+  switch (parsed.name) {
+    case "help": {
+      const lines = SLASH_COMMANDS.map((c) => `${c.usage.padEnd(46)} ${c.description}`).join(`
+`);
+      appendNoticeCard("SLASH COMMANDS", lines);
+      return true;
+    }
+    case "tools": {
+      const lines = currentTools.length === 0 ? "(no tools registered)" : currentTools.map((t) => `- ${t.name} [${t.risk}]: ${t.description}`).join(`
+`);
+      appendNoticeCard(`TOOLS (${currentTools.length})`, lines);
+      return true;
+    }
+    case "clear": {
+      clearTimeline();
+      return true;
+    }
+    case "reset": {
+      await resetSession(activeSessionId, clientId);
+      return true;
+    }
+    case "history": {
+      await requestHistory(activeSessionId, clientId);
+      return true;
+    }
+    case "new": {
+      const title = parsed.args || undefined;
+      const created = await createSession(activeWorkspaceId, title);
+      await switchToSession(created.id);
+      return true;
+    }
+    case "session": {
+      if (!parsed.args) {
+        const list = sessions.map((s) => `- ${s.id} (${s.title})${s.locked_by ? ` [locked by ${s.locked_by}]` : ""}`).join(`
+`);
+        appendNoticeCard("SESSIONS (usage: /session <id>)", list || "(none)");
+        return true;
+      }
+      const target = sessions.find((s) => s.id === parsed.args);
+      if (!target) {
+        appendNoticeCard("SESSION NOT FOUND", `Unknown session: ${parsed.args}`, true);
+        return true;
+      }
+      await switchToSession(target.id);
+      return true;
+    }
+    case "open": {
+      if (!parsed.args) {
+        appendNoticeCard("OPEN WORKSPACE", "Usage: /open /path/to/folder", true);
+        return true;
+      }
+      try {
+        const res = await openWorkspace(parsed.args, clientId);
+        activeWorkspaceId = res.workspace.id;
+        await switchToSession(res.session.id);
+      } catch (err) {
+        appendNoticeCard("OPEN FAILED", err instanceof Error ? err.message : String(err), true);
+      }
+      return true;
+    }
+    case "perm": {
+      if (!parsed.args) {
+        appendNoticeCard("PERMISSION MODE", `Current: ${currentPermissionMode}
+Usage: /perm never | necessary | always`);
+        return true;
+      }
+      const mode = parsePermissionArg(parsed.args);
+      if (!mode) {
+        appendNoticeCard("INVALID PERMISSION MODE", `Unknown mode '${parsed.args}'. Use: never, necessary, always`, true);
+        return true;
+      }
+      await setPermissionMode(activeSessionId, clientId, mode);
+      appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${mode}`);
+      return true;
+    }
+    case "theme": {
+      if (!parsed.args) {
+        const cur = document.documentElement.dataset.theme ?? "white-purple";
+        appendNoticeCard("THEME", `Current: ${cur}
+Options: white-purple | ivory-gold | nocturne | olive-bronze`);
+        return true;
+      }
+      const theme = parseThemeArg(parsed.args);
+      if (!theme) {
+        appendNoticeCard("UNKNOWN THEME", `Unknown theme '${parsed.args}'. Use: white-purple, ivory-gold, nocturne, olive-bronze`, true);
+        return true;
+      }
+      applyTheme(theme);
+      appendNoticeCard("THEME SWITCHED", `Active theme: ${theme}`);
+      return true;
+    }
+    case "sigil": {
+      if (!parsed.args) {
+        appendNoticeCard("ATHENA SIGIL", "Options: pallas | glaux | aegis | nous | serpent");
+        return true;
+      }
+      const sigil = parseSigilArg(parsed.args);
+      if (!sigil) {
+        appendNoticeCard("UNKNOWN SIGIL", `Unknown sigil '${parsed.args}'. Use: pallas, glaux, aegis, nous, serpent`, true);
+        return true;
+      }
+      applySigil(sigil);
+      appendNoticeCard("SIGIL SWITCHED", `Active Athena sigil: ${sigil}`);
+      return true;
+    }
+    default: {
+      appendNoticeCard("UNKNOWN COMMAND", `Unknown command '/${parsed.name}'. Type /help to see all commands.`, true);
+      return true;
+    }
+  }
+}
 function handleEvent(event) {
   switch (event.type) {
     case "session_ready": {
@@ -1030,7 +1412,30 @@ async function switchToSession(nextSessionId) {
 }
 async function submitPromptText(raw) {
   const text = raw.trim();
-  if (!text || activeTurnCount > 0 || lockedByOther !== null) {
+  if (!text) {
+    return;
+  }
+  hideSlashMenu();
+  if (text.startsWith("/")) {
+    inputEl.value = "";
+    try {
+      await executeSlashCommand(text);
+    } catch (err) {
+      if (err instanceof SessionLockedError) {
+        lockedByOther = err.lockedBy;
+        updateLockUi();
+        return;
+      }
+      appendNoticeCard("COMMAND ERROR", err instanceof Error ? err.message : String(err), true);
+    }
+    return;
+  }
+  if (activeTurnCount > 0) {
+    return;
+  }
+  if (lockedByOther !== null) {
+    appendNoticeCard("SESSION LOCKED", `Cannot send prompt while ${lockedByOther} holds [${activeSessionId}].
+Use /new or /session <id>.`, true);
     return;
   }
   inputEl.value = "";
@@ -1062,7 +1467,51 @@ form.addEventListener("submit", (e) => {
   e.preventDefault();
   submitPromptText(inputEl.value);
 });
+inputEl.addEventListener("input", () => {
+  renderSlashMenu();
+});
 inputEl.addEventListener("keydown", (e) => {
+  if (!slashMenu.hidden && slashMatches.length > 0) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      slashSelectedIdx = (slashSelectedIdx + 1) % slashMatches.length;
+      renderSlashMenu();
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      slashSelectedIdx = (slashSelectedIdx - 1 + slashMatches.length) % slashMatches.length;
+      renderSlashMenu();
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const selected = slashMatches[slashSelectedIdx];
+      if (selected) {
+        applySlashCompletion(selected);
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      hideSlashMenu();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      const parsed = parseSlashCommand(inputEl.value);
+      const selected = slashMatches[slashSelectedIdx];
+      if (selected && (!parsed?.def || parsed.name !== selected.name)) {
+        e.preventDefault();
+        if (selected.takesArgs) {
+          applySlashCompletion(selected);
+        } else {
+          inputEl.value = `/${selected.name}`;
+          submitPromptText(inputEl.value);
+        }
+        return;
+      }
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     submitPromptText(inputEl.value);
@@ -1124,6 +1573,22 @@ for (const chip of document.querySelectorAll("[data-demo]")) {
     }
   });
 }
+for (const btn of themeButtons) {
+  btn.addEventListener("click", () => {
+    const theme = btn.dataset.themeChoice;
+    if (theme) {
+      applyTheme(theme);
+    }
+  });
+}
+for (const btn of sigilButtons) {
+  btn.addEventListener("click", () => {
+    const sigil = btn.dataset.sigilChoice;
+    if (sigil) {
+      applySigil(sigil);
+    }
+  });
+}
 window.addEventListener("pagehide", () => {
   if (lockedByOther === null && activeSessionId) {
     navigator.sendBeacon("/sessions/release", JSON.stringify({ session_id: activeSessionId, client_id: clientId }));
@@ -1141,40 +1606,6 @@ async function bootstrap() {
     renderSidebar();
   } catch {}
   activeSource = subscribeSessionEvents(activeSessionId, clientId, handleEvent, setConnected);
-}
-var themeButtons = Array.from(document.querySelectorAll("[data-theme-choice]"));
-var sigilButtons = Array.from(document.querySelectorAll("[data-sigil-choice]"));
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-  for (const btn of themeButtons) {
-    btn.classList.toggle("is-active", btn.dataset.themeChoice === theme);
-  }
-}
-function applySigil(sigil) {
-  setActiveSigil(sigil);
-  window.localStorage.setItem(SIGIL_STORAGE_KEY, sigil);
-  hydrateStaticIcons();
-  for (const slot of document.querySelectorAll(".role-agent")) {
-    slot.replaceChildren(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
-  }
-  for (const btn of sigilButtons) {
-    btn.classList.toggle("is-active", btn.dataset.sigilChoice === sigil);
-  }
-}
-for (const btn of themeButtons) {
-  btn.addEventListener("click", () => {
-    const theme = btn.dataset.themeChoice;
-    if (theme)
-      applyTheme(theme);
-  });
-}
-for (const btn of sigilButtons) {
-  btn.addEventListener("click", () => {
-    const sigil = btn.dataset.sigilChoice;
-    if (sigil)
-      applySigil(sigil);
-  });
 }
 applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) ?? "white-purple");
 applySigil(window.localStorage.getItem(SIGIL_STORAGE_KEY) ?? "pallas");

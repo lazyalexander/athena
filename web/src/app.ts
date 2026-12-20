@@ -1,4 +1,19 @@
-import { type AthenaSigilName, type PixelIconName, createPixelIcon, iconForTool, setActiveSigil } from "./icons.ts";
+import {
+  type SlashCommandDef,
+  filterSlashCommands,
+  parsePermissionArg,
+  parseSigilArg,
+  parseSlashCommand,
+  parseThemeArg,
+  SLASH_COMMANDS,
+} from "./commands.ts";
+import {
+  type AthenaSigilName,
+  type PixelIconName,
+  createPixelIcon,
+  iconForTool,
+  setActiveSigil,
+} from "./icons.ts";
 import {
   type ApprovalDecision,
   type Message,
@@ -78,13 +93,21 @@ const lockNewSessionBtn = requireEl<HTMLButtonElement>("lock-new-session-btn");
 const lockRetryBtn = requireEl<HTMLButtonElement>("lock-retry-btn");
 const timeline = requireEl<HTMLElement>("timeline");
 const emptyState = requireEl<HTMLElement>("empty-state");
+const slashMenu = requireEl<HTMLElement>("slash-menu");
 const form = requireEl<HTMLFormElement>("prompt-form");
 const inputEl = requireEl<HTMLTextAreaElement>("prompt-input");
 const sendBtn = requireEl<HTMLButtonElement>("send-btn");
 const resetBtn = requireEl<HTMLButtonElement>("reset-btn");
+const themeButtons = Array.from(
+  document.querySelectorAll<HTMLButtonElement>("[data-theme-choice]")
+);
+const sigilButtons = Array.from(
+  document.querySelectorAll<HTMLButtonElement>("[data-sigil-choice]")
+);
 
 let workspaces: WorkspaceSnapshot[] = [];
 let sessions: SessionInfo[] = [];
+let currentTools: ToolSpec[] = [];
 let activeWorkspaceId = "ws-1";
 let activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "sess-1";
 let activeSource: EventSource | null = null;
@@ -92,12 +115,14 @@ let lockedByOther: string | null = null;
 let currentPermissionMode: PermissionMode = "when_necessary";
 let activeTurnCount = 0;
 
+let slashMatches: SlashCommandDef[] = [];
+let slashSelectedIdx = 0;
+
 const turns = new Map<string, TurnCard>();
 const approvals = new Map<string, ApprovalBox>();
 const pendingPrompts = new Map<string, string>();
 
 clientBadge.textContent = clientId;
-hydrateStaticIcons();
 
 function requireEl<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -114,6 +139,26 @@ function hydrateStaticIcons(): void {
     if (name) {
       slot.replaceChildren(createPixelIcon(name, size));
     }
+  }
+}
+
+function applyTheme(theme: string): void {
+  document.documentElement.dataset.theme = theme;
+  window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  for (const btn of themeButtons) {
+    btn.classList.toggle("is-active", btn.dataset.themeChoice === theme);
+  }
+}
+
+function applySigil(sigil: AthenaSigilName): void {
+  setActiveSigil(sigil);
+  window.localStorage.setItem(SIGIL_STORAGE_KEY, sigil);
+  hydrateStaticIcons();
+  for (const slot of document.querySelectorAll<HTMLElement>(".role-agent")) {
+    slot.replaceChildren(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
+  }
+  for (const btn of sigilButtons) {
+    btn.classList.toggle("is-active", btn.dataset.sigilChoice === sigil);
   }
 }
 
@@ -140,21 +185,24 @@ function updateLockUi(): void {
   const isLocked = lockedByOther !== null;
   lockBanner.hidden = !isLocked;
   if (isLocked) {
-    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Only one client and one thread may operate this session.`;
+    lockReason.textContent = `Session [${activeSessionId}] is owned by ${lockedByOther}. Use /new or /session <id>, or click + NEW SESSION.`;
     statusDot.dataset.state = "locked";
     statusText.textContent = "LOCKED";
+    inputEl.placeholder = "Session locked — use /new, /session <id>, /theme, or /help...";
+  } else {
+    inputEl.placeholder = "Message Athena or type /help for commands... (Enter to send)";
   }
-  inputEl.disabled = isLocked;
   resetBtn.disabled = isLocked;
   renderPermissionButtons();
   updateSubmitState();
 }
 
 function updateSubmitState(): void {
-  sendBtn.disabled = lockedByOther !== null || activeTurnCount > 0;
+  sendBtn.disabled = activeTurnCount > 0;
 }
 
 function renderTools(tools: ToolSpec[]): void {
+  currentTools = tools;
   toolsBar.replaceChildren();
   for (const tool of tools) {
     const badge = document.createElement("span");
@@ -273,6 +321,27 @@ function clearTimeline(): void {
   timeline.replaceChildren(emptyState);
   emptyState.hidden = false;
   updateSubmitState();
+}
+
+function appendNoticeCard(title: string, body: string, isError = false): void {
+  emptyState.hidden = true;
+  const card = document.createElement("article");
+  card.className = `notice-card${isError ? " notice-error" : ""}`;
+
+  const header = document.createElement("div");
+  header.className = "notice-head";
+  header.append(createPixelIcon(isError ? "cross" : "athena", 14));
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  header.append(heading);
+
+  const pre = document.createElement("pre");
+  pre.className = "notice-body";
+  pre.textContent = body;
+
+  card.append(header, pre);
+  timeline.appendChild(card);
+  scrollToBottom();
 }
 
 function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
@@ -461,6 +530,215 @@ function scrollToBottom(): void {
   timeline.scrollTop = timeline.scrollHeight;
 }
 
+function renderSlashMenu(): void {
+  slashMatches = filterSlashCommands(inputEl.value);
+  if (slashMatches.length === 0) {
+    slashMenu.hidden = true;
+    slashMenu.replaceChildren();
+    slashSelectedIdx = 0;
+    return;
+  }
+
+  if (slashSelectedIdx >= slashMatches.length) {
+    slashSelectedIdx = 0;
+  }
+
+  slashMenu.replaceChildren();
+  slashMatches.forEach((cmd, idx) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `slash-item${idx === slashSelectedIdx ? " is-selected" : ""}`;
+    item.role = "option";
+
+    const usage = document.createElement("code");
+    usage.className = "slash-usage";
+    usage.textContent = cmd.usage;
+
+    const desc = document.createElement("span");
+    desc.className = "slash-desc";
+    desc.textContent = cmd.description;
+
+    item.append(usage, desc);
+    item.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      applySlashCompletion(cmd);
+    });
+    slashMenu.appendChild(item);
+  });
+
+  slashMenu.hidden = false;
+}
+
+function hideSlashMenu(): void {
+  slashMatches = [];
+  slashSelectedIdx = 0;
+  slashMenu.hidden = true;
+}
+
+function applySlashCompletion(cmd: SlashCommandDef): void {
+  inputEl.value = cmd.takesArgs ? `/${cmd.name} ` : `/${cmd.name}`;
+  hideSlashMenu();
+  inputEl.focus();
+}
+
+async function executeSlashCommand(raw: string): Promise<boolean> {
+  const parsed = parseSlashCommand(raw);
+  if (!parsed) {
+    return false;
+  }
+
+  if (parsed.def?.needsLock && lockedByOther !== null) {
+    appendNoticeCard(
+      "SESSION LOCKED",
+      `/${parsed.name} requires session control (currently held by ${lockedByOther}).\nTry /new or /session <id>.`,
+      true
+    );
+    return true;
+  }
+
+  switch (parsed.name) {
+    case "help": {
+      const lines = SLASH_COMMANDS.map((c) => `${c.usage.padEnd(46)} ${c.description}`).join("\n");
+      appendNoticeCard("SLASH COMMANDS", lines);
+      return true;
+    }
+    case "tools": {
+      const lines =
+        currentTools.length === 0
+          ? "(no tools registered)"
+          : currentTools
+              .map((t) => `- ${t.name} [${t.risk}]: ${t.description}`)
+              .join("\n");
+      appendNoticeCard(`TOOLS (${currentTools.length})`, lines);
+      return true;
+    }
+    case "clear": {
+      clearTimeline();
+      return true;
+    }
+    case "reset": {
+      await resetSession(activeSessionId, clientId);
+      return true;
+    }
+    case "history": {
+      await requestHistory(activeSessionId, clientId);
+      return true;
+    }
+    case "new": {
+      const title = parsed.args || undefined;
+      const created = await createSession(activeWorkspaceId, title);
+      await switchToSession(created.id);
+      return true;
+    }
+    case "session": {
+      if (!parsed.args) {
+        const list = sessions
+          .map((s) => `- ${s.id} (${s.title})${s.locked_by ? ` [locked by ${s.locked_by}]` : ""}`)
+          .join("\n");
+        appendNoticeCard("SESSIONS (usage: /session <id>)", list || "(none)");
+        return true;
+      }
+      const target = sessions.find((s) => s.id === parsed.args);
+      if (!target) {
+        appendNoticeCard("SESSION NOT FOUND", `Unknown session: ${parsed.args}`, true);
+        return true;
+      }
+      await switchToSession(target.id);
+      return true;
+    }
+    case "open": {
+      if (!parsed.args) {
+        appendNoticeCard("OPEN WORKSPACE", "Usage: /open /path/to/folder", true);
+        return true;
+      }
+      try {
+        const res = await openWorkspace(parsed.args, clientId);
+        activeWorkspaceId = res.workspace.id;
+        await switchToSession(res.session.id);
+      } catch (err) {
+        appendNoticeCard(
+          "OPEN FAILED",
+          err instanceof Error ? err.message : String(err),
+          true
+        );
+      }
+      return true;
+    }
+    case "perm": {
+      if (!parsed.args) {
+        appendNoticeCard(
+          "PERMISSION MODE",
+          `Current: ${currentPermissionMode}\nUsage: /perm never | necessary | always`
+        );
+        return true;
+      }
+      const mode = parsePermissionArg(parsed.args);
+      if (!mode) {
+        appendNoticeCard(
+          "INVALID PERMISSION MODE",
+          `Unknown mode '${parsed.args}'. Use: never, necessary, always`,
+          true
+        );
+        return true;
+      }
+      await setPermissionMode(activeSessionId, clientId, mode);
+      appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${mode}`);
+      return true;
+    }
+    case "theme": {
+      if (!parsed.args) {
+        const cur = document.documentElement.dataset.theme ?? "white-purple";
+        appendNoticeCard(
+          "THEME",
+          `Current: ${cur}\nOptions: white-purple | ivory-gold | nocturne | olive-bronze`
+        );
+        return true;
+      }
+      const theme = parseThemeArg(parsed.args);
+      if (!theme) {
+        appendNoticeCard(
+          "UNKNOWN THEME",
+          `Unknown theme '${parsed.args}'. Use: white-purple, ivory-gold, nocturne, olive-bronze`,
+          true
+        );
+        return true;
+      }
+      applyTheme(theme);
+      appendNoticeCard("THEME SWITCHED", `Active theme: ${theme}`);
+      return true;
+    }
+    case "sigil": {
+      if (!parsed.args) {
+        appendNoticeCard(
+          "ATHENA SIGIL",
+          "Options: pallas | glaux | aegis | nous | serpent"
+        );
+        return true;
+      }
+      const sigil = parseSigilArg(parsed.args);
+      if (!sigil) {
+        appendNoticeCard(
+          "UNKNOWN SIGIL",
+          `Unknown sigil '${parsed.args}'. Use: pallas, glaux, aegis, nous, serpent`,
+          true
+        );
+        return true;
+      }
+      applySigil(sigil);
+      appendNoticeCard("SIGIL SWITCHED", `Active Athena sigil: ${sigil}`);
+      return true;
+    }
+    default: {
+      appendNoticeCard(
+        "UNKNOWN COMMAND",
+        `Unknown command '/${parsed.name}'. Type /help to see all commands.`,
+        true
+      );
+      return true;
+    }
+  }
+}
+
 function handleEvent(event: ProtocolEvent): void {
   switch (event.type) {
     case "session_ready": {
@@ -612,9 +890,43 @@ async function switchToSession(nextSessionId: string): Promise<void> {
 
 async function submitPromptText(raw: string): Promise<void> {
   const text = raw.trim();
-  if (!text || activeTurnCount > 0 || lockedByOther !== null) {
+  if (!text) {
     return;
   }
+
+  hideSlashMenu();
+
+  if (text.startsWith("/")) {
+    inputEl.value = "";
+    try {
+      await executeSlashCommand(text);
+    } catch (err) {
+      if (err instanceof SessionLockedError) {
+        lockedByOther = err.lockedBy;
+        updateLockUi();
+        return;
+      }
+      appendNoticeCard(
+        "COMMAND ERROR",
+        err instanceof Error ? err.message : String(err),
+        true
+      );
+    }
+    return;
+  }
+
+  if (activeTurnCount > 0) {
+    return;
+  }
+  if (lockedByOther !== null) {
+    appendNoticeCard(
+      "SESSION LOCKED",
+      `Cannot send prompt while ${lockedByOther} holds [${activeSessionId}].\nUse /new or /session <id>.`,
+      true
+    );
+    return;
+  }
+
   inputEl.value = "";
   try {
     const res = await sendPrompt(activeSessionId, clientId, text);
@@ -647,7 +959,53 @@ form.addEventListener("submit", (e) => {
   void submitPromptText(inputEl.value);
 });
 
+inputEl.addEventListener("input", () => {
+  renderSlashMenu();
+});
+
 inputEl.addEventListener("keydown", (e) => {
+  if (!slashMenu.hidden && slashMatches.length > 0) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      slashSelectedIdx = (slashSelectedIdx + 1) % slashMatches.length;
+      renderSlashMenu();
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      slashSelectedIdx = (slashSelectedIdx - 1 + slashMatches.length) % slashMatches.length;
+      renderSlashMenu();
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const selected = slashMatches[slashSelectedIdx];
+      if (selected) {
+        applySlashCompletion(selected);
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      hideSlashMenu();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      const parsed = parseSlashCommand(inputEl.value);
+      const selected = slashMatches[slashSelectedIdx];
+      if (selected && (!parsed?.def || parsed.name !== selected.name)) {
+        e.preventDefault();
+        if (selected.takesArgs) {
+          applySlashCompletion(selected);
+        } else {
+          inputEl.value = `/${selected.name}`;
+          void submitPromptText(inputEl.value);
+        }
+        return;
+      }
+    }
+  }
+
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     void submitPromptText(inputEl.value);
@@ -717,6 +1075,24 @@ for (const chip of document.querySelectorAll<HTMLButtonElement>("[data-demo]")) 
   });
 }
 
+for (const btn of themeButtons) {
+  btn.addEventListener("click", () => {
+    const theme = btn.dataset.themeChoice;
+    if (theme) {
+      applyTheme(theme);
+    }
+  });
+}
+
+for (const btn of sigilButtons) {
+  btn.addEventListener("click", () => {
+    const sigil = btn.dataset.sigilChoice as AthenaSigilName | undefined;
+    if (sigil) {
+      applySigil(sigil);
+    }
+  });
+}
+
 window.addEventListener("pagehide", () => {
   if (lockedByOther === null && activeSessionId) {
     navigator.sendBeacon(
@@ -743,44 +1119,9 @@ async function bootstrap(): Promise<void> {
   activeSource = subscribeSessionEvents(activeSessionId, clientId, handleEvent, setConnected);
 }
 
-const themeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-theme-choice]"));
-const sigilButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-sigil-choice]"));
-
-function applyTheme(theme: string): void {
-  document.documentElement.dataset.theme = theme;
-  window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-  for (const btn of themeButtons) {
-    btn.classList.toggle("is-active", btn.dataset.themeChoice === theme);
-  }
-}
-
-function applySigil(sigil: AthenaSigilName): void {
-  setActiveSigil(sigil);
-  window.localStorage.setItem(SIGIL_STORAGE_KEY, sigil);
-  hydrateStaticIcons();
-  for (const slot of document.querySelectorAll<HTMLElement>(".role-agent")) {
-    slot.replaceChildren(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
-  }
-  for (const btn of sigilButtons) {
-    btn.classList.toggle("is-active", btn.dataset.sigilChoice === sigil);
-  }
-}
-
-for (const btn of themeButtons) {
-  btn.addEventListener("click", () => {
-    const theme = btn.dataset.themeChoice;
-    if (theme) applyTheme(theme);
-  });
-}
-
-for (const btn of sigilButtons) {
-  btn.addEventListener("click", () => {
-    const sigil = btn.dataset.sigilChoice as AthenaSigilName | undefined;
-    if (sigil) applySigil(sigil);
-  });
-}
-
 applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) ?? "white-purple");
-applySigil((window.localStorage.getItem(SIGIL_STORAGE_KEY) as AthenaSigilName | null) ?? "pallas");
+applySigil(
+  (window.localStorage.getItem(SIGIL_STORAGE_KEY) as AthenaSigilName | null) ?? "pallas"
+);
 
 void bootstrap();

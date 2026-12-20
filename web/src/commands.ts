@@ -1,0 +1,198 @@
+import type { AthenaSigilName } from "./icons.ts";
+import type { PermissionMode } from "./protocol.ts";
+
+export interface SlashCommandDef {
+  name: string;
+  usage: string;
+  description: string;
+  takesArgs: boolean;
+  needsLock: boolean;
+}
+
+export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
+  {
+    name: "help",
+    usage: "/help",
+    description: "List available slash commands",
+    takesArgs: false,
+    needsLock: false,
+  },
+  {
+    name: "perm",
+    usage: "/perm [never|necessary|always]",
+    description: "Show or set tool approval policy",
+    takesArgs: true,
+    needsLock: true,
+  },
+  {
+    name: "new",
+    usage: "/new [title]",
+    description: "Create a new session in current workspace",
+    takesArgs: true,
+    needsLock: false,
+  },
+  {
+    name: "session",
+    usage: "/session <id>",
+    description: "Switch to another session (alias: /s)",
+    takesArgs: true,
+    needsLock: false,
+  },
+  {
+    name: "open",
+    usage: "/open <folder>",
+    description: "Open a local folder as workspace (alias: /ws)",
+    takesArgs: true,
+    needsLock: false,
+  },
+  {
+    name: "tools",
+    usage: "/tools",
+    description: "Show registered tools and risk level",
+    takesArgs: false,
+    needsLock: false,
+  },
+  {
+    name: "history",
+    usage: "/history",
+    description: "Reload conversation history from session",
+    takesArgs: false,
+    needsLock: true,
+  },
+  {
+    name: "reset",
+    usage: "/reset",
+    description: "Reset current session conversation",
+    takesArgs: false,
+    needsLock: true,
+  },
+  {
+    name: "clear",
+    usage: "/clear",
+    description: "Clear timeline display locally",
+    takesArgs: false,
+    needsLock: false,
+  },
+  {
+    name: "theme",
+    usage: "/theme <white-purple|ivory-gold|nocturne|olive-bronze>",
+    description: "Switch UI and sigil color theme",
+    takesArgs: true,
+    needsLock: false,
+  },
+  {
+    name: "sigil",
+    usage: "/sigil <pallas|glaux|aegis|nous|serpent>",
+    description: "Switch Athena pixel crest symbol",
+    takesArgs: true,
+    needsLock: false,
+  },
+];
+
+export interface ParsedSlashCommand {
+  name: string;
+  args: string;
+  def?: SlashCommandDef;
+}
+
+const COMMAND_ALIASES: Record<string, string> = {
+  h: "help",
+  "?": "help",
+  s: "session",
+  ws: "open",
+  p: "perm",
+};
+
+export function parseSlashCommand(raw: string): ParsedSlashCommand | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) {
+    return null;
+  }
+  const withoutSlash = trimmed.slice(1);
+  const spaceIdx = withoutSlash.search(/\s/);
+  const rawName = (spaceIdx === -1 ? withoutSlash : withoutSlash.slice(0, spaceIdx)).toLowerCase();
+  const args = spaceIdx === -1 ? "" : withoutSlash.slice(spaceIdx).trim();
+  const canonical = COMMAND_ALIASES[rawName] ?? rawName;
+  const def = SLASH_COMMANDS.find((c) => c.name === canonical);
+  return { name: canonical, args, def };
+}
+
+export function filterSlashCommands(raw: string): SlashCommandDef[] {
+  if (!raw.startsWith("/") || raw.includes("\n")) {
+    return [];
+  }
+  const body = raw.slice(1);
+  if (/\s/.test(body)) {
+    return [];
+  }
+  const query = body.toLowerCase();
+  return SLASH_COMMANDS.filter(
+    (cmd) => cmd.name.startsWith(query) || cmd.description.toLowerCase().includes(query)
+  );
+}
+
+export function parsePermissionArg(raw: string): PermissionMode | null {
+  switch (raw.trim().toLowerCase()) {
+    case "never":
+    case "none":
+    case "off":
+      return "never";
+    case "when_necessary":
+    case "necessary":
+    case "needed":
+    case "auto":
+      return "when_necessary";
+    case "always":
+    case "all":
+      return "always";
+    default:
+      return null;
+  }
+}
+
+export function parseThemeArg(raw: string): string | null {
+  switch (raw.trim().toLowerCase()) {
+    case "white-purple":
+    case "purple":
+    case "白紫":
+      return "white-purple";
+    case "ivory-gold":
+    case "gold":
+    case "白金":
+      return "ivory-gold";
+    case "nocturne":
+    case "dark":
+    case "night":
+    case "暗夜紫":
+      return "nocturne";
+    case "olive-bronze":
+    case "olive":
+    case "bronze":
+    case "橄榄铜":
+      return "olive-bronze";
+    default:
+      return null;
+  }
+}
+
+export function parseSigilArg(raw: string): AthenaSigilName | null {
+  switch (raw.trim().toLowerCase()) {
+    case "pallas":
+    case "helmet":
+      return "pallas";
+    case "glaux":
+    case "owl":
+      return "glaux";
+    case "aegis":
+    case "shield":
+      return "aegis";
+    case "alchemical":
+    case "nous":
+      return "alchemical";
+    case "parthenos":
+    case "serpent":
+      return "parthenos";
+    default:
+      return null;
+  }
+}

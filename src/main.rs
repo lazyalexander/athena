@@ -352,6 +352,10 @@ fn main() {
             continue;
         }
 
+        if input == "/help" {
+            println!("Commands: /help, /perm [never|necessary|always], /tools, /reset, /exit");
+            continue;
+        }
         if input == "/perm" {
             let mode = manager
                 .session_info(&session.id)
