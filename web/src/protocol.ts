@@ -1,4 +1,6 @@
 export type PermissionMode = "never" | "when_necessary" | "always";
+export type SandboxMode = "read_only" | "workspace_write" | "full_access";
+export type NetworkAccess = "denied" | "localhost" | "allowed";
 export type ToolRisk = "read_only" | "sensitive";
 export type ApprovalDecision = "allow" | "deny";
 
@@ -56,6 +58,8 @@ export interface SessionInfo {
   model: string;
   tools: ToolSpec[];
   active_skills: string[];
+  sandbox_mode: SandboxMode;
+  network_access: NetworkAccess;
 }
 
 export interface SkillSpec {
@@ -106,6 +110,15 @@ export type HistoryEntry =
       timestamp_ms: number;
       provider: string;
       model: string;
+      kind: "sandbox_change";
+      mode: SandboxMode;
+      network: NetworkAccess;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
       kind: "skill_change";
       name: string;
       active: boolean;
@@ -131,6 +144,7 @@ export type ProtocolEvent =
     }
   | { type: "permission_mode_changed"; op_id: string; mode: PermissionMode }
   | { type: "model_changed"; op_id: string; provider: string; model: string }
+  | { type: "sandbox_changed"; op_id: string; mode: SandboxMode; network: NetworkAccess }
   | { type: "session_locked"; session_id: string; locked_by: string }
   | { type: "session_deleted"; session_id: string }
   | StateSnapshot
@@ -189,6 +203,7 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "session_ready",
   "permission_mode_changed",
   "model_changed",
+  "sandbox_changed",
   "session_locked",
   "session_deleted",
   "state_snapshot",
@@ -472,6 +487,27 @@ export async function setPermissionMode(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId, client_id: clientId, mode }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
+
+export async function setSandboxPolicy(
+  sessionId: string,
+  clientId: string,
+  mode?: SandboxMode,
+  network?: NetworkAccess
+): Promise<void> {
+  const res = await fetch("/sandbox", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      mode: mode ?? "",
+      network: network ?? "",
+    }),
   });
   if (!res.ok) {
     await parseErrorOrThrow(res);

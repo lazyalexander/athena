@@ -22,6 +22,13 @@ var SLASH_COMMANDS = [
     needsLock: true
   },
   {
+    name: "sandbox",
+    usage: "/sandbox [ro|ws|off] [net:<denied|localhost|allowed>]",
+    description: "Show or set macOS Seatbelt sandbox & network policy (alias: /sb)",
+    takesArgs: true,
+    needsLock: true
+  },
+  {
     name: "new",
     usage: "/new [title]",
     description: "Create a new session in current workspace",
@@ -145,7 +152,8 @@ var COMMAND_ALIASES = {
   rm: "delete",
   ps: "threads",
   abort: "stop",
-  sk: "skill"
+  sk: "skill",
+  sb: "sandbox"
 };
 function parseSlashCommand(raw) {
   const trimmed = raw.trim();
@@ -210,6 +218,80 @@ function parseThemeArg(raw) {
     case "bronze":
     case "橄榄铜":
       return "olive-bronze";
+    default:
+      return null;
+  }
+}
+function parseSandboxArgs(raw) {
+  let mode;
+  let network;
+  for (const tok of raw.trim().split(/\s+/)) {
+    if (!tok) {
+      continue;
+    }
+    const lower = tok.toLowerCase();
+    if (lower.startsWith("net:")) {
+      const net = parseNetworkArg(lower.slice(4));
+      if (!net) {
+        return null;
+      }
+      network = net;
+      continue;
+    }
+    const m = parseSandboxModeArg(lower);
+    if (m) {
+      mode = m;
+      continue;
+    }
+    const n = parseNetworkArg(lower);
+    if (n) {
+      network = n;
+      continue;
+    }
+    return null;
+  }
+  if (!mode && !network) {
+    return null;
+  }
+  return { mode, network };
+}
+function parseSandboxModeArg(raw) {
+  switch (raw) {
+    case "ro":
+    case "read_only":
+    case "read-only":
+    case "readonly":
+      return "read_only";
+    case "ws":
+    case "workspace":
+    case "workspace_write":
+    case "workspace-write":
+      return "workspace_write";
+    case "off":
+    case "full":
+    case "full_access":
+    case "full-access":
+    case "bypass":
+      return "full_access";
+    default:
+      return null;
+  }
+}
+function parseNetworkArg(raw) {
+  switch (raw) {
+    case "denied":
+    case "deny":
+    case "off":
+    case "none":
+      return "denied";
+    case "localhost":
+    case "localhost_only":
+    case "local":
+      return "localhost";
+    case "allowed":
+    case "allow":
+    case "on":
+      return "allowed";
     default:
       return null;
   }
@@ -642,6 +724,7 @@ var EVENT_TYPES = [
   "session_ready",
   "permission_mode_changed",
   "model_changed",
+  "sandbox_changed",
   "session_locked",
   "session_deleted",
   "state_snapshot",
@@ -839,6 +922,21 @@ async function setPermissionMode(sessionId, clientId, mode) {
     await parseErrorOrThrow(res);
   }
 }
+async function setSandboxPolicy(sessionId, clientId, mode, network) {
+  const res = await fetch("/sandbox", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      mode: mode ?? "",
+      network: network ?? ""
+    })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
 async function resolveApproval(sessionId, clientId, approvalId, decision) {
   const res = await fetch("/approvals", {
     method: "POST",
@@ -964,6 +1062,8 @@ var activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "ses
 var activeSource = null;
 var lockedByOther = null;
 var currentPermissionMode = "when_necessary";
+var currentSandboxMode = "workspace_write";
+var currentNetworkAccess = "denied";
 var currentProvider = "demo";
 var currentModel = "demo";
 var currentActiveSkills = [];
@@ -1015,7 +1115,8 @@ function setConnected(connected) {
 }
 function updateSubbarMeta() {
   const skillsTag = currentActiveSkills.length > 0 ? ` · ${currentActiveSkills.length} skill${currentActiveSkills.length === 1 ? "" : "s"}` : "";
-  sessionMetaSub.textContent = `${currentProvider}:${currentModel} · perm: ${currentPermissionMode} · ${currentTools.length} tools${skillsTag}`;
+  const sbShort = currentSandboxMode === "read_only" ? "ro" : currentSandboxMode === "workspace_write" ? "ws" : "off";
+  sessionMetaSub.textContent = `${currentProvider}:${currentModel} · perm: ${currentPermissionMode} · sb: ${sbShort}/${currentNetworkAccess} · ${currentTools.length} tools${skillsTag}`;
 }
 function updateLockUi() {
   const isLocked = lockedByOther !== null;
@@ -1042,6 +1143,8 @@ function renderSidebar() {
     currentModel = activeSession.model;
     currentTools = activeSession.tools;
     currentActiveSkills = activeSession.active_skills ?? [];
+    currentSandboxMode = activeSession.sandbox_mode ?? "workspace_write";
+    currentNetworkAccess = activeSession.network_access ?? "denied";
     updateSubbarMeta();
     sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
     threadMeta.replaceChildren(createPixelIcon("thread", 12), document.createTextNode(activeSession.thread_name));
@@ -1298,6 +1401,10 @@ function renderHistorySnapshot(messages, entries) {
       appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${entry.mode}`);
       continue;
     }
+    if (entry.kind === "sandbox_change") {
+      appendNoticeCard("SANDBOX UPDATED", `Mode: ${entry.mode} | Network: ${entry.network}`);
+      continue;
+    }
     if (entry.kind === "skill_change") {
       appendNoticeCard(entry.active ? "SKILL PINNED" : "SKILL UNPINNED", `${entry.active ? "Pinned" : "Unpinned"} skill: ${entry.name}`);
       continue;
@@ -1545,6 +1652,21 @@ Usage: /perm never | necessary | always`);
       appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${mode}`);
       return true;
     }
+    case "sandbox": {
+      if (!parsed.args) {
+        appendNoticeCard("SANDBOX POLICY", `Current: mode=${currentSandboxMode}, network=${currentNetworkAccess}
+Usage: /sandbox [ro|ws|off] [net:denied|localhost|allowed]`);
+        return true;
+      }
+      const next = parseSandboxArgs(parsed.args);
+      if (!next) {
+        appendNoticeCard("INVALID SANDBOX ARGUMENTS", `Could not parse '${parsed.args}'.
+Usage: /sandbox [ro|ws|off] [net:denied|localhost|allowed]`, true);
+        return true;
+      }
+      await setSandboxPolicy(activeSessionId, clientId, next.mode, next.network);
+      return true;
+    }
     case "theme": {
       if (!parsed.args) {
         const cur = document.documentElement.dataset.theme ?? "white-purple";
@@ -1606,6 +1728,13 @@ function handleEvent(event) {
       currentModel = event.model;
       updateSubbarMeta();
       appendNoticeCard("MODEL SWITCHED", `Active model: ${currentProvider}:${currentModel}`);
+      break;
+    }
+    case "sandbox_changed": {
+      currentSandboxMode = event.mode;
+      currentNetworkAccess = event.network;
+      updateSubbarMeta();
+      appendNoticeCard("SANDBOX UPDATED", `Mode: ${event.mode} | Network: ${event.network}`);
       break;
     }
     case "skill_activated": {

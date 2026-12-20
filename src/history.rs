@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::types::{Message, PermissionMode, Role, ToolResult};
 
 /// Returns current UNIX timestamp in milliseconds.
@@ -28,6 +29,10 @@ pub struct SessionMeta {
     pub model: String,
     #[serde(default)]
     pub active_skills: Vec<String>,
+    #[serde(default)]
+    pub sandbox_mode: SandboxMode,
+    #[serde(default)]
+    pub network_access: NetworkAccess,
 }
 
 /// Discriminated payload of a single `HistoryEntry` in a session log.
@@ -45,6 +50,10 @@ pub enum HistoryEntryKind {
     },
     PermissionChange {
         mode: PermissionMode,
+    },
+    SandboxChange {
+        mode: SandboxMode,
+        network: NetworkAccess,
     },
     SkillChange {
         name: String,
@@ -384,6 +393,23 @@ impl ConversationHistory {
         model: &str,
     ) -> Result<(), String> {
         let entry = self.make_entry(provider, model, HistoryEntryKind::PermissionChange { mode });
+        self.store.append_entry(&self.session_id, &entry)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn record_sandbox_change(
+        &mut self,
+        mode: SandboxMode,
+        network: NetworkAccess,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        let entry = self.make_entry(
+            provider,
+            model,
+            HistoryEntryKind::SandboxChange { mode, network },
+        );
         self.store.append_entry(&self.session_id, &entry)?;
         self.entries.push(entry);
         Ok(())

@@ -409,6 +409,21 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     let ev_drop = read_sse_until(&mut reader1, "\"type\":\"skill_deactivated\"");
     assert!(ev_drop.contains("\"active_skills\":[]"));
 
+    // 12. Sandbox policy update via POST /sandbox -> SSE sandbox_changed + /state reflects change.
+    let sb_res = json_post(
+        addr,
+        "/sandbox",
+        r#"{"session_id":"sess-1","client_id":"tab-1","mode":"read_only","network":"localhost"}"#,
+    );
+    assert!(sb_res.starts_with("HTTP/1.1 200 OK"));
+    let ev_sb = read_sse_until(&mut reader1, "\"type\":\"sandbox_changed\"");
+    assert!(ev_sb.contains("\"mode\":\"read_only\""));
+    assert!(ev_sb.contains("\"network\":\"localhost\""));
+
+    let state_after_sb = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(state_after_sb.contains("\"sandbox_mode\":\"read_only\""));
+    assert!(state_after_sb.contains("\"network_access\":\"localhost\""));
+
     shutdown.shutdown();
     let _ = server_thread.join();
     let _ = fs::remove_dir_all(&ws_dir);

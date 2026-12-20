@@ -13,6 +13,7 @@ use crate::history::{
 };
 use crate::model::Model;
 use crate::protocol::{AgentSession, Event, Op, deny_all_pending, new_pending_approvals};
+use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::{SkillRegistry, SkillSpec};
 use crate::thread_manager::{ThreadManager, ThreadManagerConfig, ThreadSnapshot};
 use crate::types::{ApprovalDecision, PermissionMode, ToolSpec};
@@ -41,6 +42,8 @@ pub struct SessionInfo {
     pub model: String,
     pub tools: Vec<ToolSpec>,
     pub active_skills: Vec<String>,
+    pub sandbox_mode: SandboxMode,
+    pub network_access: NetworkAccess,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +268,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                     model: meta.model,
                     tools: default_tools.clone(),
                     active_skills: meta.active_skills,
+                    sandbox_mode: meta.sandbox_mode,
+                    network_access: meta.network_access,
                 };
                 self.sessions.insert(
                     info.id.clone(),
@@ -304,32 +309,30 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         let now = now_millis();
         let mut store = JsonlSessionStore::for_workspace(&ws.root);
 
-        // Probe factory defaults once to record initial model/provider/permission metadata cleanly.
+        // Probe factory defaults once to record initial metadata cleanly.
         let base = (self.factory)(&ws);
-        let skills = base.skills_registry().cloned();
-        let (model_backend, tools, config) = base.into_parts();
-        let (provider, model) = model_backend
-            .model_label()
-            .unwrap_or_else(|| ("custom".to_string(), "scripted".to_string()));
+        let (sandbox_mode, network_access) = base.sandbox_settings();
+        let (provider, model) = base.model_label();
         let meta = SessionMeta {
             id: session_id,
             title,
             created_at_ms: now,
             updated_at_ms: now,
-            permission_mode: config.permission_mode,
+            permission_mode: base.permission_mode(),
             provider,
             model,
             active_skills: Vec::new(),
+            sandbox_mode,
+            network_access,
         };
         let _ = store.save_meta(&meta);
 
-        let history =
-            ConversationHistory::with_store(&meta.id, &config.system_prompt, Box::new(store));
-        let mut agent =
-            Agent::with_history(model_backend, tools, config, history, Some(meta.clone()));
-        if let Some(sk) = skills {
-            agent = agent.with_skills(sk);
-        }
+        let history = ConversationHistory::with_store(
+            &meta.id,
+            &base.config().system_prompt,
+            Box::new(store),
+        );
+        let agent = rebuild_agent_with_history(base, history, meta.clone());
         self.register_agent_session(&ws, meta, agent)
     }
 
@@ -422,22 +425,23 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                     provider: fallback_info.provider.clone(),
                     model: fallback_info.model.clone(),
                     active_skills: fallback_info.active_skills.clone(),
+                    sandbox_mode: fallback_info.sandbox_mode,
+                    network_access: fallback_info.network_access,
                 }
             });
 
         let base = (self.factory)(&ws);
-        let skills = base.skills_registry().cloned();
-        let (model_backend, tools, config) = base.into_parts();
-        let history =
-            ConversationHistory::with_store(&meta.id, &config.system_prompt, Box::new(store));
-        let mut agent = Agent::with_history(model_backend, tools, config, history, Some(meta));
-        if let Some(sk) = skills {
-            agent = agent.with_skills(sk);
-        }
+        let history = ConversationHistory::with_store(
+            &meta.id,
+            &base.config().system_prompt,
+            Box::new(store),
+        );
+        let agent = rebuild_agent_with_history(base, history, meta);
         let restored_tools = agent.tool_specs();
         let restored_perm = agent.permission_mode();
         let (restored_provider, restored_model) = agent.model_label();
         let restored_skills = agent.active_skills().to_vec();
+        let (restored_sb_mode, restored_net) = agent.sandbox_settings();
 
         let pending_approvals = new_pending_approvals();
         let agent_session = AgentSession::with_approvals(
@@ -456,6 +460,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             entry.info.provider = restored_provider;
             entry.info.model = restored_model;
             entry.info.active_skills = restored_skills;
+            entry.info.sandbox_mode = restored_sb_mode;
+            entry.info.network_access = restored_net;
         }
         Ok(())
     }
@@ -486,6 +492,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         let permission_mode = agent.permission_mode();
         let (provider, model) = agent.model_label();
         let active_skills = agent.active_skills().to_vec();
+        let (sandbox_mode, network_access) = agent.sandbox_settings();
         let pending_approvals = new_pending_approvals();
         let agent_session = AgentSession::with_approvals(
             session_id.clone(),
@@ -509,6 +516,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             model,
             tools,
             active_skills,
+            sandbox_mode,
+            network_access,
         };
 
         self.sessions.insert(
@@ -842,6 +851,18 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         }
     }
 
+    pub fn sync_sandbox_info(
+        &mut self,
+        session_id: &str,
+        mode: SandboxMode,
+        network: NetworkAccess,
+    ) {
+        if let Some(entry) = self.sessions.get_mut(session_id) {
+            entry.info.sandbox_mode = mode;
+            entry.info.network_access = network;
+        }
+    }
+
     /// Discovers skills available for `session_id` (or first workspace), returning `(specs, active_names)`.
     pub fn list_skills(&self, session_id: Option<&str>) -> (Vec<SkillSpec>, Vec<String>) {
         let session = session_id.and_then(|sid| self.sessions.get(sid));
@@ -887,4 +908,22 @@ fn release_writer_lock(entry: &mut SessionEntry, session_id: &str, threads: &Thr
     entry.info.locked_by = None;
     entry.writer_conn_id = None;
     entry.file_lock.take();
+}
+
+fn rebuild_agent_with_history<M: Model>(
+    base: Agent<M>,
+    history: ConversationHistory,
+    meta: SessionMeta,
+) -> Agent<M> {
+    let skills = base.skills_registry().cloned();
+    let sandbox_policy = base.sandbox_policy_shared();
+    let cancel_signal = base.cancel_signal();
+    let (model_backend, tools, config) = base.into_parts();
+    let mut agent = Agent::with_history(model_backend, tools, config, history, Some(meta))
+        .with_sandbox_policy(sandbox_policy)
+        .with_cancel_signal(cancel_signal);
+    if let Some(sk) = skills {
+        agent = agent.with_skills(sk);
+    }
+    agent
 }

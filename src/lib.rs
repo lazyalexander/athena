@@ -4,6 +4,7 @@ pub mod history;
 pub mod model;
 pub mod protocol;
 pub mod providers;
+pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod thread_manager;
@@ -27,6 +28,11 @@ pub use protocol::{
 pub use providers::{
     DemoModel, OllamaModel, OpenAICompatModel, ProviderDescriptor, ProviderRegistry,
     SwitchableModel,
+};
+pub use sandbox::{
+    CommandResult, CommandSpec, NetworkAccess, SandboxBackend, SandboxMode, SandboxPolicy,
+    SandboxRunner, SharedSandboxPolicy, SystemSandboxRunner, build_seatbelt_profile,
+    register_sandbox_tools,
 };
 pub use session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,

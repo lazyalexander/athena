@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::model::Model;
 use crate::protocol::{Event, Op};
 use crate::providers::ProviderRegistry;
+use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
@@ -67,6 +68,7 @@ trait SessionBackend: Send {
     fn list_threads(&self) -> Vec<ThreadSnapshot>;
     fn list_skills(&self, session_id: Option<&str>) -> (Vec<SkillSpec>, Vec<String>);
     fn sync_active_skills(&mut self, session_id: &str, active_skills: Vec<String>);
+    fn sync_sandbox_info(&mut self, session_id: &str, mode: SandboxMode, network: NetworkAccess);
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
     fn resolve_approval(
         &mut self,
@@ -157,6 +159,10 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
 
     fn sync_active_skills(&mut self, session_id: &str, active_skills: Vec<String>) {
         SessionManager::sync_active_skills(self, session_id, active_skills);
+    }
+
+    fn sync_sandbox_info(&mut self, session_id: &str, mode: SandboxMode, network: NetworkAccess) {
+        SessionManager::sync_sandbox_info(self, session_id, mode, network);
     }
 
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
@@ -362,6 +368,11 @@ impl WebServer {
                             mgr.sync_active_skills(&session_id, active_skills.clone());
                         }
                     }
+                    Event::SandboxChanged { mode, network, .. } => {
+                        if let Ok(mut mgr) = broadcaster_state.manager.lock() {
+                            mgr.sync_sandbox_info(&session_id, *mode, *network);
+                        }
+                    }
                     _ => {}
                 }
                 let broadcast_update = matches!(
@@ -369,6 +380,7 @@ impl WebServer {
                     Event::ModelChanged { .. }
                         | Event::SkillActivated { .. }
                         | Event::SkillDeactivated { .. }
+                        | Event::SandboxChanged { .. }
                 );
                 let frame = format_sse(&event);
                 broadcaster_state.write_to_session(&session_id, &frame);
@@ -518,6 +530,66 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                     id: op_id.clone(),
                     provider,
                     model,
+                },
+                &op_id,
+            )
+        }
+        ("POST", "/sandbox") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let raw_mode =
+                parse_json_string_field(&body_str, "mode").filter(|s| !s.trim().is_empty());
+            let raw_net =
+                parse_json_string_field(&body_str, "network").filter(|s| !s.trim().is_empty());
+
+            let mode = match raw_mode {
+                Some(ref raw) => match SandboxMode::parse(raw) {
+                    Some(m) => Some(m),
+                    None => {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"ok":false,"error":"mode must be read_only, workspace_write, or full_access"}"#,
+                        );
+                    }
+                },
+                None => None,
+            };
+            let network = match raw_net {
+                Some(ref raw) => match NetworkAccess::parse(raw) {
+                    Some(n) => Some(n),
+                    None => {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"ok":false,"error":"network must be denied, localhost, or allowed"}"#,
+                        );
+                    }
+                },
+                None => None,
+            };
+
+            if mode.is_none() && network.is_none() {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"specify at least mode or network"}"#,
+                );
+            }
+
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::SetSandbox {
+                    id: op_id.clone(),
+                    mode,
+                    network,
                 },
                 &op_id,
             )

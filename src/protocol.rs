@@ -7,6 +7,7 @@ use crate::agent::Agent;
 use crate::agent_loop::ApprovalGate;
 use crate::history::HistoryEntry;
 use crate::model::Model;
+use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::SkillSpec;
 use crate::types::{
     AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason, ToolCall,
@@ -45,6 +46,11 @@ pub enum Op {
         provider: String,
         model: Option<String>,
     },
+    SetSandbox {
+        id: String,
+        mode: Option<SandboxMode>,
+        network: Option<NetworkAccess>,
+    },
     Reset {
         id: String,
     },
@@ -76,6 +82,7 @@ impl Op {
             Self::Prompt { id, .. }
             | Self::SetPermissionMode { id, .. }
             | Self::SetModel { id, .. }
+            | Self::SetSandbox { id, .. }
             | Self::Reset { id }
             | Self::GetHistory { id }
             | Self::ListTools { id }
@@ -126,6 +133,11 @@ pub enum Event {
         op_id: String,
         provider: String,
         model: String,
+    },
+    SandboxChanged {
+        op_id: String,
+        mode: SandboxMode,
+        network: NetworkAccess,
     },
     TurnStarted {
         op_id: String,
@@ -303,11 +315,12 @@ impl<M: Model> AgentSession<M> {
         agent: Agent<M>,
         pending_approvals: PendingApprovals,
     ) -> Self {
+        let cancel_flag = agent.cancel_signal();
         Self {
             session_id: session_id.into(),
             agent,
             pending_approvals,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_flag,
         }
     }
 
@@ -402,6 +415,15 @@ impl<M: Model> AgentSession<M> {
                         });
                     }
                 }
+                SessionStatus::Active
+            }
+            Op::SetSandbox { id, mode, network } => {
+                let (next_mode, next_net) = self.agent.set_sandbox(mode, network);
+                sink.emit(Event::SandboxChanged {
+                    op_id: id,
+                    mode: next_mode,
+                    network: next_net,
+                });
                 SessionStatus::Active
             }
             Op::Reset { id } => {

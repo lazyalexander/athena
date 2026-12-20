@@ -1,13 +1,15 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use athena::wire::event_to_json;
 use athena::{
-    Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, Op, PermissionMode,
-    ProviderRegistry, SessionManager, SkillRegistry, StopReason, SwitchableModel, ToolRegistry,
-    WebServer, Workspace, extract_string_arg, register_skill_tool, register_workspace_tools,
+    Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, NetworkAccess, Op,
+    PermissionMode, ProviderRegistry, SandboxMode, SandboxPolicy, SessionManager, SkillRegistry,
+    StopReason, SwitchableModel, ToolRegistry, WebServer, Workspace, extract_string_arg,
+    register_sandbox_tools, register_skill_tool, register_workspace_tools,
 };
 
 fn build_workspace_agent(
@@ -15,9 +17,16 @@ fn build_workspace_agent(
     registry: Arc<ProviderRegistry>,
 ) -> Agent<SwitchableModel> {
     let skills = SkillRegistry::for_workspace(&ws.root);
+    let sandbox_policy = SandboxPolicy::for_workspace(&ws.root).shared();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut tools = ToolRegistry::new();
     register_workspace_tools(&mut tools, ws.clone());
     register_skill_tool(&mut tools, skills.clone());
+    register_sandbox_tools(
+        &mut tools,
+        Arc::clone(&sandbox_policy),
+        Arc::clone(&cancel_flag),
+    );
     tools.register(
         FnTool::new(
             "unix_time",
@@ -46,6 +55,8 @@ fn build_workspace_agent(
         AgentConfig::default(),
     )
     .with_skills(skills)
+    .with_sandbox_policy(sandbox_policy)
+    .with_cancel_signal(cancel_flag)
 }
 
 fn runtime_factory(registry: Arc<ProviderRegistry>) -> AgentFactory<SwitchableModel> {
@@ -58,6 +69,7 @@ fn is_terminal_event(event: &Event) -> bool {
         Event::TurnCompleted { .. }
             | Event::PermissionModeChanged { .. }
             | Event::ModelChanged { .. }
+            | Event::SandboxChanged { .. }
             | Event::SessionReset { .. }
             | Event::ToolsList { .. }
             | Event::SkillsList { .. }
@@ -91,6 +103,13 @@ fn render_tui_event(event: &Event) {
             provider, model, ..
         } => {
             println!("Switched model to: {provider}:{model}");
+        }
+        Event::SandboxChanged { mode, network, .. } => {
+            println!(
+                "Sandbox updated: mode={}, network={}",
+                mode.as_str(),
+                network.as_str()
+            );
         }
         Event::ApprovalResolved {
             approval_id,
@@ -350,8 +369,19 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /skills, /skill <name|off <name>>, /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /skills, /skill <name|off <name>>, /threads, /tools, /reset, /exit"
             );
+            continue;
+        }
+
+        if input == "/sandbox" {
+            if let Some(info) = manager.session_info(&session.id) {
+                println!(
+                    "Sandbox: mode={}, network={} (usage: /sandbox [ro|ws|off] [net:denied|localhost|allowed])",
+                    info.sandbox_mode.as_str(),
+                    info.network_access.as_str()
+                );
+            }
             continue;
         }
 
@@ -412,6 +442,33 @@ fn main() {
                 continue;
             };
             Op::SetPermissionMode { id: op_id, mode }
+        } else if let Some(raw_sb) = input.strip_prefix("/sandbox ") {
+            let mut mode = None;
+            let mut network = None;
+            let mut invalid = false;
+            for tok in raw_sb.split_whitespace() {
+                if let Some(net_raw) = tok.strip_prefix("net:") {
+                    match NetworkAccess::parse(net_raw) {
+                        Some(n) => network = Some(n),
+                        None => invalid = true,
+                    }
+                } else if let Some(m) = SandboxMode::parse(tok) {
+                    mode = Some(m);
+                } else if let Some(n) = NetworkAccess::parse(tok) {
+                    network = Some(n);
+                } else {
+                    invalid = true;
+                }
+            }
+            if invalid || (mode.is_none() && network.is_none()) {
+                println!("Usage: /sandbox [ro|ws|off] [net:denied|localhost|allowed]");
+                continue;
+            }
+            Op::SetSandbox {
+                id: op_id,
+                mode,
+                network,
+            }
         } else if let Some(raw_skill) = input.strip_prefix("/skill ") {
             let trimmed = raw_skill.trim();
             if let Some(off_name) = trimmed.strip_prefix("off ") {

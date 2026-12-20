@@ -146,6 +146,11 @@ impl Workspace {
             return Err("file path is required".into());
         }
         let target = self.resolve_inside(trimmed)?;
+        if is_protected_write_target(&self.root, &target) {
+            return Err(format!(
+                "write rejected by sandbox guard: '{trimmed}' targets a protected metadata or git config/hook path"
+            ));
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create parent directory: {e}"))?;
@@ -153,6 +158,20 @@ impl Workspace {
         fs::write(&target, content).map_err(|e| format!("failed to write {trimmed}: {e}"))?;
         Ok(format!("wrote {} bytes to {trimmed}", content.len()))
     }
+}
+
+fn is_protected_write_target(ws_root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(ws_root) else {
+        return false;
+    };
+    let protected_prefixes = [
+        Path::new(".athena/sessions"),
+        Path::new(".git/hooks"),
+        Path::new(".git/config"),
+    ];
+    protected_prefixes
+        .iter()
+        .any(|p| rel == *p || rel.starts_with(p))
 }
 
 /// Extracts a string argument from either a JSON object `{"path": "..."}` or a plain string.

@@ -1,0 +1,340 @@
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::macos_seatbelt::build_seatbelt_profile;
+use super::policy::{SandboxMode, SandboxPolicy};
+
+static SANDBOX_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Specification for executing an external command inside a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub timeout_ms: Option<u64>,
+}
+
+impl CommandSpec {
+    pub fn direct(
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: impl Into<PathBuf>,
+        timeout_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            cwd: cwd.into(),
+            timeout_ms,
+        }
+    }
+
+    pub fn shell(
+        command: impl Into<String>,
+        cwd: impl Into<PathBuf>,
+        timeout_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), command.into()],
+            cwd: cwd.into(),
+            timeout_ms,
+        }
+    }
+}
+
+/// Normalized result returned after sandboxed process execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub sandbox_blocked: bool,
+    pub sandbox_used: String,
+}
+
+/// Pluggable execution backend (`SystemSandboxRunner` vs test mocks).
+pub trait SandboxBackend: Send + Sync {
+    fn execute(
+        &self,
+        spec: &CommandSpec,
+        policy: &SandboxPolicy,
+        cancel_flag: &AtomicBool,
+    ) -> Result<CommandResult, String>;
+}
+
+/// High-level sandbox execution runner.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxRunner {
+    backend: SystemSandboxRunner,
+}
+
+impl SandboxRunner {
+    pub fn new() -> Self {
+        Self {
+            backend: SystemSandboxRunner::new(),
+        }
+    }
+
+    pub fn run(
+        &self,
+        spec: &CommandSpec,
+        policy: &SandboxPolicy,
+        cancel_flag: &AtomicBool,
+    ) -> Result<CommandResult, String> {
+        self.backend.execute(spec, policy, cancel_flag)
+    }
+}
+
+/// Concrete OS-backed sandbox runner:
+/// - macOS (`target_os = "macos"`): wraps processes with `/usr/bin/sandbox-exec -f <profile.sb>`
+///   when `policy.mode != SandboxMode::FullAccess`.
+/// - Other OSes or `FullAccess`: runs directly in an isolated process group with sanitized env.
+#[derive(Debug, Clone, Default)]
+pub struct SystemSandboxRunner;
+
+impl SystemSandboxRunner {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn run(
+        &self,
+        spec: &CommandSpec,
+        policy: &SandboxPolicy,
+        cancel_flag: &AtomicBool,
+    ) -> Result<CommandResult, String> {
+        self.execute(spec, policy, cancel_flag)
+    }
+}
+
+impl SandboxBackend for SystemSandboxRunner {
+    fn execute(
+        &self,
+        spec: &CommandSpec,
+        policy: &SandboxPolicy,
+        cancel_flag: &AtomicBool,
+    ) -> Result<CommandResult, String> {
+        let _run_guard = EphemeralRunDir::create()?;
+        let effective_tmp = _run_guard.tmp_dir();
+
+        let (mut cmd, sandbox_used) =
+            build_command(spec, policy, _run_guard.profile_path(), effective_tmp)?;
+
+        let clean_env = policy.sanitized_env(Some(effective_tmp));
+        cmd.env_clear();
+        for (k, v) in clean_env {
+            cmd.env(k, v);
+        }
+
+        cmd.current_dir(&spec.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn '{}': {e}", spec.program))?;
+
+        let max_bytes = policy.max_output_bytes;
+        let stdout_handle = child.stdout.take().map(|r| spawn_reader(r, max_bytes));
+        let stderr_handle = child.stderr.take().map(|r| spawn_reader(r, max_bytes));
+
+        let timeout_ms = spec.timeout_ms.unwrap_or(policy.default_timeout_ms).max(50);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        cancelled = true;
+                        kill_process_group(&mut child);
+                        break child.wait().ok();
+                    }
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        kill_process_group(&mut child);
+                        break child.wait().ok();
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+        let sandbox_blocked =
+            !cancelled && !timed_out && exit_code != 0 && is_sandbox_denial(&stderr);
+
+        Ok(CommandResult {
+            exit_code,
+            stdout,
+            stderr,
+            timed_out,
+            cancelled,
+            sandbox_blocked,
+            sandbox_used,
+        })
+    }
+}
+
+fn build_command(
+    spec: &CommandSpec,
+    policy: &SandboxPolicy,
+    profile_path: &Path,
+    tmp_dir: &Path,
+) -> Result<(Command, String), String> {
+    if policy.mode == SandboxMode::FullAccess {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        return Ok((cmd, "none (full_access)".to_string()));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if !Path::new("/usr/bin/sandbox-exec").exists() {
+            return Err("macOS /usr/bin/sandbox-exec binary not found".to_string());
+        }
+        let sbpl = build_seatbelt_profile(policy, Some(tmp_dir));
+        fs::write(profile_path, sbpl).map_err(|e| {
+            format!(
+                "failed to write seatbelt profile {}: {e}",
+                profile_path.display()
+            )
+        })?;
+
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-f")
+            .arg(profile_path)
+            .arg("--")
+            .arg(&spec.program)
+            .args(&spec.args);
+        let label = format!(
+            "macos-seatbelt:{}/net={}",
+            policy.mode.short_label(),
+            policy.network.as_str()
+        );
+        Ok((cmd, label))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (profile_path, tmp_dir);
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        Ok((
+            cmd,
+            format!("unsandboxed-non-macos:{}", policy.mode.short_label()),
+        ))
+    }
+}
+
+struct EphemeralRunDir {
+    root: PathBuf,
+    tmp: PathBuf,
+    profile: PathBuf,
+}
+
+impl EphemeralRunDir {
+    fn create() -> Result<Self, String> {
+        let seq = SANDBOX_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let base_tmp =
+            fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let root = base_tmp.join(format!("athena_sb_{pid}_{seq}"));
+        let tmp = root.join("tmp");
+        let profile = root.join("profile.sb");
+        fs::create_dir_all(&tmp)
+            .map_err(|e| format!("failed to create sandbox temp dir {}: {e}", tmp.display()))?;
+        Ok(Self { root, tmp, profile })
+    }
+
+    fn tmp_dir(&self) -> &Path {
+        &self.tmp
+    }
+
+    fn profile_path(&self) -> &Path {
+        &self.profile
+    }
+}
+
+impl Drop for EphemeralRunDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut truncated = false;
+        while let Ok(n) = reader.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if buf.len() < max_bytes {
+                let take = (max_bytes - buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
+        }
+        let mut s = String::from_utf8_lossy(&buf).to_string();
+        if truncated {
+            s.push_str("\n... [output truncated]");
+        }
+        s
+    })
+}
+
+fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let pgid_arg = format!("-{pid}");
+        let _ = Command::new("kill").args(["-TERM", &pgid_arg]).status();
+        thread::sleep(Duration::from_millis(20));
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = Command::new("kill").args(["-KILL", &pgid_arg]).status();
+        }
+    }
+    let _ = child.kill();
+}
+
+fn is_sandbox_denial(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("operation not permitted")
+        || lower.contains("sandbox-exec")
+        || lower.contains("sandbox_apply")
+}

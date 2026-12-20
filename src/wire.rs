@@ -13,6 +13,7 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::SessionReady { .. } => "session_ready",
         Event::PermissionModeChanged { .. } => "permission_mode_changed",
         Event::ModelChanged { .. } => "model_changed",
+        Event::SandboxChanged { .. } => "sandbox_changed",
         Event::TurnStarted { .. } => "turn_started",
         Event::StepStarted { .. } => "step_started",
         Event::ModelOutput { .. } => "model_output",
@@ -134,6 +135,18 @@ pub fn event_to_json(event: &Event) -> String {
             push_kv_str(&mut out, "provider", provider);
             out.push(',');
             push_kv_str(&mut out, "model", model);
+        }
+        Event::SandboxChanged {
+            op_id,
+            mode,
+            network,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(&mut out, "mode", mode.as_str());
+            out.push(',');
+            push_kv_str(&mut out, "network", network.as_str());
         }
         Event::TurnStarted { op_id } => {
             out.push(',');
@@ -359,6 +372,10 @@ fn push_session_info(out: &mut String, info: &SessionInfo) {
     out.push(',');
     push_key(out, "active_skills");
     push_array(out, &info.active_skills, |o, s| push_json_str(o, s));
+    out.push(',');
+    push_kv_str(out, "sandbox_mode", info.sandbox_mode.as_str());
+    out.push(',');
+    push_kv_str(out, "network_access", info.network_access.as_str());
     out.push('}');
 }
 

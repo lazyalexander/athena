@@ -1,13 +1,17 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use crate::agent_loop::{ApprovalGate, run_turn, run_turn_with_gate};
 use crate::history::{ConversationHistory, HistoryEntry, SessionMeta, now_millis};
 use crate::model::Model;
+use crate::sandbox::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy};
 use crate::skills::{SkillRegistry, SkillSpec};
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, Message, PermissionMode, ToolSpec, TurnOutcome,
 };
 
-/// Stateful personal agent holding conversation history, model backend, tools, and skills.
+/// Stateful personal agent holding conversation history, model backend, tools, skills, and sandbox policy.
 pub struct Agent<M: Model> {
     model: M,
     tools: ToolRegistry,
@@ -16,6 +20,8 @@ pub struct Agent<M: Model> {
     meta: Option<SessionMeta>,
     skills: Option<SkillRegistry>,
     active_skills: Vec<String>,
+    sandbox_policy: SharedSandboxPolicy,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl<M: Model> Agent<M> {
@@ -29,6 +35,8 @@ impl<M: Model> Agent<M> {
             meta: None,
             skills: None,
             active_skills: Vec::new(),
+            sandbox_policy: SandboxPolicy::default().shared(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -40,9 +48,14 @@ impl<M: Model> Agent<M> {
         meta: Option<SessionMeta>,
     ) -> Self {
         let mut active_skills = Vec::new();
+        let sandbox_policy = SandboxPolicy::default().shared();
         if let Some(m) = &meta {
             config.permission_mode = m.permission_mode;
             active_skills = m.active_skills.clone();
+            if let Ok(mut guard) = sandbox_policy.lock() {
+                guard.mode = m.sandbox_mode;
+                guard.network = m.network_access;
+            }
             if !m.provider.trim().is_empty() && m.provider != "custom" {
                 let target_model = if m.model.trim().is_empty() {
                     None
@@ -60,6 +73,8 @@ impl<M: Model> Agent<M> {
             meta,
             skills: None,
             active_skills,
+            sandbox_policy,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -68,8 +83,73 @@ impl<M: Model> Agent<M> {
         self
     }
 
+    pub fn with_sandbox_policy(mut self, sandbox_policy: SharedSandboxPolicy) -> Self {
+        if let Some(m) = &self.meta
+            && let Ok(mut guard) = sandbox_policy.lock()
+        {
+            guard.mode = m.sandbox_mode;
+            guard.network = m.network_access;
+        }
+        self.sandbox_policy = sandbox_policy;
+        self
+    }
+
+    pub fn with_cancel_signal(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = cancel_flag;
+        self
+    }
+
     pub fn skills_registry(&self) -> Option<&SkillRegistry> {
         self.skills.as_ref()
+    }
+
+    pub fn sandbox_policy_shared(&self) -> SharedSandboxPolicy {
+        Arc::clone(&self.sandbox_policy)
+    }
+
+    pub fn cancel_signal(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    pub fn sandbox_settings(&self) -> (SandboxMode, NetworkAccess) {
+        self.sandbox_policy
+            .lock()
+            .map(|g| (g.mode, g.network))
+            .unwrap_or_default()
+    }
+
+    pub fn set_sandbox(
+        &mut self,
+        mode: Option<SandboxMode>,
+        network: Option<NetworkAccess>,
+    ) -> (SandboxMode, NetworkAccess) {
+        let (prev_mode, prev_net, next_mode, next_net) = {
+            let Ok(mut guard) = self.sandbox_policy.lock() else {
+                return self.sandbox_settings();
+            };
+            let pm = guard.mode;
+            let pn = guard.network;
+            if let Some(m) = mode {
+                guard.mode = m;
+            }
+            if let Some(n) = network {
+                guard.network = n;
+            }
+            (pm, pn, guard.mode, guard.network)
+        };
+
+        if prev_mode != next_mode || prev_net != next_net {
+            let (provider, model) = self.model_label();
+            let _ = self
+                .history
+                .record_sandbox_change(next_mode, next_net, &provider, &model);
+            if let Some(meta) = &mut self.meta {
+                meta.sandbox_mode = next_mode;
+                meta.network_access = next_net;
+            }
+            self.touch_meta();
+        }
+        (next_mode, next_net)
     }
 
     pub fn list_skills(&self) -> Vec<SkillSpec> {

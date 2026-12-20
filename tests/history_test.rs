@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use athena::{
     Agent, AgentConfig, AgentError, ConversationHistory, FnTool, HistoryEntryKind,
-    JsonlSessionStore, Message, Model, ModelOutput, PermissionMode, Role, SessionMeta,
-    SessionStore, ToolCall, ToolRegistry, ToolResult, ToolSpec, normalize_messages_for_model,
-    now_millis,
+    JsonlSessionStore, Message, Model, ModelOutput, NetworkAccess, PermissionMode, Role,
+    SandboxMode, SessionMeta, SessionStore, ToolCall, ToolRegistry, ToolResult, ToolSpec,
+    normalize_messages_for_model, now_millis,
 };
 
 fn temp_dir(prefix: &str) -> PathBuf {
@@ -89,6 +89,8 @@ fn jsonl_store_persists_entries_tolerates_partial_tail_and_resets_softly() {
         provider: "ollama".into(),
         model: "qwen3:8b".into(),
         active_skills: Vec::new(),
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        network_access: NetworkAccess::Denied,
     };
     store.save_meta(&meta).unwrap();
 
@@ -163,6 +165,8 @@ fn mid_session_model_switch_normalizes_tool_ids_and_recovers_failed_turns() {
         provider: "ollama".into(),
         model: "qwen3:8b".into(),
         active_skills: Vec::new(),
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        network_access: NetworkAccess::Denied,
     };
     let history =
         ConversationHistory::with_store("sess-switch", "You are Athena.", Box::new(store));

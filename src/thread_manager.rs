@@ -480,9 +480,9 @@ impl ThreadManager {
         let thread_name = thread_name.into();
         let restart_count = self.prepare_slot(&id)?;
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = session.cancel_signal();
+        cancel_flag.store(false, Ordering::SeqCst);
         let cancel_epoch = Arc::new(AtomicU64::new(0));
-        let session = session.with_cancel_signal(Arc::clone(&cancel_flag));
         let pending_approvals = session.pending_approvals();
         let pending_ops = Arc::new(AtomicUsize::new(0));
         let stats = Arc::new(Mutex::new(ThreadStats::new(

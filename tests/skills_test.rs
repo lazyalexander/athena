@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use athena::{
-    Agent, AgentConfig, ConversationHistory, JsonlSessionStore, Message, Model, ModelOutput, Op,
-    PermissionMode, SessionManager, SessionMeta, SessionStore, SkillRegistry, SkillScope, ToolCall,
-    ToolRegistry, ToolSpec, Workspace, now_millis, register_skill_tool, register_workspace_tools,
+    Agent, AgentConfig, ConversationHistory, JsonlSessionStore, Message, Model, ModelOutput,
+    NetworkAccess, Op, PermissionMode, SandboxMode, SessionManager, SessionMeta, SessionStore,
+    SkillRegistry, SkillScope, ToolCall, ToolRegistry, ToolSpec, Workspace, now_millis,
+    register_skill_tool, register_workspace_tools,
 };
 
 fn temp_dir(prefix: &str) -> PathBuf {
@@ -154,6 +155,8 @@ fn progressive_disclosure_read_skill_and_pinned_skill_persist_across_restart() {
         provider: "custom".into(),
         model: "scripted".into(),
         active_skills: Vec::new(),
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        network_access: NetworkAccess::Denied,
     };
     store.save_meta(&meta).unwrap();
 

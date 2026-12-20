@@ -1,5 +1,5 @@
 import type { AthenaSigilName } from "./icons.ts";
-import type { PermissionMode } from "./protocol.ts";
+import type { NetworkAccess, PermissionMode, SandboxMode } from "./protocol.ts";
 
 export interface SlashCommandDef {
   name: string;
@@ -28,6 +28,13 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     name: "perm",
     usage: "/perm [never|necessary|always]",
     description: "Show or set tool approval policy",
+    takesArgs: true,
+    needsLock: true,
+  },
+  {
+    name: "sandbox",
+    usage: "/sandbox [ro|ws|off] [net:<denied|localhost|allowed>]",
+    description: "Show or set macOS Seatbelt sandbox & network policy (alias: /sb)",
     takesArgs: true,
     needsLock: true,
   },
@@ -163,6 +170,7 @@ const COMMAND_ALIASES: Record<string, string> = {
   ps: "threads",
   abort: "stop",
   sk: "skill",
+  sb: "sandbox",
 };
 
 export function parseSlashCommand(raw: string): ParsedSlashCommand | null {
@@ -232,6 +240,85 @@ export function parseThemeArg(raw: string): string | null {
     case "bronze":
     case "橄榄铜":
       return "olive-bronze";
+    default:
+      return null;
+  }
+}
+
+export function parseSandboxArgs(
+  raw: string
+): { mode?: SandboxMode; network?: NetworkAccess } | null {
+  let mode: SandboxMode | undefined;
+  let network: NetworkAccess | undefined;
+  for (const tok of raw.trim().split(/\s+/)) {
+    if (!tok) {
+      continue;
+    }
+    const lower = tok.toLowerCase();
+    if (lower.startsWith("net:")) {
+      const net = parseNetworkArg(lower.slice(4));
+      if (!net) {
+        return null;
+      }
+      network = net;
+      continue;
+    }
+    const m = parseSandboxModeArg(lower);
+    if (m) {
+      mode = m;
+      continue;
+    }
+    const n = parseNetworkArg(lower);
+    if (n) {
+      network = n;
+      continue;
+    }
+    return null;
+  }
+  if (!mode && !network) {
+    return null;
+  }
+  return { mode, network };
+}
+
+function parseSandboxModeArg(raw: string): SandboxMode | null {
+  switch (raw) {
+    case "ro":
+    case "read_only":
+    case "read-only":
+    case "readonly":
+      return "read_only";
+    case "ws":
+    case "workspace":
+    case "workspace_write":
+    case "workspace-write":
+      return "workspace_write";
+    case "off":
+    case "full":
+    case "full_access":
+    case "full-access":
+    case "bypass":
+      return "full_access";
+    default:
+      return null;
+  }
+}
+
+function parseNetworkArg(raw: string): NetworkAccess | null {
+  switch (raw) {
+    case "denied":
+    case "deny":
+    case "off":
+    case "none":
+      return "denied";
+    case "localhost":
+    case "localhost_only":
+    case "local":
+      return "localhost";
+    case "allowed":
+    case "allow":
+    case "on":
+      return "allowed";
     default:
       return null;
   }
