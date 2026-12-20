@@ -5,6 +5,7 @@ pub mod model;
 pub mod protocol;
 pub mod providers;
 pub mod session;
+pub mod skills;
 pub mod thread_manager;
 pub mod tool;
 pub mod types;
@@ -29,6 +30,10 @@ pub use providers::{
 };
 pub use session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
+};
+pub use skills::{
+    SkillDocument, SkillRegistry, SkillScope, SkillSpec, format_skill_block, parse_skill_markdown,
+    register_skill_tool,
 };
 pub use thread_manager::{
     TaskContext, ThreadKind, ThreadManager, ThreadManagerConfig, ThreadSnapshot, ThreadState,

@@ -67,8 +67,13 @@ fn json_post(addr: SocketAddr, path: &str, body: &str) -> String {
 }
 
 fn read_sse_until(reader: &mut BufReader<TcpStream>, needle: &str) -> String {
+    let start = std::time::Instant::now();
     let mut buf = String::new();
     loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for SSE '{needle}'; buffer:\n{buf}"
+        );
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         buf.push_str(&line);
@@ -121,6 +126,8 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
 
     let shared_responses = Arc::clone(&responses);
     let factory: AgentFactory<ScriptedWebModel> = Box::new(move |ws: &Workspace| {
+        let sk =
+            athena::SkillRegistry::with_roots(vec![ws.root.join(".athena/skills")], Vec::new());
         let mut tools = ToolRegistry::new();
         register_workspace_tools(&mut tools, ws.clone());
         tools.register(FnTool::new("echo", "Echo input", |args| {
@@ -133,6 +140,7 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
             tools,
             AgentConfig::default(),
         )
+        .with_skills(sk)
     });
 
     let server =
@@ -367,6 +375,39 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
 
     let park_locked = json_post(addr, "/threads/park", r#"{"session_id":"sess-1"}"#);
     assert!(park_locked.starts_with("HTTP/1.1 423 Locked"));
+
+    // 11. Skills discovery, activation, and deactivation via HTTP.
+    fs::create_dir_all(ws_dir.join(".athena/skills/git-tidy")).unwrap();
+    fs::write(
+        ws_dir.join(".athena/skills/git-tidy/SKILL.md"),
+        "---\nname: git-tidy\ndescription: Clean commit helper\n---\nKeep diffs focused.",
+    )
+    .unwrap();
+
+    let skills_res = http_request(
+        addr,
+        "GET /skills?session_id=sess-1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(skills_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(skills_res.contains("\"name\":\"git-tidy\""));
+
+    let use_sk = json_post(
+        addr,
+        "/skills/use",
+        r#"{"session_id":"sess-1","client_id":"tab-1","name":"git-tidy"}"#,
+    );
+    assert!(use_sk.starts_with("HTTP/1.1 200 OK"));
+    let ev_use = read_sse_until(&mut reader1, "\"type\":\"skill_activated\"");
+    assert!(ev_use.contains("\"git-tidy\""));
+
+    let drop_sk = json_post(
+        addr,
+        "/skills/drop",
+        r#"{"session_id":"sess-1","client_id":"tab-1","name":"git-tidy"}"#,
+    );
+    assert!(drop_sk.starts_with("HTTP/1.1 200 OK"));
+    let ev_drop = read_sse_until(&mut reader1, "\"type\":\"skill_deactivated\"");
+    assert!(ev_drop.contains("\"active_skills\":[]"));
 
     shutdown.shutdown();
     let _ = server_thread.join();

@@ -74,6 +74,20 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: false,
   },
   {
+    name: "skills",
+    usage: "/skills",
+    description: "List workspace & global SKILL.md capabilities",
+    takesArgs: false,
+    needsLock: false,
+  },
+  {
+    name: "skill",
+    usage: "/skill <name | off <name> | clear>",
+    description: "Pin or unpin a SKILL.md in current session (alias: /sk)",
+    takesArgs: true,
+    needsLock: true,
+  },
+  {
     name: "threads",
     usage: "/threads",
     description: "Inspect supervised worker threads and states (alias: /ps)",
@@ -148,6 +162,7 @@ const COMMAND_ALIASES: Record<string, string> = {
   rm: "delete",
   ps: "threads",
   abort: "stop",
+  sk: "skill",
 };
 
 export function parseSlashCommand(raw: string): ParsedSlashCommand | null {

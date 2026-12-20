@@ -15,11 +15,12 @@ use crate::providers::ProviderRegistry;
 use crate::session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
+use crate::skills::SkillSpec;
 use crate::thread_manager::ThreadSnapshot;
 use crate::types::{ApprovalDecision, PermissionMode};
 use crate::wire::{
     format_raw_sse, format_sse, json_escape, providers_to_json, session_locked_json,
-    session_to_json, state_to_json, threads_to_json, workspace_to_json,
+    session_to_json, skills_to_json, state_to_json, threads_to_json, workspace_to_json,
 };
 
 const EMBEDDED_HTML: &str = include_str!("../web/index.html");
@@ -64,6 +65,8 @@ trait SessionBackend: Send {
     ) -> Result<SessionInfo, SessionError>;
     fn park_session(&mut self, session_id: &str) -> Result<bool, SessionError>;
     fn list_threads(&self) -> Vec<ThreadSnapshot>;
+    fn list_skills(&self, session_id: Option<&str>) -> (Vec<SkillSpec>, Vec<String>);
+    fn sync_active_skills(&mut self, session_id: &str, active_skills: Vec<String>);
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
     fn resolve_approval(
         &mut self,
@@ -146,6 +149,14 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
 
     fn list_threads(&self) -> Vec<ThreadSnapshot> {
         SessionManager::list_threads(self)
+    }
+
+    fn list_skills(&self, session_id: Option<&str>) -> (Vec<SkillSpec>, Vec<String>) {
+        SessionManager::list_skills(self, session_id)
+    }
+
+    fn sync_active_skills(&mut self, session_id: &str, active_skills: Vec<String>) {
+        SessionManager::sync_active_skills(self, session_id, active_skills);
     }
 
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
@@ -337,17 +348,31 @@ impl WebServer {
         let broadcaster_state = Arc::clone(&state);
         thread::spawn(move || {
             while let Ok((session_id, event)) = event_rx.recv() {
-                if let Event::ModelChanged {
-                    provider, model, ..
-                } = &event
-                    && let Ok(mut mgr) = broadcaster_state.manager.lock()
-                {
-                    mgr.sync_model_info(&session_id, provider.clone(), model.clone());
+                match &event {
+                    Event::ModelChanged {
+                        provider, model, ..
+                    } => {
+                        if let Ok(mut mgr) = broadcaster_state.manager.lock() {
+                            mgr.sync_model_info(&session_id, provider.clone(), model.clone());
+                        }
+                    }
+                    Event::SkillActivated { active_skills, .. }
+                    | Event::SkillDeactivated { active_skills, .. } => {
+                        if let Ok(mut mgr) = broadcaster_state.manager.lock() {
+                            mgr.sync_active_skills(&session_id, active_skills.clone());
+                        }
+                    }
+                    _ => {}
                 }
-                let is_model_change = matches!(event, Event::ModelChanged { .. });
+                let broadcast_update = matches!(
+                    event,
+                    Event::ModelChanged { .. }
+                        | Event::SkillActivated { .. }
+                        | Event::SkillDeactivated { .. }
+                );
                 let frame = format_sse(&event);
                 broadcaster_state.write_to_session(&session_id, &frame);
-                if is_model_change {
+                if broadcast_update {
                     broadcaster_state.broadcast_state();
                 }
             }
@@ -519,6 +544,70 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 ),
             }
         }
+        ("GET", "/skills") => {
+            let session_id = query.get("session_id").map(String::as_str);
+            let res = state.manager.lock().map(|m| m.list_skills(session_id)).ok();
+            match res {
+                Some((skills, active)) => {
+                    write_json(&mut stream, "200 OK", &skills_to_json(&skills, &active))
+                }
+                None => write_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    r#"{"ok":false,"error":"lock_poisoned"}"#,
+                ),
+            }
+        }
+        ("POST", "/skills/use") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let Some(name) =
+                parse_json_string_field(&body_str, "name").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"skill name is required"}"#,
+                );
+            };
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::UseSkill {
+                    id: op_id.clone(),
+                    name,
+                },
+                &op_id,
+            )
+        }
+        ("POST", "/skills/drop") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let name = parse_json_string_field(&body_str, "name")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "*".to_string());
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::DropSkill {
+                    id: op_id.clone(),
+                    name,
+                },
+                &op_id,
+            )
+        }
         ("POST", "/workspaces") => {
             let body_str = String::from_utf8_lossy(&req.body);
             let Some(folder) =
@@ -636,6 +725,13 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
 
             match res {
                 Ok(info) => {
+                    if let Ok(mut subs) = state.subscribers.lock() {
+                        for sub in subs.iter_mut() {
+                            if sub.session_id == session_id {
+                                sub.holds_lock = sub.client_id == client_id;
+                            }
+                        }
+                    }
                     state.broadcast_state();
                     write_json(
                         &mut stream,
@@ -910,6 +1006,13 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
 
             match res {
                 Ok(info) => {
+                    if let Ok(mut subs) = state.subscribers.lock() {
+                        for sub in subs.iter_mut() {
+                            if sub.session_id == session_id {
+                                sub.holds_lock = sub.client_id == client_id;
+                            }
+                        }
+                    }
                     state.broadcast_state();
                     write_json(
                         &mut stream,

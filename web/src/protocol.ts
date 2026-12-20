@@ -55,6 +55,16 @@ export interface SessionInfo {
   provider: string;
   model: string;
   tools: ToolSpec[];
+  active_skills: string[];
+}
+
+export interface SkillSpec {
+  name: string;
+  description: string;
+  scope: "workspace" | "global";
+  path: string;
+  dir: string;
+  sibling_files: string[];
 }
 
 export interface StateSnapshot {
@@ -90,6 +100,15 @@ export type HistoryEntry =
       model: string;
       kind: "permission_change";
       mode: PermissionMode;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
+      kind: "skill_change";
+      name: string;
+      active: boolean;
     }
   | {
       seq: number;
@@ -154,6 +173,9 @@ export type ProtocolEvent =
       entries?: HistoryEntry[];
     }
   | { type: "tools_list"; op_id: string; tools: ToolSpec[] }
+  | { type: "skills_list"; op_id: string; skills: SkillSpec[]; active_skills: string[] }
+  | { type: "skill_activated"; op_id: string; skill: SkillSpec; active_skills: string[] }
+  | { type: "skill_deactivated"; op_id: string; name: string; active_skills: string[] }
   | { type: "session_reset"; op_id: string }
   | {
       type: "error";
@@ -180,6 +202,9 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "turn_completed",
   "history_snapshot",
   "tools_list",
+  "skills_list",
+  "skill_activated",
+  "skill_deactivated",
   "session_reset",
   "error",
   "shutdown_ack",
@@ -395,6 +420,47 @@ export async function restartSession(
   }
   const data = (await res.json()) as { session: SessionInfo };
   return data.session;
+}
+
+export async function fetchSkills(
+  sessionId: string
+): Promise<{ skills: SkillSpec[]; active_skills: string[] }> {
+  const params = new URLSearchParams({ session_id: sessionId });
+  const res = await fetch(`/skills?${params.toString()}`);
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as { skills: SkillSpec[]; active_skills: string[] };
+}
+
+export async function useSkill(
+  sessionId: string,
+  clientId: string,
+  name: string
+): Promise<void> {
+  const res = await fetch("/skills/use", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId, name }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
+
+export async function dropSkill(
+  sessionId: string,
+  clientId: string,
+  name: string
+): Promise<void> {
+  const res = await fetch("/skills/drop", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId, name }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
 }
 
 export async function setPermissionMode(

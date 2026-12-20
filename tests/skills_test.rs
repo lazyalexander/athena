@@ -1,0 +1,289 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use athena::{
+    Agent, AgentConfig, ConversationHistory, JsonlSessionStore, Message, Model, ModelOutput, Op,
+    PermissionMode, SessionManager, SessionMeta, SessionStore, SkillRegistry, SkillScope, ToolCall,
+    ToolRegistry, ToolSpec, Workspace, now_millis, register_skill_tool, register_workspace_tools,
+};
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}_{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+type SeenPrompts = Arc<Mutex<Vec<String>>>;
+
+struct SkillTestModel {
+    responses: VecDeque<Result<ModelOutput, String>>,
+    seen_system_prompts: SeenPrompts,
+}
+
+impl SkillTestModel {
+    fn new(responses: Vec<Result<ModelOutput, String>>, seen_system_prompts: SeenPrompts) -> Self {
+        Self {
+            responses: responses.into(),
+            seen_system_prompts,
+        }
+    }
+}
+
+impl Model for SkillTestModel {
+    fn generate(
+        &mut self,
+        messages: &[Message],
+        _tools: &[ToolSpec],
+    ) -> Result<ModelOutput, String> {
+        if let Some(sys) = messages.first().map(|m| m.content.clone()) {
+            self.seen_system_prompts.lock().unwrap().push(sys);
+        }
+        self.responses
+            .pop_front()
+            .unwrap_or_else(|| Err("no scripted response left".into()))
+    }
+}
+
+#[test]
+fn skill_registry_parses_frontmatter_and_workspace_overrides_global() {
+    let root = temp_dir("athena_skills_disc");
+    let ws_skills = root.join("ws/.athena/skills");
+    let global_skills = root.join("global/.agents/skills");
+
+    fs::create_dir_all(global_skills.join("deploy")).unwrap();
+    fs::write(
+        global_skills.join("deploy/SKILL.md"),
+        "---\nname: deploy\ndescription: Global deploy\n---\nGlobal steps",
+    )
+    .unwrap();
+
+    fs::create_dir_all(global_skills.join("helper/scripts")).unwrap();
+    fs::write(
+        global_skills.join("helper/SKILL.md"),
+        "---\ndescription: >\n  Multi-line global\n  helper skill\n---\nRun scripts/run.sh",
+    )
+    .unwrap();
+    fs::write(
+        global_skills.join("helper/scripts/run.sh"),
+        "#!/bin/sh\necho ok\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(ws_skills.join("deploy/references")).unwrap();
+    fs::write(
+        ws_skills.join("deploy/SKILL.md"),
+        "---\nname: \"deploy\"\ndescription: \"Workspace deploy override\"\n---\nUse local checklist",
+    )
+    .unwrap();
+    fs::write(ws_skills.join("deploy/references/checklist.md"), "# Check").unwrap();
+
+    let reg = SkillRegistry::with_roots(vec![ws_skills], vec![global_skills]);
+    let docs = reg.discover();
+    assert_eq!(docs.len(), 2);
+
+    let deploy = reg.find("DEPLOY").unwrap();
+    assert_eq!(deploy.spec.scope, SkillScope::Workspace);
+    assert_eq!(deploy.spec.description, "Workspace deploy override");
+    assert_eq!(deploy.instructions, "Use local checklist");
+    assert_eq!(
+        deploy.spec.sibling_files,
+        vec!["references/checklist.md".to_string()]
+    );
+
+    let helper = reg.find("helper").unwrap();
+    assert_eq!(helper.spec.scope, SkillScope::Global);
+    assert_eq!(helper.spec.description, "Multi-line global helper skill");
+    assert_eq!(
+        helper.spec.sibling_files,
+        vec!["scripts/run.sh".to_string()]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn progressive_disclosure_read_skill_and_pinned_skill_persist_across_restart() {
+    let dir = temp_dir("athena_skills_agent");
+    let skill_dir = dir.join(".athena/skills/alpha");
+    fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha workflow summary\n---\nSECRET_ALPHA_BODY_STEPS",
+    )
+    .unwrap();
+    fs::write(skill_dir.join("scripts/check.sh"), "echo alpha").unwrap();
+
+    let registry = SkillRegistry::with_roots(vec![dir.join(".athena/skills")], Vec::new());
+    let mut tools = ToolRegistry::new();
+    register_workspace_tools(&mut tools, Workspace::open("ws", &dir).unwrap());
+    register_skill_tool(&mut tools, registry.clone());
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let model = SkillTestModel::new(
+        vec![
+            // Turn 1: model invokes read_skill("alpha") after seeing compact catalog
+            Ok(ModelOutput::with_tools(
+                "",
+                vec![ToolCall {
+                    id: "sk_1".into(),
+                    name: "read_skill".into(),
+                    args: r#"{"name":"alpha"}"#.into(),
+                }],
+            )),
+            Ok(ModelOutput::text("loaded alpha via tool")),
+            // Turn 2 after pinning alpha
+            Ok(ModelOutput::text("used pinned alpha")),
+        ],
+        Arc::clone(&seen),
+    );
+
+    let mut store = JsonlSessionStore::for_workspace(&dir);
+    let meta = SessionMeta {
+        id: "sess-1".into(),
+        title: "Skills".into(),
+        created_at_ms: now_millis(),
+        updated_at_ms: now_millis(),
+        permission_mode: PermissionMode::Never,
+        provider: "custom".into(),
+        model: "scripted".into(),
+        active_skills: Vec::new(),
+    };
+    store.save_meta(&meta).unwrap();
+
+    let history = ConversationHistory::with_store("sess-1", "You are Athena.", Box::new(store));
+    let mut agent = Agent::with_history(model, tools, AgentConfig::default(), history, Some(meta))
+        .with_skills(registry);
+
+    // Turn 1: compact catalog has description, NOT full SECRET_ALPHA_BODY_STEPS!
+    let out1 = agent.prompt("help with alpha").unwrap();
+    assert_eq!(out1.reply, "loaded alpha via tool");
+    assert!(
+        agent
+            .history()
+            .iter()
+            .any(|m| m.content.contains("SECRET_ALPHA_BODY_STEPS"))
+    );
+
+    {
+        let prompts = seen.lock().unwrap();
+        assert!(prompts[0].contains("Alpha workflow summary"));
+        assert!(!prompts[0].contains("SECRET_ALPHA_BODY_STEPS"));
+    }
+
+    // Explicitly pin alpha -> Turn 2 system prompt includes full pinned instructions!
+    agent.activate_skill("alpha").unwrap();
+    let out2 = agent.prompt("next").unwrap();
+    assert_eq!(out2.reply, "used pinned alpha");
+    {
+        let prompts = seen.lock().unwrap();
+        assert!(prompts.last().unwrap().contains("SECRET_ALPHA_BODY_STEPS"));
+    }
+
+    drop(agent);
+
+    // Reload via SessionManager -> active_skills = ["alpha"] survives restart!
+    let (ev_tx, _ev_rx) = mpsc::channel();
+    let factory = Box::new(|ws: &Workspace| {
+        let sk = SkillRegistry::with_roots(vec![ws.root.join(".athena/skills")], Vec::new());
+        let mut t = ToolRegistry::new();
+        register_workspace_tools(&mut t, ws.clone());
+        register_skill_tool(&mut t, sk.clone());
+        Agent::new(
+            SkillTestModel::new(vec![], Arc::new(Mutex::new(Vec::new()))),
+            t,
+            AgentConfig::default(),
+        )
+        .with_skills(sk)
+    });
+    let mut mgr = SessionManager::new(factory, ev_tx);
+    mgr.open_workspace(&dir).unwrap();
+    let info = mgr.session_info("sess-1").unwrap();
+    assert_eq!(info.active_skills, vec!["alpha".to_string()]);
+
+    drop(mgr);
+
+    // Also test Op::DropSkill / deactivate_skill
+    let store2 = JsonlSessionStore::for_workspace(&dir);
+    let meta2 = store2.load_meta("sess-1").unwrap().unwrap();
+    let reg2 = SkillRegistry::with_roots(vec![dir.join(".athena/skills")], Vec::new());
+    let history2 = ConversationHistory::with_store("sess-1", "You are Athena.", Box::new(store2));
+    let mut agent2 = Agent::with_history(
+        SkillTestModel::new(vec![], Arc::new(Mutex::new(Vec::new()))),
+        ToolRegistry::new(),
+        AgentConfig::default(),
+        history2,
+        Some(meta2),
+    )
+    .with_skills(reg2);
+    assert!(agent2.deactivate_skill("alpha"));
+    assert!(agent2.active_skills().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn protocol_skill_ops_emit_events_and_errors() {
+    use athena::{AgentSession, Event};
+
+    let dir = temp_dir("athena_skills_proto");
+    fs::create_dir_all(dir.join(".athena/skills/review")).unwrap();
+    fs::write(
+        dir.join(".athena/skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Code review guide\n---\nCheck edge cases.",
+    )
+    .unwrap();
+
+    let registry = SkillRegistry::with_roots(vec![dir.join(".athena/skills")], Vec::new());
+    let agent = Agent::new(
+        SkillTestModel::new(vec![], Arc::new(Mutex::new(Vec::new()))),
+        ToolRegistry::new(),
+        AgentConfig::default(),
+    )
+    .with_skills(registry);
+    let mut session = AgentSession::new("s-sk", agent);
+    let mut events = Vec::new();
+
+    session.handle(Op::ListSkills { id: "o1".into() }, &mut events);
+    assert!(matches!(
+        &events[0],
+        Event::SkillsList { skills, active_skills, .. }
+            if skills.len() == 1 && skills[0].name == "review" && active_skills.is_empty()
+    ));
+
+    events.clear();
+    session.handle(
+        Op::UseSkill {
+            id: "o2".into(),
+            name: "review".into(),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        &events[0],
+        Event::SkillActivated { skill, active_skills, .. }
+            if skill.name == "review" && active_skills == &vec!["review".to_string()]
+    ));
+
+    events.clear();
+    session.handle(
+        Op::DropSkill {
+            id: "o3".into(),
+            name: "review".into(),
+        },
+        &mut events,
+    );
+    assert!(matches!(
+        &events[0],
+        Event::SkillDeactivated { name, active_skills, .. }
+            if name == "review" && active_skills.is_empty()
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}

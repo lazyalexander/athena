@@ -13,6 +13,7 @@ use crate::history::{
 };
 use crate::model::Model;
 use crate::protocol::{AgentSession, Event, Op, deny_all_pending, new_pending_approvals};
+use crate::skills::{SkillRegistry, SkillSpec};
 use crate::thread_manager::{ThreadManager, ThreadManagerConfig, ThreadSnapshot};
 use crate::types::{ApprovalDecision, PermissionMode, ToolSpec};
 use crate::workspace::Workspace;
@@ -39,6 +40,7 @@ pub struct SessionInfo {
     pub provider: String,
     pub model: String,
     pub tools: Vec<ToolSpec>,
+    pub active_skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +264,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                     provider: meta.provider,
                     model: meta.model,
                     tools: default_tools.clone(),
+                    active_skills: meta.active_skills,
                 };
                 self.sessions.insert(
                     info.id.clone(),
@@ -303,6 +306,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
         // Probe factory defaults once to record initial model/provider/permission metadata cleanly.
         let base = (self.factory)(&ws);
+        let skills = base.skills_registry().cloned();
         let (model_backend, tools, config) = base.into_parts();
         let (provider, model) = model_backend
             .model_label()
@@ -315,12 +319,17 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             permission_mode: config.permission_mode,
             provider,
             model,
+            active_skills: Vec::new(),
         };
         let _ = store.save_meta(&meta);
 
         let history =
             ConversationHistory::with_store(&meta.id, &config.system_prompt, Box::new(store));
-        let agent = Agent::with_history(model_backend, tools, config, history, Some(meta.clone()));
+        let mut agent =
+            Agent::with_history(model_backend, tools, config, history, Some(meta.clone()));
+        if let Some(sk) = skills {
+            agent = agent.with_skills(sk);
+        }
         self.register_agent_session(&ws, meta, agent)
     }
 
@@ -412,17 +421,23 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                     permission_mode: fallback_info.permission_mode,
                     provider: fallback_info.provider.clone(),
                     model: fallback_info.model.clone(),
+                    active_skills: fallback_info.active_skills.clone(),
                 }
             });
 
         let base = (self.factory)(&ws);
+        let skills = base.skills_registry().cloned();
         let (model_backend, tools, config) = base.into_parts();
         let history =
             ConversationHistory::with_store(&meta.id, &config.system_prompt, Box::new(store));
-        let agent = Agent::with_history(model_backend, tools, config, history, Some(meta));
+        let mut agent = Agent::with_history(model_backend, tools, config, history, Some(meta));
+        if let Some(sk) = skills {
+            agent = agent.with_skills(sk);
+        }
         let restored_tools = agent.tool_specs();
         let restored_perm = agent.permission_mode();
         let (restored_provider, restored_model) = agent.model_label();
+        let restored_skills = agent.active_skills().to_vec();
 
         let pending_approvals = new_pending_approvals();
         let agent_session = AgentSession::with_approvals(
@@ -440,6 +455,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             entry.info.permission_mode = restored_perm;
             entry.info.provider = restored_provider;
             entry.info.model = restored_model;
+            entry.info.active_skills = restored_skills;
         }
         Ok(())
     }
@@ -469,6 +485,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         let tools = agent.tool_specs();
         let permission_mode = agent.permission_mode();
         let (provider, model) = agent.model_label();
+        let active_skills = agent.active_skills().to_vec();
         let pending_approvals = new_pending_approvals();
         let agent_session = AgentSession::with_approvals(
             session_id.clone(),
@@ -491,6 +508,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             provider,
             model,
             tools,
+            active_skills,
         };
 
         self.sessions.insert(
@@ -816,6 +834,28 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             entry.info.provider = provider;
             entry.info.model = model;
         }
+    }
+
+    pub fn sync_active_skills(&mut self, session_id: &str, active_skills: Vec<String>) {
+        if let Some(entry) = self.sessions.get_mut(session_id) {
+            entry.info.active_skills = active_skills;
+        }
+    }
+
+    /// Discovers skills available for `session_id` (or first workspace), returning `(specs, active_names)`.
+    pub fn list_skills(&self, session_id: Option<&str>) -> (Vec<SkillSpec>, Vec<String>) {
+        let session = session_id.and_then(|sid| self.sessions.get(sid));
+        let root = session
+            .map(|s| &s.workspace_root)
+            .or_else(|| self.workspaces.values().next().map(|w| &w.root));
+        let Some(ws_root) = root else {
+            return (Vec::new(), Vec::new());
+        };
+        let specs = SkillRegistry::for_workspace(ws_root).specs();
+        let active = session
+            .map(|s| s.info.active_skills.clone())
+            .unwrap_or_default();
+        (specs, active)
     }
 
     pub fn snapshot(&self) -> StateSnapshot {

@@ -7,6 +7,7 @@ use crate::agent::Agent;
 use crate::agent_loop::ApprovalGate;
 use crate::history::HistoryEntry;
 use crate::model::Model;
+use crate::skills::SkillSpec;
 use crate::types::{
     AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason, ToolCall,
     ToolResult, ToolSpec,
@@ -53,6 +54,17 @@ pub enum Op {
     ListTools {
         id: String,
     },
+    ListSkills {
+        id: String,
+    },
+    UseSkill {
+        id: String,
+        name: String,
+    },
+    DropSkill {
+        id: String,
+        name: String,
+    },
     Shutdown {
         id: String,
     },
@@ -67,6 +79,9 @@ impl Op {
             | Self::Reset { id }
             | Self::GetHistory { id }
             | Self::ListTools { id }
+            | Self::ListSkills { id }
+            | Self::UseSkill { id, .. }
+            | Self::DropSkill { id, .. }
             | Self::Shutdown { id } => id,
         }
     }
@@ -161,6 +176,21 @@ pub enum Event {
     ToolsList {
         op_id: String,
         tools: Vec<ToolSpec>,
+    },
+    SkillsList {
+        op_id: String,
+        skills: Vec<SkillSpec>,
+        active_skills: Vec<String>,
+    },
+    SkillActivated {
+        op_id: String,
+        skill: SkillSpec,
+        active_skills: Vec<String>,
+    },
+    SkillDeactivated {
+        op_id: String,
+        name: String,
+        active_skills: Vec<String>,
     },
     SessionReset {
         op_id: String,
@@ -392,6 +422,38 @@ impl<M: Model> AgentSession<M> {
                 sink.emit(Event::ToolsList {
                     op_id: id,
                     tools: self.agent.tool_specs(),
+                });
+                SessionStatus::Active
+            }
+            Op::ListSkills { id } => {
+                sink.emit(Event::SkillsList {
+                    op_id: id,
+                    skills: self.agent.list_skills(),
+                    active_skills: self.agent.active_skills().to_vec(),
+                });
+                SessionStatus::Active
+            }
+            Op::UseSkill { id, name } => {
+                match self.agent.activate_skill(&name) {
+                    Ok(skill) => sink.emit(Event::SkillActivated {
+                        op_id: id,
+                        skill,
+                        active_skills: self.agent.active_skills().to_vec(),
+                    }),
+                    Err(message) => sink.emit(Event::Error {
+                        op_id: Some(id),
+                        code: ErrorCode::InvalidConfig,
+                        message,
+                    }),
+                }
+                SessionStatus::Active
+            }
+            Op::DropSkill { id, name } => {
+                self.agent.deactivate_skill(&name);
+                sink.emit(Event::SkillDeactivated {
+                    op_id: id,
+                    name,
+                    active_skills: self.agent.active_skills().to_vec(),
                 });
                 SessionStatus::Active
             }

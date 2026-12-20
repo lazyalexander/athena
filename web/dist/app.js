@@ -64,6 +64,20 @@ var SLASH_COMMANDS = [
     needsLock: false
   },
   {
+    name: "skills",
+    usage: "/skills",
+    description: "List workspace & global SKILL.md capabilities",
+    takesArgs: false,
+    needsLock: false
+  },
+  {
+    name: "skill",
+    usage: "/skill <name | off <name> | clear>",
+    description: "Pin or unpin a SKILL.md in current session (alias: /sk)",
+    takesArgs: true,
+    needsLock: true
+  },
+  {
     name: "threads",
     usage: "/threads",
     description: "Inspect supervised worker threads and states (alias: /ps)",
@@ -130,7 +144,8 @@ var COMMAND_ALIASES = {
   del: "delete",
   rm: "delete",
   ps: "threads",
-  abort: "stop"
+  abort: "stop",
+  sk: "skill"
 };
 function parseSlashCommand(raw) {
   const trimmed = raw.trim();
@@ -640,6 +655,9 @@ var EVENT_TYPES = [
   "turn_completed",
   "history_snapshot",
   "tools_list",
+  "skills_list",
+  "skill_activated",
+  "skill_deactivated",
   "session_reset",
   "error",
   "shutdown_ack"
@@ -783,6 +801,34 @@ async function restartSession(sessionId, clientId) {
   const data = await res.json();
   return data.session;
 }
+async function fetchSkills(sessionId) {
+  const params = new URLSearchParams({ session_id: sessionId });
+  const res = await fetch(`/skills?${params.toString()}`);
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return await res.json();
+}
+async function useSkill(sessionId, clientId, name) {
+  const res = await fetch("/skills/use", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId, name })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
+async function dropSkill(sessionId, clientId, name) {
+  const res = await fetch("/skills/drop", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId, name })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+}
 async function setPermissionMode(sessionId, clientId, mode) {
   const res = await fetch("/permissions", {
     method: "POST",
@@ -920,6 +966,7 @@ var lockedByOther = null;
 var currentPermissionMode = "when_necessary";
 var currentProvider = "demo";
 var currentModel = "demo";
+var currentActiveSkills = [];
 var currentSigil = "pallas";
 var activeTurnCount = 0;
 var slashMatches = [];
@@ -967,7 +1014,8 @@ function setConnected(connected) {
   statusText.textContent = connected ? "ONLINE" : "SYNC...";
 }
 function updateSubbarMeta() {
-  sessionMetaSub.textContent = `${currentProvider}:${currentModel} · perm: ${currentPermissionMode} · ${currentTools.length} tools`;
+  const skillsTag = currentActiveSkills.length > 0 ? ` · ${currentActiveSkills.length} skill${currentActiveSkills.length === 1 ? "" : "s"}` : "";
+  sessionMetaSub.textContent = `${currentProvider}:${currentModel} · perm: ${currentPermissionMode} · ${currentTools.length} tools${skillsTag}`;
 }
 function updateLockUi() {
   const isLocked = lockedByOther !== null;
@@ -993,6 +1041,7 @@ function renderSidebar() {
     currentProvider = activeSession.provider;
     currentModel = activeSession.model;
     currentTools = activeSession.tools;
+    currentActiveSkills = activeSession.active_skills ?? [];
     updateSubbarMeta();
     sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
     threadMeta.replaceChildren(createPixelIcon("thread", 12), document.createTextNode(activeSession.thread_name));
@@ -1249,6 +1298,10 @@ function renderHistorySnapshot(messages, entries) {
       appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${entry.mode}`);
       continue;
     }
+    if (entry.kind === "skill_change") {
+      appendNoticeCard(entry.active ? "SKILL PINNED" : "SKILL UNPINNED", `${entry.active ? "Pinned" : "Unpinned"} skill: ${entry.name}`);
+      continue;
+    }
     if (entry.kind !== "message") {
       continue;
     }
@@ -1338,6 +1391,42 @@ Try /new or /session <id>.`, true);
       const lines = currentTools.length === 0 ? "(no tools registered)" : currentTools.map((t) => `- ${t.name} [${t.risk}]: ${t.description}`).join(`
 `);
       appendNoticeCard(`TOOLS (${currentTools.length})`, lines);
+      return true;
+    }
+    case "skills": {
+      const data = await fetchSkills(activeSessionId);
+      currentActiveSkills = data.active_skills;
+      updateSubbarMeta();
+      const lines = data.skills.length === 0 ? `(no SKILL.md files found)
+Add skills under <workspace>/.athena/skills/<name>/SKILL.md or ~/.athena/skills/<name>/SKILL.md` : data.skills.map((sk) => {
+        const pinned = data.active_skills.some((a) => a.toLowerCase() === sk.name.toLowerCase());
+        const extras = sk.sibling_files.length > 0 ? ` (+${sk.sibling_files.length} files)` : "";
+        return `- ${sk.name} [${sk.scope}${pinned ? ", pinned" : ""}]: ${sk.description}${extras}`;
+      }).join(`
+`);
+      appendNoticeCard(`SKILLS (${data.skills.length})`, `${lines}
+
+Pin: /skill <name> | Unpin: /skill off <name>`);
+      return true;
+    }
+    case "skill": {
+      if (!parsed.args) {
+        const pinned = currentActiveSkills.length === 0 ? "(none)" : currentActiveSkills.join(", ");
+        appendNoticeCard("PINNED SKILLS", `Active: ${pinned}
+Usage: /skill <name> | /skill off <name> | /skill clear`);
+        return true;
+      }
+      const lower = parsed.args.toLowerCase();
+      if (lower === "clear" || lower === "off *") {
+        await dropSkill(activeSessionId, clientId, "*");
+        return true;
+      }
+      if (lower.startsWith("off ")) {
+        const target = parsed.args.slice(4).trim();
+        await dropSkill(activeSessionId, clientId, target);
+        return true;
+      }
+      await useSkill(activeSessionId, clientId, parsed.args);
       return true;
     }
     case "threads": {
@@ -1517,6 +1606,18 @@ function handleEvent(event) {
       currentModel = event.model;
       updateSubbarMeta();
       appendNoticeCard("MODEL SWITCHED", `Active model: ${currentProvider}:${currentModel}`);
+      break;
+    }
+    case "skill_activated": {
+      currentActiveSkills = event.active_skills;
+      updateSubbarMeta();
+      appendNoticeCard("SKILL PINNED", `Pinned ${event.skill.name} [${event.skill.scope}]: ${event.skill.description}`);
+      break;
+    }
+    case "skill_deactivated": {
+      currentActiveSkills = event.active_skills;
+      updateSubbarMeta();
+      appendNoticeCard("SKILL UNPINNED", `Unpinned skill: ${event.name}`);
       break;
     }
     case "session_locked": {

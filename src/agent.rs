@@ -1,18 +1,21 @@
 use crate::agent_loop::{ApprovalGate, run_turn, run_turn_with_gate};
 use crate::history::{ConversationHistory, HistoryEntry, SessionMeta, now_millis};
 use crate::model::Model;
+use crate::skills::{SkillRegistry, SkillSpec};
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, Message, PermissionMode, ToolSpec, TurnOutcome,
 };
 
-/// Stateful personal agent holding conversation history, model backend, and tools.
+/// Stateful personal agent holding conversation history, model backend, tools, and skills.
 pub struct Agent<M: Model> {
     model: M,
     tools: ToolRegistry,
     config: AgentConfig,
     history: ConversationHistory,
     meta: Option<SessionMeta>,
+    skills: Option<SkillRegistry>,
+    active_skills: Vec<String>,
 }
 
 impl<M: Model> Agent<M> {
@@ -24,6 +27,8 @@ impl<M: Model> Agent<M> {
             config,
             history,
             meta: None,
+            skills: None,
+            active_skills: Vec::new(),
         }
     }
 
@@ -34,8 +39,10 @@ impl<M: Model> Agent<M> {
         history: ConversationHistory,
         meta: Option<SessionMeta>,
     ) -> Self {
+        let mut active_skills = Vec::new();
         if let Some(m) = &meta {
             config.permission_mode = m.permission_mode;
+            active_skills = m.active_skills.clone();
             if !m.provider.trim().is_empty() && m.provider != "custom" {
                 let target_model = if m.model.trim().is_empty() {
                     None
@@ -51,7 +58,77 @@ impl<M: Model> Agent<M> {
             config,
             history,
             meta,
+            skills: None,
+            active_skills,
         }
+    }
+
+    pub fn with_skills(mut self, skills: SkillRegistry) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    pub fn skills_registry(&self) -> Option<&SkillRegistry> {
+        self.skills.as_ref()
+    }
+
+    pub fn list_skills(&self) -> Vec<SkillSpec> {
+        self.skills
+            .as_ref()
+            .map(SkillRegistry::specs)
+            .unwrap_or_default()
+    }
+
+    pub fn active_skills(&self) -> &[String] {
+        &self.active_skills
+    }
+
+    pub fn activate_skill(&mut self, name: &str) -> Result<SkillSpec, String> {
+        let Some(registry) = &self.skills else {
+            return Err("skills are not enabled for this agent".to_string());
+        };
+        let doc = registry
+            .find(name)
+            .ok_or_else(|| format!("unknown skill '{}'", name.trim()))?;
+        if !self
+            .active_skills
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&doc.spec.name))
+        {
+            self.active_skills.push(doc.spec.name.clone());
+            let (provider, model) = self.model_label();
+            let _ = self
+                .history
+                .record_skill_change(&doc.spec.name, true, &provider, &model);
+            if let Some(meta) = &mut self.meta {
+                meta.active_skills = self.active_skills.clone();
+            }
+            self.touch_meta();
+        }
+        Ok(doc.spec)
+    }
+
+    pub fn deactivate_skill(&mut self, name: &str) -> bool {
+        let target = name.trim();
+        let before = self.active_skills.len();
+        if target == "*" || target.eq_ignore_ascii_case("all") {
+            self.active_skills.clear();
+        } else {
+            self.active_skills
+                .retain(|s| !s.eq_ignore_ascii_case(target));
+        }
+        let changed = self.active_skills.len() != before;
+        if changed {
+            let (provider, model) = self.model_label();
+            let _ = self
+                .history
+                .record_skill_change(target, false, &provider, &model);
+            if let Some(meta) = &mut self.meta {
+                meta.active_skills = self.active_skills.clone();
+            }
+            self.touch_meta();
+        }
+        changed
     }
 
     pub fn prompt(&mut self, input: &str) -> Result<TurnOutcome, AgentError> {
@@ -66,8 +143,7 @@ impl<M: Model> Agent<M> {
     where
         F: FnMut(AgentEvent),
     {
-        let (provider, model) = self.model_label();
-        let mut turn_ctx = self.history.project_for_model(&provider, &model);
+        let (provider, model, mut turn_ctx) = self.prepare_turn_context();
         let base_len = turn_ctx.len();
         let res = run_turn(
             &mut self.model,
@@ -91,8 +167,7 @@ impl<M: Model> Agent<M> {
         F: FnMut(AgentEvent),
         G: ApprovalGate + ?Sized,
     {
-        let (provider, model) = self.model_label();
-        let mut turn_ctx = self.history.project_for_model(&provider, &model);
+        let (provider, model, mut turn_ctx) = self.prepare_turn_context();
         let base_len = turn_ctx.len();
         let res = run_turn_with_gate(
             &mut self.model,
@@ -107,9 +182,19 @@ impl<M: Model> Agent<M> {
         res
     }
 
+    fn prepare_turn_context(&self) -> (String, String, Vec<Message>) {
+        let (provider, model) = self.model_label();
+        let skill_section = self
+            .skills
+            .as_ref()
+            .and_then(|reg| reg.render_system_section(&self.active_skills));
+        let ctx =
+            self.history
+                .project_for_model_with_skills(&provider, &model, skill_section.as_deref());
+        (provider, model, ctx)
+    }
+
     fn commit_turn(&mut self, produced: &[Message], succeeded: bool, provider: &str, model: &str) {
-        // If step 1 failed before any assistant/tool message was produced, avoid leaving an unpaired
-        // user prompt in persisted history so switching models and retrying stays clean.
         if !succeeded && produced.len() <= 1 {
             return;
         }

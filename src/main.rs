@@ -6,16 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use athena::wire::event_to_json;
 use athena::{
     Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, Op, PermissionMode,
-    ProviderRegistry, SessionManager, StopReason, SwitchableModel, ToolRegistry, WebServer,
-    Workspace, extract_string_arg, register_workspace_tools,
+    ProviderRegistry, SessionManager, SkillRegistry, StopReason, SwitchableModel, ToolRegistry,
+    WebServer, Workspace, extract_string_arg, register_skill_tool, register_workspace_tools,
 };
 
 fn build_workspace_agent(
     ws: &Workspace,
     registry: Arc<ProviderRegistry>,
 ) -> Agent<SwitchableModel> {
+    let skills = SkillRegistry::for_workspace(&ws.root);
     let mut tools = ToolRegistry::new();
     register_workspace_tools(&mut tools, ws.clone());
+    register_skill_tool(&mut tools, skills.clone());
     tools.register(
         FnTool::new(
             "unix_time",
@@ -43,6 +45,7 @@ fn build_workspace_agent(
         tools,
         AgentConfig::default(),
     )
+    .with_skills(skills)
 }
 
 fn runtime_factory(registry: Arc<ProviderRegistry>) -> AgentFactory<SwitchableModel> {
@@ -57,6 +60,9 @@ fn is_terminal_event(event: &Event) -> bool {
             | Event::ModelChanged { .. }
             | Event::SessionReset { .. }
             | Event::ToolsList { .. }
+            | Event::SkillsList { .. }
+            | Event::SkillActivated { .. }
+            | Event::SkillDeactivated { .. }
             | Event::HistorySnapshot { .. }
             | Event::Error { .. }
             | Event::ShutdownAck { .. }
@@ -121,6 +127,39 @@ fn render_tui_event(event: &Event) {
                     tool.description
                 );
             }
+        }
+        Event::SkillsList {
+            skills,
+            active_skills,
+            ..
+        } => {
+            if skills.is_empty() {
+                println!("No skills found in workspace (.athena/skills) or ~/.athena/skills.");
+            } else {
+                for sk in skills {
+                    let active = if active_skills
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&sk.name))
+                    {
+                        " [pinned]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  - {} [{}]{}: {}",
+                        sk.name,
+                        sk.scope.as_str(),
+                        active,
+                        sk.description
+                    );
+                }
+            }
+        }
+        Event::SkillActivated { skill, .. } => {
+            println!("Skill pinned: {} [{}]", skill.name, skill.scope.as_str());
+        }
+        Event::SkillDeactivated { name, .. } => {
+            println!("Skill unpinned: {name}");
         }
         Event::SessionReset { .. } => {
             println!("Conversation reset.");
@@ -311,7 +350,7 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /skills, /skill <name|off <name>>, /threads, /tools, /reset, /exit"
             );
             continue;
         }
@@ -373,11 +412,30 @@ fn main() {
                 continue;
             };
             Op::SetPermissionMode { id: op_id, mode }
+        } else if let Some(raw_skill) = input.strip_prefix("/skill ") {
+            let trimmed = raw_skill.trim();
+            if let Some(off_name) = trimmed.strip_prefix("off ") {
+                Op::DropSkill {
+                    id: op_id,
+                    name: off_name.trim().to_string(),
+                }
+            } else if trimmed == "clear" {
+                Op::DropSkill {
+                    id: op_id,
+                    name: "*".to_string(),
+                }
+            } else {
+                Op::UseSkill {
+                    id: op_id,
+                    name: trimmed.to_string(),
+                }
+            }
         } else {
             match input {
                 "/exit" => Op::Shutdown { id: op_id },
                 "/reset" => Op::Reset { id: op_id },
                 "/tools" => Op::ListTools { id: op_id },
+                "/skills" => Op::ListSkills { id: op_id },
                 _ => Op::Prompt {
                     id: op_id,
                     input: input.to_string(),

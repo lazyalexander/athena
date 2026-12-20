@@ -3,6 +3,7 @@ use std::fmt::Write;
 use crate::protocol::Event;
 use crate::providers::ProviderDescriptor;
 use crate::session::{SessionInfo, StateSnapshot, WorkspaceSnapshot};
+use crate::skills::SkillSpec;
 use crate::thread_manager::{ThreadSnapshot, ThreadState};
 use crate::types::{Message, Role, StopReason, ToolCall, ToolResult, ToolSpec};
 
@@ -22,6 +23,9 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::TurnCompleted { .. } => "turn_completed",
         Event::HistorySnapshot { .. } => "history_snapshot",
         Event::ToolsList { .. } => "tools_list",
+        Event::SkillsList { .. } => "skills_list",
+        Event::SkillActivated { .. } => "skill_activated",
+        Event::SkillDeactivated { .. } => "skill_deactivated",
         Event::SessionReset { .. } => "session_reset",
         Event::Error { .. } => "error",
         Event::ShutdownAck { .. } => "shutdown_ack",
@@ -247,6 +251,49 @@ pub fn event_to_json(event: &Event) -> String {
             push_key(&mut out, "tools");
             push_array(&mut out, tools, push_tool_spec);
         }
+        Event::SkillsList {
+            op_id,
+            skills,
+            active_skills,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_key(&mut out, "skills");
+            let encoded = serde_json::to_string(skills).unwrap_or_else(|_| "[]".to_string());
+            out.push_str(&encoded);
+            out.push(',');
+            push_key(&mut out, "active_skills");
+            push_array(&mut out, active_skills, |o, s| push_json_str(o, s));
+        }
+        Event::SkillActivated {
+            op_id,
+            skill,
+            active_skills,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_key(&mut out, "skill");
+            let encoded = serde_json::to_string(skill).unwrap_or_else(|_| "{}".to_string());
+            out.push_str(&encoded);
+            out.push(',');
+            push_key(&mut out, "active_skills");
+            push_array(&mut out, active_skills, |o, s| push_json_str(o, s));
+        }
+        Event::SkillDeactivated {
+            op_id,
+            name,
+            active_skills,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(&mut out, "name", name);
+            out.push(',');
+            push_key(&mut out, "active_skills");
+            push_array(&mut out, active_skills, |o, s| push_json_str(o, s));
+        }
         Event::SessionReset { op_id } | Event::ShutdownAck { op_id } => {
             out.push(',');
             push_kv_str(&mut out, "op_id", op_id);
@@ -309,7 +356,21 @@ fn push_session_info(out: &mut String, info: &SessionInfo) {
     out.push(',');
     push_key(out, "tools");
     push_array(out, &info.tools, push_tool_spec);
+    out.push(',');
+    push_key(out, "active_skills");
+    push_array(out, &info.active_skills, |o, s| push_json_str(o, s));
     out.push('}');
+}
+
+pub fn skills_to_json(skills: &[SkillSpec], active_skills: &[String]) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"skills\":");
+    let encoded = serde_json::to_string(skills).unwrap_or_else(|_| "[]".to_string());
+    out.push_str(&encoded);
+    out.push_str(",\"active_skills\":");
+    push_array(&mut out, active_skills, |o, s| push_json_str(o, s));
+    out.push('}');
+    out
 }
 
 fn stop_reason_str(reason: StopReason) -> &'static str {

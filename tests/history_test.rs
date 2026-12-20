@@ -88,6 +88,7 @@ fn jsonl_store_persists_entries_tolerates_partial_tail_and_resets_softly() {
         permission_mode: PermissionMode::WhenNecessary,
         provider: "ollama".into(),
         model: "qwen3:8b".into(),
+        active_skills: Vec::new(),
     };
     store.save_meta(&meta).unwrap();
 
@@ -161,6 +162,7 @@ fn mid_session_model_switch_normalizes_tool_ids_and_recovers_failed_turns() {
         permission_mode: PermissionMode::Never,
         provider: "ollama".into(),
         model: "qwen3:8b".into(),
+        active_skills: Vec::new(),
     };
     let history =
         ConversationHistory::with_store("sess-switch", "You are Athena.", Box::new(store));
