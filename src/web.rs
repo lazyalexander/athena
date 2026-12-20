@@ -11,13 +11,14 @@ use std::time::Duration;
 
 use crate::model::Model;
 use crate::protocol::{Event, Op};
+use crate::providers::ProviderRegistry;
 use crate::session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
 use crate::types::{ApprovalDecision, PermissionMode};
 use crate::wire::{
-    format_raw_sse, format_sse, json_escape, session_locked_json, session_to_json, state_to_json,
-    workspace_to_json,
+    format_raw_sse, format_sse, json_escape, providers_to_json, session_locked_json,
+    session_to_json, state_to_json, workspace_to_json,
 };
 
 const EMBEDDED_HTML: &str = include_str!("../web/index.html");
@@ -55,6 +56,7 @@ trait SessionBackend: Send {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), SessionError>;
+    fn sync_model_info(&mut self, session_id: &str, provider: String, model: String);
     fn snapshot(&self) -> StateSnapshot;
     fn session_info(&self, session_id: &str) -> Option<SessionInfo>;
 }
@@ -109,6 +111,10 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
         decision: ApprovalDecision,
     ) -> Result<(), SessionError> {
         SessionManager::resolve_approval(self, session_id, client_id, approval_id, decision)
+    }
+
+    fn sync_model_info(&mut self, session_id: &str, provider: String, model: String) {
+        SessionManager::sync_model_info(self, session_id, provider, model);
     }
 
     fn snapshot(&self) -> StateSnapshot {
@@ -275,8 +281,19 @@ impl WebServer {
         let broadcaster_state = Arc::clone(&state);
         thread::spawn(move || {
             while let Ok((session_id, event)) = event_rx.recv() {
+                if let Event::ModelChanged {
+                    provider, model, ..
+                } = &event
+                    && let Ok(mut mgr) = broadcaster_state.manager.lock()
+                {
+                    mgr.sync_model_info(&session_id, provider.clone(), model.clone());
+                }
+                let is_model_change = matches!(event, Event::ModelChanged { .. });
                 let frame = format_sse(&event);
                 broadcaster_state.write_to_session(&session_id, &frame);
+                if is_model_change {
+                    broadcaster_state.broadcast_state();
+                }
             }
         });
 
@@ -387,6 +404,41 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 "200 OK",
                 "application/javascript; charset=utf-8",
                 js.as_bytes(),
+            )
+        }
+        ("GET", "/providers") => {
+            let list = ProviderRegistry::from_env().descriptors();
+            write_json(&mut stream, "200 OK", &providers_to_json(&list))
+        }
+        ("POST", "/model") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let Some(provider) =
+                parse_json_string_field(&body_str, "provider").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"provider is required"}"#,
+                );
+            };
+            let model =
+                parse_json_string_field(&body_str, "model").filter(|s| !s.trim().is_empty());
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::SetModel {
+                    id: op_id.clone(),
+                    provider,
+                    model,
+                },
+                &op_id,
             )
         }
         ("GET", "/state") => {
@@ -711,6 +763,8 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                         session_id: info.id.clone(),
                         tools: info.tools.clone(),
                         permission_mode: info.permission_mode,
+                        provider: info.provider.clone(),
+                        model: info.model.clone(),
                     };
                     stream.write_all(format_sse(&ready).as_bytes())?;
                     stream.write_all(

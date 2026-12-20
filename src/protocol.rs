@@ -29,12 +29,31 @@ pub fn deny_all_pending(pending: &PendingApprovals) {
 /// Operations sent by any frontend (TUI, Web, RPC) into an agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    Prompt { id: String, input: String },
-    SetPermissionMode { id: String, mode: PermissionMode },
-    Reset { id: String },
-    GetHistory { id: String },
-    ListTools { id: String },
-    Shutdown { id: String },
+    Prompt {
+        id: String,
+        input: String,
+    },
+    SetPermissionMode {
+        id: String,
+        mode: PermissionMode,
+    },
+    SetModel {
+        id: String,
+        provider: String,
+        model: Option<String>,
+    },
+    Reset {
+        id: String,
+    },
+    GetHistory {
+        id: String,
+    },
+    ListTools {
+        id: String,
+    },
+    Shutdown {
+        id: String,
+    },
 }
 
 impl Op {
@@ -42,6 +61,7 @@ impl Op {
         match self {
             Self::Prompt { id, .. }
             | Self::SetPermissionMode { id, .. }
+            | Self::SetModel { id, .. }
             | Self::Reset { id }
             | Self::GetHistory { id }
             | Self::ListTools { id }
@@ -76,10 +96,17 @@ pub enum Event {
         session_id: String,
         tools: Vec<ToolSpec>,
         permission_mode: PermissionMode,
+        provider: String,
+        model: String,
     },
     PermissionModeChanged {
         op_id: String,
         mode: PermissionMode,
+    },
+    ModelChanged {
+        op_id: String,
+        provider: String,
+        model: String,
     },
     TurnStarted {
         op_id: String,
@@ -251,10 +278,13 @@ impl<M: Model> AgentSession<M> {
 
     /// Emits the initial handshake event describing the session and registered tools.
     pub fn start(&self, sink: &mut impl EventSink) {
+        let (provider, model) = self.agent.model_label();
         sink.emit(Event::SessionReady {
             session_id: self.session_id.clone(),
             tools: self.agent.tool_specs(),
             permission_mode: self.agent.permission_mode(),
+            provider,
+            model,
         });
     }
 
@@ -294,6 +324,29 @@ impl<M: Model> AgentSession<M> {
             Op::SetPermissionMode { id, mode } => {
                 self.agent.set_permission_mode(mode);
                 sink.emit(Event::PermissionModeChanged { op_id: id, mode });
+                SessionStatus::Active
+            }
+            Op::SetModel {
+                id,
+                provider,
+                model,
+            } => {
+                match self.agent.switch_model(&provider, model.as_deref()) {
+                    Ok((next_provider, next_model)) => {
+                        sink.emit(Event::ModelChanged {
+                            op_id: id,
+                            provider: next_provider,
+                            model: next_model,
+                        });
+                    }
+                    Err(message) => {
+                        sink.emit(Event::Error {
+                            op_id: Some(id),
+                            code: ErrorCode::InvalidConfig,
+                            message,
+                        });
+                    }
+                }
                 SessionStatus::Active
             }
             Op::Reset { id } => {

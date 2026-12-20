@@ -1,132 +1,52 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use athena::wire::event_to_json;
 use athena::{
-    Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, Message, Model, ModelOutput,
-    Op, PermissionMode, Role, SessionManager, StopReason, ToolCall, ToolRegistry, ToolSpec,
-    WebServer, Workspace, register_workspace_tools,
+    Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, Op, PermissionMode,
+    ProviderRegistry, SessionManager, StopReason, SwitchableModel, ToolRegistry, WebServer,
+    Workspace, extract_string_arg, register_workspace_tools,
 };
 
-/// Minimal built-in demo model wired to workspace tools (`list_files`, `read_file`, `write_file`, `unix_time`, `echo`).
-struct DemoModel {
-    next_call_id: usize,
-}
-
-impl DemoModel {
-    fn new() -> Self {
-        Self { next_call_id: 1 }
-    }
-
-    fn next_id(&mut self) -> String {
-        let id = format!("call_{}", self.next_call_id);
-        self.next_call_id += 1;
-        id
-    }
-}
-
-impl Model for DemoModel {
-    fn generate(
-        &mut self,
-        messages: &[Message],
-        _tools: &[ToolSpec],
-    ) -> Result<ModelOutput, String> {
-        let last = messages.last().ok_or_else(|| "empty history".to_string())?;
-
-        if last.role == Role::Tool {
-            return Ok(ModelOutput::text(last.content.clone()));
-        }
-
-        let input = last.content.trim();
-        if input == "time" {
-            return Ok(ModelOutput::with_tools(
-                "",
-                vec![ToolCall {
-                    id: self.next_id(),
-                    name: "unix_time".to_string(),
-                    args: String::new(),
-                }],
-            ));
-        }
-
-        if input == "ls" || input.starts_with("ls ") {
-            let subdir = input.strip_prefix("ls").unwrap_or("").trim().to_string();
-            return Ok(ModelOutput::with_tools(
-                "",
-                vec![ToolCall {
-                    id: self.next_id(),
-                    name: "list_files".to_string(),
-                    args: subdir,
-                }],
-            ));
-        }
-
-        if let Some(path) = input.strip_prefix("read ") {
-            return Ok(ModelOutput::with_tools(
-                "",
-                vec![ToolCall {
-                    id: self.next_id(),
-                    name: "read_file".to_string(),
-                    args: path.trim().to_string(),
-                }],
-            ));
-        }
-
-        if let Some(rest) = input.strip_prefix("write ") {
-            let parts = rest.trim().split_once(' ');
-            if let Some((path, content)) = parts {
-                return Ok(ModelOutput::with_tools(
-                    "",
-                    vec![ToolCall {
-                        id: self.next_id(),
-                        name: "write_file".to_string(),
-                        args: format!("{}\n{}", path.trim(), content),
-                    }],
-                ));
-            }
-        }
-
-        if let Some(rest) = input.strip_prefix("echo ") {
-            return Ok(ModelOutput::with_tools(
-                "",
-                vec![ToolCall {
-                    id: self.next_id(),
-                    name: "echo".to_string(),
-                    args: rest.to_string(),
-                }],
-            ));
-        }
-
-        Ok(ModelOutput::text(format!(
-            "[demo] received: {input}\nTry: 'ls', 'read Cargo.toml', 'write note.txt hello', 'echo hello', 'time'"
-        )))
-    }
-}
-
-fn build_workspace_agent(ws: &Workspace) -> Agent<DemoModel> {
+fn build_workspace_agent(
+    ws: &Workspace,
+    registry: Arc<ProviderRegistry>,
+) -> Agent<SwitchableModel> {
     let mut tools = ToolRegistry::new();
     register_workspace_tools(&mut tools, ws.clone());
-    tools.register(FnTool::new(
-        "unix_time",
-        "Returns current UNIX timestamp in seconds.",
-        |_| {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs();
-            Ok(secs.to_string())
-        },
-    ));
-    tools.register(FnTool::new("echo", "Echoes back its input.", |args| {
-        Ok(args.to_string())
-    }));
-    Agent::new(DemoModel::new(), tools, AgentConfig::default())
+    tools.register(
+        FnTool::new(
+            "unix_time",
+            "Returns current UNIX timestamp in seconds.",
+            |_| {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_secs();
+                Ok(secs.to_string())
+            },
+        )
+        .with_parameters(r#"{"type":"object","properties":{}}"#),
+    );
+    tools.register(
+        FnTool::new("echo", "Echoes back the provided text.", |args| {
+            Ok(extract_string_arg(args, &["text", "input", "message"]))
+        })
+        .with_parameters(
+            r#"{"type":"object","properties":{"text":{"type":"string","description":"Text to echo back"}},"required":["text"]}"#,
+        ),
+    );
+    Agent::new(
+        SwitchableModel::from_registry(registry),
+        tools,
+        AgentConfig::default(),
+    )
 }
 
-fn demo_factory() -> AgentFactory<DemoModel> {
-    Box::new(build_workspace_agent)
+fn runtime_factory(registry: Arc<ProviderRegistry>) -> AgentFactory<SwitchableModel> {
+    Box::new(move |ws: &Workspace| build_workspace_agent(ws, Arc::clone(&registry)))
 }
 
 fn is_terminal_event(event: &Event) -> bool {
@@ -134,6 +54,7 @@ fn is_terminal_event(event: &Event) -> bool {
         event,
         Event::TurnCompleted { .. }
             | Event::PermissionModeChanged { .. }
+            | Event::ModelChanged { .. }
             | Event::SessionReset { .. }
             | Event::ToolsList { .. }
             | Event::HistorySnapshot { .. }
@@ -148,15 +69,22 @@ fn render_tui_event(event: &Event) {
             session_id,
             tools,
             permission_mode,
+            provider,
+            model,
         } => {
             println!(
-                "Athena session [{session_id}] ready ({} tools, permission: {}). Type /perm, /tools, /reset, or /exit.",
+                "Athena session [{session_id}] ready (model: {provider}:{model}, {} tools, permission: {}). Type /help for commands.",
                 tools.len(),
                 permission_mode.as_str()
             );
         }
         Event::PermissionModeChanged { mode, .. } => {
             println!("Permission mode set to: {}", mode.as_str());
+        }
+        Event::ModelChanged {
+            provider, model, ..
+        } => {
+            println!("Switched model to: {provider}:{model}");
         }
         Event::ApprovalResolved {
             approval_id,
@@ -248,17 +176,46 @@ fn prompt_cli_approval(
     }
 }
 
+fn print_providers(registry: &ProviderRegistry, current: Option<(String, String)>) {
+    if let Some((p, m)) = current {
+        println!("Current model: {p}:{m}");
+    }
+    println!("Providers:");
+    for desc in registry.descriptors() {
+        let status = if desc.configured {
+            "ready"
+        } else {
+            "missing key/offline"
+        };
+        let models = if desc.models.is_empty() {
+            desc.default_model.clone()
+        } else {
+            desc.models.join(", ")
+        };
+        println!("  - {} ({}) [{}]: {}", desc.id, desc.name, status, models);
+    }
+    println!("Usage: /model <ollama|openai|deepseek|demo> [model_name]");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let workspace_dir = resolve_initial_workspace();
+    let registry = Arc::new(ProviderRegistry::from_env());
 
     if let Some(addr) = parse_web_addr(&args) {
-        match WebServer::bind_workspace(&workspace_dir, demo_factory(), &addr) {
+        match WebServer::bind_workspace(
+            &workspace_dir,
+            runtime_factory(Arc::clone(&registry)),
+            &addr,
+        ) {
             Ok(server) => {
+                let (p, m) = registry.default_selection();
                 println!(
-                    "Athena Web UI listening at http://{} (workspace: {})",
+                    "Athena Web UI listening at http://{} (workspace: {}, default: {}:{})",
                     server.local_addr(),
-                    workspace_dir.display()
+                    workspace_dir.display(),
+                    p,
+                    m.as_deref().unwrap_or("default")
                 );
                 if let Err(err) = server.serve() {
                     eprintln!("Web server error: {err}");
@@ -276,7 +233,7 @@ fn main() {
     let json_mode = args.iter().any(|arg| arg == "--json");
 
     let (ev_tx, ev_rx) = mpsc::channel();
-    let mut manager = SessionManager::new(demo_factory(), ev_tx);
+    let mut manager = SessionManager::new(runtime_factory(Arc::clone(&registry)), ev_tx);
     let ws = match manager.open_workspace(&workspace_dir) {
         Ok(w) => w,
         Err(err) => {
@@ -353,9 +310,20 @@ fn main() {
         }
 
         if input == "/help" {
-            println!("Commands: /help, /perm [never|necessary|always], /tools, /reset, /exit");
+            println!(
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /tools, /reset, /exit"
+            );
             continue;
         }
+
+        if input == "/model" {
+            let current = manager
+                .session_info(&session.id)
+                .map(|s| (s.provider, s.model));
+            print_providers(&registry, current);
+            continue;
+        }
+
         if input == "/perm" {
             let mode = manager
                 .session_info(&session.id)
@@ -371,7 +339,19 @@ fn main() {
         let op_id = format!("op_{next_op}");
         next_op += 1;
 
-        let op = if let Some(raw_mode) = input.strip_prefix("/perm ") {
+        let op = if let Some(raw_model) = input.strip_prefix("/model ") {
+            let mut parts = raw_model.split_whitespace();
+            let Some(provider) = parts.next() else {
+                println!("Usage: /model <provider> [model]");
+                continue;
+            };
+            let model = parts.next().map(ToString::to_string);
+            Op::SetModel {
+                id: op_id,
+                provider: provider.to_string(),
+                model,
+            }
+        } else if let Some(raw_mode) = input.strip_prefix("/perm ") {
             let Some(mode) = PermissionMode::parse(raw_mode) else {
                 println!("Invalid mode. Use: /perm never | necessary | always");
                 continue;

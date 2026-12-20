@@ -70,6 +70,20 @@ impl<M: Model> Agent<M> {
         )
     }
 
+    pub fn model_label(&self) -> (String, String) {
+        self.model
+            .model_label()
+            .unwrap_or_else(|| ("custom".to_string(), "scripted".to_string()))
+    }
+
+    pub fn switch_model(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Result<(String, String), String> {
+        self.model.switch_model(provider, model)
+    }
+
     pub fn permission_mode(&self) -> PermissionMode {
         self.config.permission_mode
     }

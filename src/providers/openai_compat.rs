@@ -1,0 +1,218 @@
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::model::Model;
+use crate::types::{Message, ModelOutput, Role, ToolCall, ToolSpec};
+
+/// Client for OpenAI Chat Completions (`/chat/completions`) and compatible APIs (e.g. DeepSeek).
+pub struct OpenAICompatModel {
+    provider_id: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    http: ureq::Agent,
+}
+
+impl OpenAICompatModel {
+    pub fn new(
+        provider_id: impl Into<String>,
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, String> {
+        let provider_id = provider_id.into();
+        let api_key = api_key.into();
+        if api_key.trim().is_empty() {
+            return Err(format!("provider '{provider_id}' requires an API key"));
+        }
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let model = model.into();
+
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(120)))
+            .http_status_as_error(false)
+            .build();
+
+        Ok(Self {
+            provider_id,
+            base_url,
+            api_key,
+            model,
+            http: config.into(),
+        })
+    }
+}
+
+impl Model for OpenAICompatModel {
+    fn generate(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Result<ModelOutput, String> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let payload = build_openai_request(&self.model, messages, tools);
+        let body = serde_json::to_string(&payload)
+            .map_err(|e| format!("failed to encode request: {e}"))?;
+
+        let mut resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", &format!("Bearer {}", self.api_key))
+            .send(&body)
+            .map_err(|e| format!("{} request failed: {e}", self.provider_id))?;
+
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("{} failed reading response: {e}", self.provider_id))?;
+
+        if status >= 400 {
+            return Err(format_http_error(&self.provider_id, status, &text));
+        }
+
+        parse_openai_response(&text)
+    }
+}
+
+pub fn build_openai_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> Value {
+    let encoded_msgs: Vec<Value> = messages
+        .iter()
+        .map(|msg| match msg.role {
+            Role::System => json!({ "role": "system", "content": msg.content }),
+            Role::User => json!({ "role": "user", "content": msg.content }),
+            Role::Assistant => {
+                if msg.tool_calls.is_empty() {
+                    json!({ "role": "assistant", "content": msg.content })
+                } else {
+                    let calls: Vec<Value> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "type": "function",
+                                "function": {
+                                    "name": c.name,
+                                    "arguments": normalize_json_args(&c.args)
+                                }
+                            })
+                        })
+                        .collect();
+                    let content = if msg.content.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(msg.content.clone())
+                    };
+                    json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": calls
+                    })
+                }
+            }
+            Role::Tool => json!({
+                "role": "tool",
+                "tool_call_id": msg.tool_call_id.clone().unwrap_or_default(),
+                "content": msg.content
+            }),
+        })
+        .collect();
+
+    let mut req = json!({
+        "model": model,
+        "messages": encoded_msgs
+    });
+
+    if !tools.is_empty() {
+        let encoded_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                let params: Value = serde_json::from_str(&t.parameters)
+                    .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": params
+                    }
+                })
+            })
+            .collect();
+        req["tools"] = Value::Array(encoded_tools);
+    }
+
+    req
+}
+
+pub fn parse_openai_response(raw: &str) -> Result<ModelOutput, String> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("invalid JSON from OpenAI-compatible provider: {e}"))?;
+
+    let message = val
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .ok_or_else(|| "missing choices[0].message in provider response".to_string())?;
+
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for (idx, call) in calls.iter().enumerate() {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("call_{}", idx + 1));
+            let func = call
+                .get("function")
+                .ok_or_else(|| "missing function object in tool_call".to_string())?;
+            let name = func
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing function.name in tool_call".to_string())?
+                .to_string();
+            let args = match func.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => serde_json::to_string(other).unwrap_or_default(),
+                None => String::new(),
+            };
+            tool_calls.push(ToolCall { id, name, args });
+        }
+    }
+
+    Ok(ModelOutput { text, tool_calls })
+}
+
+fn normalize_json_args(args: &str) -> String {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return trimmed.to_string();
+    }
+    json!({ "input": args }).to_string()
+}
+
+fn format_http_error(provider_id: &str, status: u16, body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+    {
+        return format!("{provider_id} HTTP {status}: {msg}");
+    }
+    let preview: String = body.chars().take(200).collect();
+    format!("{provider_id} HTTP {status}: {preview}")
+}

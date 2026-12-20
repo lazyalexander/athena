@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use serde_json::Value;
+
 use crate::tool::{FnTool, ToolRegistry};
 
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -153,38 +155,92 @@ impl Workspace {
     }
 }
 
+/// Extracts a string argument from either a JSON object `{"path": "..."}` or a plain string.
+pub fn extract_string_arg(raw: &str, keys: &[&str]) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+    {
+        for key in keys {
+            if let Some(Value::String(s)) = map.get(*key) {
+                return s.clone();
+            }
+        }
+        return String::new();
+    }
+    raw.to_string()
+}
+
+fn extract_write_args(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+    {
+        let path = ["path", "file", "filename"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str))
+            .ok_or_else(|| "missing 'path' field in JSON arguments".to_string())?;
+        let content = ["content", "text", "body"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str))
+            .unwrap_or("");
+        return Ok((path.to_string(), content.to_string()));
+    }
+    let (path, content) = raw.split_once('\n').ok_or_else(|| {
+        "expected '<path>\\n<content>' or JSON {\"path\",\"content\"}".to_string()
+    })?;
+    Ok((path.to_string(), content.to_string()))
+}
+
 /// Registers workspace-scoped file inspection and write tools on a `ToolRegistry`.
 pub fn register_workspace_tools(tools: &mut ToolRegistry, workspace: Workspace) {
     let ws_list = workspace.clone();
-    tools.register(FnTool::new(
-        "list_files",
-        "Lists files and directories inside the current workspace (optional relative subdir).",
-        move |args| {
-            let entries = ws_list.list_entries(args)?;
-            if entries.is_empty() {
-                Ok("(empty directory)".to_string())
-            } else {
-                Ok(entries.join("\n"))
-            }
-        },
-    ));
+    tools.register(
+        FnTool::new(
+            "list_files",
+            "Lists files and directories inside the current workspace.",
+            move |args| {
+                let path = extract_string_arg(args, &["path", "dir", "subdir", "input"]);
+                let entries = ws_list.list_entries(&path)?;
+                if entries.is_empty() {
+                    Ok("(empty directory)".to_string())
+                } else {
+                    Ok(entries.join("\n"))
+                }
+            },
+        )
+        .with_parameters(
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative directory path inside workspace (empty or '.' for root)"}}}"#,
+        ),
+    );
 
     let ws_read = workspace.clone();
-    tools.register(FnTool::new(
-        "read_file",
-        "Reads a UTF-8 file relative to the current workspace root.",
-        move |args| ws_read.read_file(args),
-    ));
+    tools.register(
+        FnTool::new(
+            "read_file",
+            "Reads a UTF-8 file relative to the current workspace root.",
+            move |args| {
+                let path = extract_string_arg(args, &["path", "file", "filename", "input"]);
+                ws_read.read_file(&path)
+            },
+        )
+        .with_parameters(
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative file path inside workspace"}},"required":["path"]}"#,
+        ),
+    );
 
     let ws_write = workspace;
-    tools.register(FnTool::sensitive(
-        "write_file",
-        "Writes content to a relative file path inside the workspace (format: '<path>\\n<content>').",
-        move |args| {
-            let (path, content) = args
-                .split_once('\n')
-                .ok_or_else(|| "expected '<path>\\n<content>'".to_string())?;
-            ws_write.write_file(path, content)
-        },
-    ));
+    tools.register(
+        FnTool::sensitive(
+            "write_file",
+            "Writes text content to a relative file path inside the workspace.",
+            move |args| {
+                let (path, content) = extract_write_args(args)?;
+                ws_write.write_file(&path, &content)
+            },
+        )
+        .with_parameters(
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative file path inside workspace"},"content":{"type":"string","description":"Text content to write"}},"required":["path","content"]}"#,
+        ),
+    );
 }

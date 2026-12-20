@@ -1118,3 +1118,21 @@ button {
   color: var(--p-5);
   border-color: var(--p-3);
 }
+
+.model-pill {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--px-font);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  background: var(--p-lilac);
+  color: var(--p-5);
+  border: 1.5px solid var(--p-3);
+  cursor: pointer;
+}
+
+.model-pill:hover {
+  background: var(--p-4);
+  color: var(--btn-primary-fg);
+}

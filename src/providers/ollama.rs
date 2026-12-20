@@ -1,0 +1,215 @@
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::model::Model;
+use crate::types::{Message, ModelOutput, Role, ToolCall, ToolSpec};
+
+/// Local Ollama provider using `/api/chat` and `/api/tags`.
+pub struct OllamaModel {
+    host: String,
+    model: String,
+    next_call_id: usize,
+    http: ureq::Agent,
+}
+
+impl OllamaModel {
+    pub fn new(host: impl Into<String>, model: impl Into<String>) -> Self {
+        let host = host.into().trim_end_matches('/').to_string();
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(180)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            host,
+            model: model.into(),
+            next_call_id: 1,
+            http: config.into(),
+        }
+    }
+}
+
+impl Model for OllamaModel {
+    fn generate(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Result<ModelOutput, String> {
+        let url = format!("{}/api/chat", self.host);
+        let payload = build_ollama_request(&self.model, messages, tools);
+        let body = serde_json::to_string(&payload)
+            .map_err(|e| format!("failed to encode ollama request: {e}"))?;
+
+        let mut resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(&body)
+            .map_err(|e| format!("ollama request failed ({}): {e}", self.host))?;
+
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("ollama failed reading response: {e}"))?;
+
+        if status >= 400 {
+            let preview: String = text.chars().take(200).collect();
+            return Err(format!("ollama HTTP {status}: {preview}"));
+        }
+
+        parse_ollama_response(&text, &mut self.next_call_id)
+    }
+}
+
+/// Queries `GET {host}/api/tags` with a short timeout to discover installed local models.
+pub fn list_installed_models(host: &str) -> Result<Vec<String>, String> {
+    let url = format!("{}/api/tags", host.trim_end_matches('/'));
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(600)))
+        .http_status_as_error(false)
+        .build();
+    let http: ureq::Agent = config.into();
+
+    let mut resp = http
+        .get(&url)
+        .call()
+        .map_err(|e| format!("ollama tags failed: {e}"))?;
+    if resp.status().as_u16() >= 400 {
+        return Err(format!("ollama tags HTTP {}", resp.status().as_u16()));
+    }
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("ollama tags read error: {e}"))?;
+    let val: Value =
+        serde_json::from_str(&body).map_err(|e| format!("invalid ollama tags JSON: {e}"))?;
+
+    let mut models = Vec::new();
+    if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(Value::as_str) {
+                models.push(name.to_string());
+            }
+        }
+    }
+    Ok(models)
+}
+
+pub fn build_ollama_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> Value {
+    let encoded_msgs: Vec<Value> = messages
+        .iter()
+        .map(|msg| match msg.role {
+            Role::System => json!({ "role": "system", "content": msg.content }),
+            Role::User => json!({ "role": "user", "content": msg.content }),
+            Role::Assistant => {
+                if msg.tool_calls.is_empty() {
+                    json!({ "role": "assistant", "content": msg.content })
+                } else {
+                    let calls: Vec<Value> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|c| {
+                            let args_val: Value = serde_json::from_str(&c.args)
+                                .unwrap_or_else(|_| json!({ "input": c.args }));
+                            json!({
+                                "function": {
+                                    "name": c.name,
+                                    "arguments": args_val
+                                }
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "role": "assistant",
+                        "content": msg.content,
+                        "tool_calls": calls
+                    })
+                }
+            }
+            Role::Tool => json!({
+                "role": "tool",
+                "tool_name": msg.tool_name.clone().unwrap_or_default(),
+                "content": msg.content
+            }),
+        })
+        .collect();
+
+    let mut req = json!({
+        "model": model,
+        "stream": false,
+        "think": false,
+        "messages": encoded_msgs
+    });
+
+    if !tools.is_empty() {
+        let encoded_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                let params: Value = serde_json::from_str(&t.parameters)
+                    .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": params
+                    }
+                })
+            })
+            .collect();
+        req["tools"] = Value::Array(encoded_tools);
+    }
+
+    req
+}
+
+pub fn parse_ollama_response(raw: &str, next_call_id: &mut usize) -> Result<ModelOutput, String> {
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid JSON from ollama: {e}"))?;
+
+    if let Some(err) = val.get("error").and_then(Value::as_str) {
+        return Err(format!("ollama error: {err}"));
+    }
+
+    let message = val
+        .get("message")
+        .ok_or_else(|| "missing message field in ollama response".to_string())?;
+
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let func = call
+                .get("function")
+                .ok_or_else(|| "missing function in ollama tool_call".to_string())?;
+            let name = func
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing function.name in ollama tool_call".to_string())?
+                .to_string();
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let seq = *next_call_id;
+                    *next_call_id += 1;
+                    format!("ollama_call_{seq}")
+                });
+            let args = match func.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => serde_json::to_string(other).unwrap_or_default(),
+                None => "{}".to_string(),
+            };
+            tool_calls.push(ToolCall { id, name, args });
+        }
+    }
+
+    Ok(ModelOutput { text, tool_calls })
+}

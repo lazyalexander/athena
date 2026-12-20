@@ -1,0 +1,133 @@
+use std::sync::Arc;
+
+use athena::providers::ollama::{build_ollama_request, parse_ollama_response};
+use athena::providers::openai_compat::{build_openai_request, parse_openai_response};
+use athena::{
+    Message, Model, ProviderRegistry, SwitchableModel, ToolCall, ToolResult, ToolRisk, ToolSpec,
+};
+
+fn sample_tools() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "read_file".into(),
+        description: "Reads a file".into(),
+        risk: ToolRisk::ReadOnly,
+        parameters:
+            r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#
+                .into(),
+    }]
+}
+
+#[test]
+fn openai_compat_round_trips_messages_and_tool_calls() {
+    let msgs = vec![
+        Message::system("sys"),
+        Message::user("read Cargo.toml"),
+        Message::assistant(
+            "",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                args: r#"{"path":"Cargo.toml"}"#.into(),
+            }],
+        ),
+        Message::tool_result(&ToolResult {
+            call_id: "call_1".into(),
+            name: "read_file".into(),
+            output: "[package]".into(),
+            is_error: false,
+        }),
+    ];
+
+    let req = build_openai_request("deepseek-chat", &msgs, &sample_tools());
+    assert_eq!(req["model"], "deepseek-chat");
+    assert_eq!(req["messages"][2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(req["messages"][3]["role"], "tool");
+    assert_eq!(req["tools"][0]["function"]["name"], "read_file");
+
+    let raw_resp = r#"{
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_abc",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{\"path\":\"Cargo.toml\"}"
+                    }
+                }]
+            }
+        }]
+    }"#;
+    let parsed = parse_openai_response(raw_resp).unwrap();
+    assert_eq!(parsed.text, "");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].id, "call_abc");
+    assert_eq!(parsed.tool_calls[0].name, "read_file");
+    assert_eq!(parsed.tool_calls[0].args, r#"{"path":"Cargo.toml"}"#);
+}
+
+#[test]
+fn ollama_round_trips_tool_calls_with_object_arguments() {
+    let msgs = vec![Message::user("read Cargo.toml")];
+    let req = build_ollama_request("qwen3:8b", &msgs, &sample_tools());
+    assert_eq!(req["model"], "qwen3:8b");
+    assert_eq!(req["stream"], false);
+    assert_eq!(req["think"], false);
+
+    let raw_resp = r#"{
+        "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "function": {
+                    "name": "read_file",
+                    "arguments": { "path": "Cargo.toml" }
+                }
+            }]
+        }
+    }"#;
+    let mut seq = 1usize;
+    let parsed = parse_ollama_response(raw_resp, &mut seq).unwrap();
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].id, "ollama_call_1");
+    assert_eq!(parsed.tool_calls[0].name, "read_file");
+    assert!(parsed.tool_calls[0].args.contains("Cargo.toml"));
+}
+
+#[test]
+fn registry_validates_missing_keys_and_switches_models() {
+    let registry = Arc::new(ProviderRegistry {
+        ollama_host: "http://127.0.0.1:1".into(),
+        ollama_default_model: None,
+        openai_base_url: "https://api.openai.com/v1".into(),
+        openai_api_key: None,
+        openai_default_model: "gpt-4o-mini".into(),
+        deepseek_base_url: "https://api.deepseek.com/v1".into(),
+        deepseek_api_key: None,
+        deepseek_default_model: "deepseek-chat".into(),
+        preferred_provider: Some("demo".into()),
+        preferred_model: None,
+    });
+
+    let mut model = SwitchableModel::from_registry(Arc::clone(&registry));
+    assert_eq!(
+        model.model_label(),
+        Some(("demo".to_string(), "demo".to_string()))
+    );
+
+    let err_openai = model.switch_model("openai", None).unwrap_err();
+    assert!(err_openai.contains("OPENAI_API_KEY"));
+
+    let err_ds = model.switch_model("deepseek", None).unwrap_err();
+    assert!(err_ds.contains("DEEPSEEK_API_KEY"));
+
+    let (p, m) = model.switch_model("ollama", Some("qwen3:1.7b")).unwrap();
+    assert_eq!(p, "ollama");
+    assert_eq!(m, "qwen3:1.7b");
+    assert_eq!(
+        model.model_label(),
+        Some(("ollama".to_string(), "qwen3:1.7b".to_string()))
+    );
+}

@@ -35,6 +35,8 @@ pub struct SessionInfo {
     pub locked_by: Option<String>,
     pub observer_count: usize,
     pub permission_mode: PermissionMode,
+    pub provider: String,
+    pub model: String,
     pub tools: Vec<ToolSpec>,
 }
 
@@ -254,6 +256,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         let agent = (self.factory)(&ws);
         let tools = agent.tool_specs();
         let permission_mode = agent.permission_mode();
+        let (provider, model) = agent.model_label();
         let pending_approvals = new_pending_approvals();
         let agent_session = AgentSession::with_approvals(
             session_id.clone(),
@@ -287,6 +290,8 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             locked_by: None,
             observer_count: 0,
             permission_mode,
+            provider,
+            model,
             tools,
         };
 
@@ -503,6 +508,13 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
         tx.send(decision)
             .map_err(|_| SessionError::ChannelClosed(session_id.to_string()))
+    }
+
+    pub fn sync_model_info(&mut self, session_id: &str, provider: String, model: String) {
+        if let Some(entry) = self.sessions.get_mut(session_id) {
+            entry.info.provider = provider;
+            entry.info.model = model;
+        }
     }
 
     pub fn snapshot(&self) -> StateSnapshot {

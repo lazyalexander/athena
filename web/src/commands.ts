@@ -18,6 +18,13 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: false,
   },
   {
+    name: "model",
+    usage: "/model [ollama|openai|deepseek|demo] [model]",
+    description: "Show or switch active LLM provider/model (alias: /m)",
+    takesArgs: true,
+    needsLock: true,
+  },
+  {
     name: "perm",
     usage: "/perm [never|necessary|always]",
     description: "Show or set tool approval policy",
@@ -101,6 +108,7 @@ const COMMAND_ALIASES: Record<string, string> = {
   s: "session",
   ws: "open",
   p: "perm",
+  m: "model",
 };
 
 export function parseSlashCommand(raw: string): ParsedSlashCommand | null {

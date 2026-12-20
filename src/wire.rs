@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
 use crate::protocol::Event;
+use crate::providers::ProviderDescriptor;
 use crate::session::{SessionInfo, StateSnapshot, WorkspaceSnapshot};
 use crate::types::{Message, Role, StopReason, ToolCall, ToolResult, ToolSpec};
 
@@ -9,6 +10,7 @@ pub fn event_type(event: &Event) -> &'static str {
     match event {
         Event::SessionReady { .. } => "session_ready",
         Event::PermissionModeChanged { .. } => "permission_mode_changed",
+        Event::ModelChanged { .. } => "model_changed",
         Event::TurnStarted { .. } => "turn_started",
         Event::StepStarted { .. } => "step_started",
         Event::ModelOutput { .. } => "model_output",
@@ -95,11 +97,17 @@ pub fn event_to_json(event: &Event) -> String {
             session_id,
             tools,
             permission_mode,
+            provider,
+            model,
         } => {
             out.push(',');
             push_kv_str(&mut out, "session_id", session_id);
             out.push(',');
             push_kv_str(&mut out, "permission_mode", permission_mode.as_str());
+            out.push(',');
+            push_kv_str(&mut out, "provider", provider);
+            out.push(',');
+            push_kv_str(&mut out, "model", model);
             out.push(',');
             push_key(&mut out, "tools");
             push_array(&mut out, tools, push_tool_spec);
@@ -109,6 +117,18 @@ pub fn event_to_json(event: &Event) -> String {
             push_kv_str(&mut out, "op_id", op_id);
             out.push(',');
             push_kv_str(&mut out, "mode", mode.as_str());
+        }
+        Event::ModelChanged {
+            op_id,
+            provider,
+            model,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_str(&mut out, "provider", provider);
+            out.push(',');
+            push_kv_str(&mut out, "model", model);
         }
         Event::TurnStarted { op_id } => {
             out.push(',');
@@ -273,6 +293,10 @@ fn push_session_info(out: &mut String, info: &SessionInfo) {
     out.push(',');
     push_kv_str(out, "permission_mode", info.permission_mode.as_str());
     out.push(',');
+    push_kv_str(out, "provider", &info.provider);
+    out.push(',');
+    push_kv_str(out, "model", &info.model);
+    out.push(',');
     push_key(out, "tools");
     push_array(out, &info.tools, push_tool_spec);
     out.push('}');
@@ -345,7 +369,10 @@ fn push_message(out: &mut String, msg: &Message) {
     out.push('}');
 }
 
-fn push_array<T>(out: &mut String, items: &[T], push_item: fn(&mut String, &T)) {
+fn push_array<T, F>(out: &mut String, items: &[T], mut push_item: F)
+where
+    F: FnMut(&mut String, &T),
+{
     out.push('[');
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
@@ -392,4 +419,29 @@ fn push_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+pub fn providers_to_json(providers: &[ProviderDescriptor]) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"providers\":");
+    push_array(&mut out, providers, push_provider_descriptor);
+    out.push('}');
+    out
+}
+
+fn push_provider_descriptor(out: &mut String, desc: &ProviderDescriptor) {
+    out.push('{');
+    push_kv_str(out, "id", &desc.id);
+    out.push(',');
+    push_kv_str(out, "name", &desc.name);
+    out.push(',');
+    push_kv_str(out, "protocol", &desc.protocol);
+    out.push(',');
+    push_kv_str(out, "default_model", &desc.default_model);
+    out.push(',');
+    push_kv_bool(out, "configured", desc.configured);
+    out.push(',');
+    push_key(out, "models");
+    push_array(out, &desc.models, |o, m| push_json_str(o, m));
+    out.push('}');
 }

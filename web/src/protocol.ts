@@ -8,6 +8,15 @@ export interface ToolSpec {
   risk: ToolRisk;
 }
 
+export interface ProviderDescriptor {
+  id: string;
+  name: string;
+  protocol: string;
+  default_model: string;
+  configured: boolean;
+  models: string[];
+}
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -43,6 +52,8 @@ export interface SessionInfo {
   locked_by: string | null;
   observer_count: number;
   permission_mode: PermissionMode;
+  provider: string;
+  model: string;
   tools: ToolSpec[];
 }
 
@@ -59,9 +70,12 @@ export type ProtocolEvent =
       type: "session_ready";
       session_id: string;
       permission_mode: PermissionMode;
+      provider: string;
+      model: string;
       tools: ToolSpec[];
     }
   | { type: "permission_mode_changed"; op_id: string; mode: PermissionMode }
+  | { type: "model_changed"; op_id: string; provider: string; model: string }
   | { type: "session_locked"; session_id: string; locked_by: string }
   | StateSnapshot
   | { type: "turn_started"; op_id: string }
@@ -110,6 +124,7 @@ export type ProtocolEvent =
 const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "session_ready",
   "permission_mode_changed",
+  "model_changed",
   "session_locked",
   "state_snapshot",
   "turn_started",
@@ -329,6 +344,37 @@ export async function resetSession(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as OpResponse;
+}
+
+export async function fetchProviders(): Promise<ProviderDescriptor[]> {
+  const res = await fetch("/providers");
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = (await res.json()) as { providers: ProviderDescriptor[] };
+  return data.providers;
+}
+
+export async function switchModel(
+  sessionId: string,
+  clientId: string,
+  provider: string,
+  model?: string
+): Promise<OpResponse> {
+  const res = await fetch("/model", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      provider,
+      model: model ?? "",
+    }),
   });
   if (!res.ok) {
     await parseErrorOrThrow(res);

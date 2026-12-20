@@ -24,7 +24,9 @@ import {
   type ToolSpec,
   type WorkspaceSnapshot,
   createSession,
+  fetchProviders,
   fetchState,
+  switchModel,
   openWorkspace,
   releaseSession,
   requestHistory,
@@ -78,6 +80,7 @@ const workspacePathEl = requireEl<HTMLElement>("workspace-path");
 const sessionMeta = requireEl<HTMLElement>("session-meta");
 const threadMeta = requireEl<HTMLElement>("thread-meta");
 const presencePill = requireEl<HTMLElement>("presence-pill");
+const modelPill = requireEl<HTMLButtonElement>("model-pill");
 const toolsBar = requireEl<HTMLElement>("tools-bar");
 const permButtons = Array.from(
   document.querySelectorAll<HTMLButtonElement>("[data-perm]")
@@ -114,6 +117,8 @@ let activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "ses
 let activeSource: EventSource | null = null;
 let lockedByOther: string | null = null;
 let currentPermissionMode: PermissionMode = "when_necessary";
+let currentProvider = "demo";
+let currentModel = "demo";
 let activeTurnCount = 0;
 
 let slashMatches: SlashCommandDef[] = [];
@@ -222,6 +227,9 @@ function renderSidebar(): void {
   if (activeSession) {
     activeWorkspaceId = activeSession.workspace_id;
     currentPermissionMode = activeSession.permission_mode;
+    currentProvider = activeSession.provider;
+    currentModel = activeSession.model;
+    modelPill.textContent = `${currentProvider}:${currentModel}`;
     sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
     threadMeta.replaceChildren(
       createPixelIcon("thread", 12),
@@ -674,6 +682,31 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
       }
       return true;
     }
+    case "model": {
+      if (!parsed.args) {
+        const list = await fetchProviders();
+        const lines = list
+          .map((p) => {
+            const flag = p.configured ? "ready" : "missing key";
+            const models = p.models.length > 0 ? p.models.join(", ") : p.default_model;
+            return `- ${p.id} (${p.name}) [${flag}]: ${models}`;
+          })
+          .join("\n");
+        appendNoticeCard(
+          `MODEL (${currentProvider}:${currentModel})`,
+          `${lines}\n\nSwitch: /model <provider> [model_name]`
+        );
+        return true;
+      }
+      const parts = parsed.args.split(/\s+/);
+      const provider = parts[0];
+      const model = parts[1];
+      if (!provider) {
+        return true;
+      }
+      await switchModel(activeSessionId, clientId, provider, model);
+      return true;
+    }
     case "perm": {
       if (!parsed.args) {
         appendNoticeCard(
@@ -754,6 +787,9 @@ function handleEvent(event: ProtocolEvent): void {
     case "session_ready": {
       lockedByOther = null;
       currentPermissionMode = event.permission_mode;
+      currentProvider = event.provider;
+      currentModel = event.model;
+      modelPill.textContent = `${currentProvider}:${currentModel}`;
       updateLockUi();
       setConnected(true);
       renderTools(event.tools);
@@ -763,6 +799,13 @@ function handleEvent(event: ProtocolEvent): void {
     case "permission_mode_changed": {
       currentPermissionMode = event.mode;
       renderPermissionButtons();
+      break;
+    }
+    case "model_changed": {
+      currentProvider = event.provider;
+      currentModel = event.model;
+      modelPill.textContent = `${currentProvider}:${currentModel}`;
+      appendNoticeCard("MODEL SWITCHED", `Active model: ${currentProvider}:${currentModel}`);
       break;
     }
     case "session_locked": {
@@ -1020,6 +1063,10 @@ inputEl.addEventListener("keydown", (e) => {
     e.preventDefault();
     void submitPromptText(inputEl.value);
   }
+});
+
+modelPill.addEventListener("click", () => {
+  void submitPromptText("/model");
 });
 
 resetBtn.addEventListener("click", () => {

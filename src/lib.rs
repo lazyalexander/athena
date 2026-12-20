@@ -2,6 +2,7 @@ pub mod agent;
 pub mod agent_loop;
 pub mod model;
 pub mod protocol;
+pub mod providers;
 pub mod session;
 pub mod tool;
 pub mod types;
@@ -16,6 +17,10 @@ pub use protocol::{
     AgentSession, ErrorCode, Event, EventSink, Op, PendingApprovals, SessionStatus,
     deny_all_pending, new_pending_approvals, run_channel_session,
 };
+pub use providers::{
+    DemoModel, OllamaModel, OpenAICompatModel, ProviderDescriptor, ProviderRegistry,
+    SwitchableModel,
+};
 pub use session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
 };
@@ -25,4 +30,4 @@ pub use types::{
     Role, StopReason, ToolCall, ToolResult, ToolRisk, ToolSpec, TurnOutcome, needs_approval,
 };
 pub use web::{WebServer, WebShutdownHandle};
-pub use workspace::{Workspace, register_workspace_tools};
+pub use workspace::{Workspace, extract_string_arg, register_workspace_tools};

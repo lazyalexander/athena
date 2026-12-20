@@ -2,12 +2,18 @@ use std::collections::BTreeMap;
 
 use crate::types::{ToolCall, ToolResult, ToolRisk, ToolSpec};
 
+pub const DEFAULT_TOOL_PARAMETERS: &str =
+    r#"{"type":"object","properties":{"input":{"type":"string","description":"Tool input"}}}"#;
+
 /// Minimal synchronous tool contract.
 pub trait Tool: Send {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+    fn parameters(&self) -> &str {
+        DEFAULT_TOOL_PARAMETERS
     }
     fn execute(&self, args: &str) -> Result<String, String>;
 }
@@ -20,6 +26,7 @@ where
     name: String,
     description: String,
     risk: ToolRisk,
+    parameters: String,
     handler: F,
 }
 
@@ -32,6 +39,7 @@ where
             name: name.into(),
             description: description.into(),
             risk: ToolRisk::ReadOnly,
+            parameters: DEFAULT_TOOL_PARAMETERS.to_string(),
             handler,
         }
     }
@@ -41,8 +49,14 @@ where
             name: name.into(),
             description: description.into(),
             risk: ToolRisk::Sensitive,
+            parameters: DEFAULT_TOOL_PARAMETERS.to_string(),
             handler,
         }
+    }
+
+    pub fn with_parameters(mut self, schema_json: impl Into<String>) -> Self {
+        self.parameters = schema_json.into();
+        self
     }
 }
 
@@ -60,6 +74,10 @@ where
 
     fn risk(&self) -> ToolRisk {
         self.risk
+    }
+
+    fn parameters(&self) -> &str {
+        &self.parameters
     }
 
     fn execute(&self, args: &str) -> Result<String, String> {
@@ -89,6 +107,7 @@ impl ToolRegistry {
                 name: tool.name().to_string(),
                 description: tool.description().to_string(),
                 risk: tool.risk(),
+                parameters: tool.parameters().to_string(),
             })
             .collect()
     }

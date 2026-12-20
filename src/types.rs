@@ -165,6 +165,7 @@ pub struct ToolSpec {
     pub name: String,
     pub description: String,
     pub risk: ToolRisk,
+    pub parameters: String,
 }
 
 /// Normalized response returned from a single model call.

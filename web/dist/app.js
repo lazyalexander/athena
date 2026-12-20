@@ -8,6 +8,13 @@ var SLASH_COMMANDS = [
     needsLock: false
   },
   {
+    name: "model",
+    usage: "/model [ollama|openai|deepseek|demo] [model]",
+    description: "Show or switch active LLM provider/model (alias: /m)",
+    takesArgs: true,
+    needsLock: true
+  },
+  {
     name: "perm",
     usage: "/perm [never|necessary|always]",
     description: "Show or set tool approval policy",
@@ -83,7 +90,8 @@ var COMMAND_ALIASES = {
   "?": "help",
   s: "session",
   ws: "open",
-  p: "perm"
+  p: "perm",
+  m: "model"
 };
 function parseSlashCommand(raw) {
   const trimmed = raw.trim();
@@ -579,6 +587,7 @@ function iconForTool(toolName) {
 var EVENT_TYPES = [
   "session_ready",
   "permission_mode_changed",
+  "model_changed",
   "session_locked",
   "state_snapshot",
   "turn_started",
@@ -741,6 +750,30 @@ async function resetSession(sessionId, clientId) {
   }
   return await res.json();
 }
+async function fetchProviders() {
+  const res = await fetch("/providers");
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = await res.json();
+  return data.providers;
+}
+async function switchModel(sessionId, clientId, provider, model) {
+  const res = await fetch("/model", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      provider,
+      model: model ?? ""
+    })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return await res.json();
+}
 
 // ../../Desktop/athena/web/src/app.ts
 var CLIENT_STORAGE_KEY = "athena_tab_client_id";
@@ -765,6 +798,7 @@ var workspacePathEl = requireEl("workspace-path");
 var sessionMeta = requireEl("session-meta");
 var threadMeta = requireEl("thread-meta");
 var presencePill = requireEl("presence-pill");
+var modelPill = requireEl("model-pill");
 var toolsBar = requireEl("tools-bar");
 var permButtons = Array.from(document.querySelectorAll("[data-perm]"));
 var workspaceListEl = requireEl("workspace-list");
@@ -794,6 +828,8 @@ var activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "ses
 var activeSource = null;
 var lockedByOther = null;
 var currentPermissionMode = "when_necessary";
+var currentProvider = "demo";
+var currentModel = "demo";
 var activeTurnCount = 0;
 var slashMatches = [];
 var slashSelectedIdx = 0;
@@ -889,6 +925,9 @@ function renderSidebar() {
   if (activeSession) {
     activeWorkspaceId = activeSession.workspace_id;
     currentPermissionMode = activeSession.permission_mode;
+    currentProvider = activeSession.provider;
+    currentModel = activeSession.model;
+    modelPill.textContent = `${currentProvider}:${currentModel}`;
     sessionMeta.textContent = `${activeSession.title} [${activeSession.id}]`;
     threadMeta.replaceChildren(createPixelIcon("thread", 12), document.createTextNode(activeSession.thread_name));
     const activeOps = activeSession.locked_by ? 1 : 0;
@@ -1241,6 +1280,29 @@ Try /new or /session <id>.`, true);
       }
       return true;
     }
+    case "model": {
+      if (!parsed.args) {
+        const list = await fetchProviders();
+        const lines = list.map((p) => {
+          const flag = p.configured ? "ready" : "missing key";
+          const models = p.models.length > 0 ? p.models.join(", ") : p.default_model;
+          return `- ${p.id} (${p.name}) [${flag}]: ${models}`;
+        }).join(`
+`);
+        appendNoticeCard(`MODEL (${currentProvider}:${currentModel})`, `${lines}
+
+Switch: /model <provider> [model_name]`);
+        return true;
+      }
+      const parts = parsed.args.split(/\s+/);
+      const provider = parts[0];
+      const model = parts[1];
+      if (!provider) {
+        return true;
+      }
+      await switchModel(activeSessionId, clientId, provider, model);
+      return true;
+    }
     case "perm": {
       if (!parsed.args) {
         appendNoticeCard("PERMISSION MODE", `Current: ${currentPermissionMode}
@@ -1297,6 +1359,9 @@ function handleEvent(event) {
     case "session_ready": {
       lockedByOther = null;
       currentPermissionMode = event.permission_mode;
+      currentProvider = event.provider;
+      currentModel = event.model;
+      modelPill.textContent = `${currentProvider}:${currentModel}`;
       updateLockUi();
       setConnected(true);
       renderTools(event.tools);
@@ -1306,6 +1371,13 @@ function handleEvent(event) {
     case "permission_mode_changed": {
       currentPermissionMode = event.mode;
       renderPermissionButtons();
+      break;
+    }
+    case "model_changed": {
+      currentProvider = event.provider;
+      currentModel = event.model;
+      modelPill.textContent = `${currentProvider}:${currentModel}`;
+      appendNoticeCard("MODEL SWITCHED", `Active model: ${currentProvider}:${currentModel}`);
       break;
     }
     case "session_locked": {
@@ -1522,6 +1594,9 @@ inputEl.addEventListener("keydown", (e) => {
     e.preventDefault();
     submitPromptText(inputEl.value);
   }
+});
+modelPill.addEventListener("click", () => {
+  submitPromptText("/model");
 });
 resetBtn.addEventListener("click", () => {
   resetSession(activeSessionId, clientId).catch((err) => {
