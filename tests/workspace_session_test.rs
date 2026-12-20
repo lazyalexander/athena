@@ -200,3 +200,103 @@ fn stale_conn_disconnect_does_not_drop_newer_lock_and_observers_deduplicate() {
     drop(mgr);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn force_takeover_demotes_previous_holder_to_observer_and_denies_pending_approvals() {
+    let dir = temp_dir("athena_takeover");
+    fs::write(dir.join("hello.txt"), "inside ws").unwrap();
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let factory = Box::new(|ws: &Workspace| {
+        let mut tools = ToolRegistry::new();
+        register_workspace_tools(&mut tools, ws.clone());
+        Agent::new(ThreadRecordingModel, tools, AgentConfig::default())
+    });
+
+    let mut mgr = SessionManager::new(factory, ev_tx);
+    let ws = mgr.open_workspace(&dir).unwrap();
+    let s1 = mgr.create_session(&ws.id, Some("Takeover".into())).unwrap();
+    let _ = ev_rx.recv().unwrap(); // SessionReady
+
+    // Tab A holds writer lock with conn_id=1; Tab B connects as observer with conn_id=2.
+    mgr.acquire_lock_with_conn(&s1.id, "tab-a", 1).unwrap();
+    assert!(mgr.acquire_lock_with_conn(&s1.id, "tab-b", 2).is_err());
+    assert_eq!(mgr.session_info(&s1.id).unwrap().observer_count, 1);
+
+    // Tab A triggers an approval wait under PermissionMode::Always.
+    mgr.dispatch(
+        &s1.id,
+        "tab-a",
+        Op::SetPermissionMode {
+            id: "perm1".into(),
+            mode: athena::PermissionMode::Always,
+        },
+    )
+    .unwrap();
+    mgr.dispatch(
+        &s1.id,
+        "tab-a",
+        Op::Prompt {
+            id: "op_wait".into(),
+            input: "read".into(),
+        },
+    )
+    .unwrap();
+
+    loop {
+        let (_, ev) = ev_rx.recv().unwrap();
+        if matches!(ev, athena::Event::ApprovalRequired { .. }) {
+            break;
+        }
+    }
+
+    // Tab B takes over: pending approval is denied so turn completes cleanly,
+    // Tab B's conn_id=2 is promoted to writer, and Tab A's conn_id=1 becomes observer.
+    let (prev, info) = mgr.force_takeover(&s1.id, "tab-b", None).unwrap();
+    assert_eq!(prev.as_deref(), Some("tab-a"));
+    assert_eq!(info.locked_by.as_deref(), Some("tab-b"));
+    assert_eq!(info.observer_count, 1);
+
+    let mut resolved_denied = false;
+    let mut completed = false;
+    while let Ok((_, ev)) = ev_rx.recv() {
+        match ev {
+            athena::Event::ApprovalResolved { decision, .. } => {
+                resolved_denied = decision == athena::ApprovalDecision::Deny;
+            }
+            athena::Event::TurnCompleted { .. } => {
+                completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(resolved_denied);
+    assert!(completed);
+
+    // Tab A cannot dispatch ops anymore.
+    assert!(
+        mgr.dispatch(
+            &s1.id,
+            "tab-a",
+            Op::Prompt {
+                id: "op_denied".into(),
+                input: "tid".into(),
+            },
+        )
+        .is_err()
+    );
+
+    // Closing Tab A's conn_id=1 drops observer cleanly without touching Tab B's writer lock.
+    assert!(mgr.release_if_conn(&s1.id, "tab-a", 1));
+    let info_after = mgr.session_info(&s1.id).unwrap();
+    assert_eq!(info_after.locked_by.as_deref(), Some("tab-b"));
+    assert_eq!(info_after.observer_count, 0);
+
+    // Closing Tab B's promoted conn_id=2 releases the writer lock.
+    assert!(mgr.release_if_conn(&s1.id, "tab-b", 2));
+    assert_eq!(mgr.session_info(&s1.id).unwrap().locked_by, None);
+
+    drop(mgr);
+    let _ = fs::remove_dir_all(&dir);
+}

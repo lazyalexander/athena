@@ -390,6 +390,57 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         Ok(entry.info.clone())
     }
 
+    /// Transfers exclusive control of `session_id` to `new_client_id`, demoting any
+    /// previous in-process lock holder to an observer and denying pending approvals.
+    pub fn force_takeover(
+        &mut self,
+        session_id: &str,
+        new_client_id: &str,
+        new_conn_id: Option<u64>,
+    ) -> Result<(Option<String>, SessionInfo), SessionError> {
+        let entry = self
+            .sessions
+            .get_mut(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+
+        let prev_holder = entry.info.locked_by.clone();
+        if prev_holder.as_deref() == Some(new_client_id) {
+            if let Some(cid) = new_conn_id {
+                entry.writer_conn_id = Some(cid);
+            }
+            entry.observer_conns.remove(new_client_id);
+            entry.info.observer_count = entry.observer_conns.len();
+            return Ok((None, entry.info.clone()));
+        }
+
+        deny_all_pending(&entry.pending_approvals);
+
+        if let Some(old_client) = &prev_holder
+            && let Some(old_conn) = entry.writer_conn_id.take()
+        {
+            entry.observer_conns.insert(old_client.clone(), old_conn);
+        }
+
+        entry.file_lock.take();
+        match SessionFileLock::acquire(&entry.workspace_root, session_id, new_client_id) {
+            Ok(lock) => entry.file_lock = Some(lock),
+            Err(holder) => {
+                return Err(SessionError::Locked {
+                    session_id: session_id.to_string(),
+                    locked_by: holder,
+                });
+            }
+        }
+
+        let preserved_conn = new_conn_id.or_else(|| entry.observer_conns.remove(new_client_id));
+        entry.observer_conns.remove(new_client_id);
+        entry.info.locked_by = Some(new_client_id.to_string());
+        entry.writer_conn_id = preserved_conn;
+        entry.info.observer_count = entry.observer_conns.len();
+
+        Ok((prev_holder, entry.info.clone()))
+    }
+
     /// Unconditionally releases the exclusive lock if `client_id` currently owns it.
     pub fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool {
         let Some(entry) = self.sessions.get_mut(session_id) else {

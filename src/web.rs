@@ -48,6 +48,12 @@ trait SessionBackend: Send {
     ) -> Result<SessionInfo, SessionError>;
     fn release_lock(&mut self, session_id: &str, client_id: &str) -> bool;
     fn release_if_conn(&mut self, session_id: &str, client_id: &str, conn_id: u64) -> bool;
+    fn force_takeover(
+        &mut self,
+        session_id: &str,
+        new_client_id: &str,
+        new_conn_id: Option<u64>,
+    ) -> Result<(Option<String>, SessionInfo), SessionError>;
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError>;
     fn resolve_approval(
         &mut self,
@@ -97,6 +103,15 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
 
     fn release_if_conn(&mut self, session_id: &str, client_id: &str, conn_id: u64) -> bool {
         SessionManager::release_if_conn(self, session_id, client_id, conn_id)
+    }
+
+    fn force_takeover(
+        &mut self,
+        session_id: &str,
+        new_client_id: &str,
+        new_conn_id: Option<u64>,
+    ) -> Result<(Option<String>, SessionInfo), SessionError> {
+        SessionManager::force_takeover(self, session_id, new_client_id, new_conn_id)
     }
 
     fn dispatch(&mut self, session_id: &str, client_id: &str, op: Op) -> Result<(), SessionError> {
@@ -622,6 +637,111 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 "200 OK",
                 &format!(r#"{{"ok":true,"released":{released}}}"#),
             )
+        }
+        ("POST", "/sessions/takeover") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| state.next_client_id());
+
+            let res = {
+                let Ok(mut mgr) = state.manager.lock() else {
+                    return write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"lock_poisoned"}"#,
+                    );
+                };
+                mgr.force_takeover(&session_id, &client_id, None)
+            };
+
+            match res {
+                Ok((prev_holder, info)) => {
+                    let ready = Event::SessionReady {
+                        session_id: info.id.clone(),
+                        tools: info.tools.clone(),
+                        permission_mode: info.permission_mode,
+                        provider: info.provider.clone(),
+                        model: info.model.clone(),
+                    };
+                    let ready_frame = format_sse(&ready);
+                    let locked_frame = format_raw_sse(
+                        "session_locked",
+                        &session_locked_json(&session_id, &client_id),
+                    );
+
+                    let dropped = {
+                        let mut dropped_conns = Vec::new();
+                        if let Ok(mut subs) = state.subscribers.lock() {
+                            subs.retain_mut(|sub| {
+                                if sub.session_id != session_id {
+                                    return true;
+                                }
+                                if sub.client_id == client_id {
+                                    sub.holds_lock = true;
+                                    let ok = sub.stream.write_all(ready_frame.as_bytes()).is_ok()
+                                        && sub.stream.flush().is_ok();
+                                    if !ok {
+                                        dropped_conns.push((
+                                            sub.session_id.clone(),
+                                            sub.client_id.clone(),
+                                            sub.conn_id,
+                                        ));
+                                    }
+                                    return ok;
+                                }
+                                if prev_holder.as_deref() == Some(sub.client_id.as_str())
+                                    || sub.holds_lock
+                                {
+                                    sub.holds_lock = false;
+                                    let ok = sub.stream.write_all(locked_frame.as_bytes()).is_ok()
+                                        && sub.stream.flush().is_ok();
+                                    if !ok {
+                                        dropped_conns.push((
+                                            sub.session_id.clone(),
+                                            sub.client_id.clone(),
+                                            sub.conn_id,
+                                        ));
+                                    }
+                                    return ok;
+                                }
+                                true
+                            });
+                        }
+                        dropped_conns
+                    };
+
+                    state.release_dropped(dropped);
+                    state.broadcast_state();
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &format!(r#"{{"ok":true,"session":{}}}"#, session_to_json(&info)),
+                    )
+                }
+                Err(SessionError::Locked {
+                    session_id,
+                    locked_by,
+                }) => write_json(
+                    &mut stream,
+                    "423 Locked",
+                    &format!(
+                        r#"{{"ok":false,"error":"session_locked","session_id":{},"locked_by":{}}}"#,
+                        json_escape(&session_id),
+                        json_escape(&locked_by)
+                    ),
+                ),
+                Err(err) => write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_escape(&err.to_string())
+                    ),
+                ),
+            }
         }
         ("POST", "/permissions") => {
             let body_str = String::from_utf8_lossy(&req.body);

@@ -46,6 +46,13 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: false,
   },
   {
+    name: "takeover",
+    usage: "/takeover",
+    description: "Take over control of the current locked session",
+    takesArgs: false,
+    needsLock: false,
+  },
+  {
     name: "open",
     usage: "/open <folder>",
     description: "Open a local folder as workspace (alias: /ws)",

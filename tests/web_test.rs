@@ -272,18 +272,40 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     let deny_done = read_sse_until(&mut reader1, "\"type\":\"turn_completed\"");
     assert!(deny_done.contains("permission denied by user"));
 
-    // 7. Tab 1 releases sess-1, Tab 2 can now attach.
+    // 7. Tab 2 explicitly takes over sess-1 from Tab 1.
+    let takeover_res = json_post(
+        addr,
+        "/sessions/takeover",
+        r#"{"session_id":"sess-1","client_id":"tab-2"}"#,
+    );
+    assert!(takeover_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(takeover_res.contains("\"locked_by\":\"tab-2\""));
+
+    let tab2_ready = read_sse_until(&mut reader2, "\"type\":\"session_ready\"");
+    assert!(tab2_ready.contains("event: session_ready"));
+    let tab1_locked = read_sse_until(&mut reader1, "\"type\":\"session_locked\"");
+    assert!(tab1_locked.contains("\"locked_by\":\"tab-2\""));
+
+    let locked_tab1_prompt = json_post(
+        addr,
+        "/prompt",
+        r#"{"session_id":"sess-1","client_id":"tab-1","input":"echo"}"#,
+    );
+    assert!(locked_tab1_prompt.starts_with("HTTP/1.1 423 Locked"));
+    assert!(locked_tab1_prompt.contains("\"locked_by\":\"tab-2\""));
+
+    // 8. Tab 2 releases sess-1, Tab 1 can now re-attach.
     let rel_res = json_post(
         addr,
         "/sessions/release",
-        r#"{"session_id":"sess-1","client_id":"tab-1"}"#,
+        r#"{"session_id":"sess-1","client_id":"tab-2"}"#,
     );
     assert!(rel_res.contains("\"released\":true"));
 
     let attach_s1 = json_post(
         addr,
         "/sessions/attach",
-        r#"{"session_id":"sess-1","client_id":"tab-2"}"#,
+        r#"{"session_id":"sess-1","client_id":"tab-1"}"#,
     );
     assert!(attach_s1.starts_with("HTTP/1.1 200 OK"));
 

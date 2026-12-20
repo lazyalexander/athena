@@ -266,6 +266,22 @@ export async function releaseSession(
   });
 }
 
+export async function takeoverSession(
+  sessionId: string,
+  clientId: string
+): Promise<SessionInfo> {
+  const res = await fetch("/sessions/takeover", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = (await res.json()) as { session: SessionInfo };
+  return data.session;
+}
+
 export async function setPermissionMode(
   sessionId: string,
   clientId: string,

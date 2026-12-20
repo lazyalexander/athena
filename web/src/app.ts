@@ -35,6 +35,7 @@ import {
   sendPrompt,
   setPermissionMode,
   subscribeSessionEvents,
+  takeoverSession,
 } from "./protocol.ts";
 
 interface TurnCard {
@@ -94,6 +95,7 @@ const newSessionBtn = requireEl<HTMLButtonElement>("new-session-btn");
 const lockBanner = requireEl<HTMLElement>("lock-banner");
 const lockReason = requireEl<HTMLElement>("lock-reason");
 const lockNewSessionBtn = requireEl<HTMLButtonElement>("lock-new-session-btn");
+const lockTakeoverBtn = requireEl<HTMLButtonElement>("lock-takeover-btn");
 const lockRetryBtn = requireEl<HTMLButtonElement>("lock-retry-btn");
 const timeline = requireEl<HTMLElement>("timeline");
 const emptyState = requireEl<HTMLElement>("empty-state");
@@ -664,6 +666,10 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
       await switchToSession(target.id);
       return true;
     }
+    case "takeover": {
+      await handleTakeover();
+      return true;
+    }
     case "open": {
       if (!parsed.args) {
         appendNoticeCard("OPEN WORKSPACE", "Usage: /open /path/to/folder", true);
@@ -918,6 +924,24 @@ function handleEvent(event: ProtocolEvent): void {
   }
 }
 
+async function handleTakeover(): Promise<void> {
+  lockTakeoverBtn.disabled = true;
+  try {
+    await takeoverSession(activeSessionId, clientId);
+    if (!activeSource) {
+      await switchToSession(activeSessionId);
+    }
+  } catch (err) {
+    appendNoticeCard(
+      "TAKEOVER FAILED",
+      err instanceof Error ? err.message : String(err),
+      true
+    );
+  } finally {
+    lockTakeoverBtn.disabled = false;
+  }
+}
+
 async function switchToSession(nextSessionId: string): Promise<void> {
   const prevSessionId = activeSessionId;
   if (activeSource) {
@@ -1099,6 +1123,10 @@ newSessionBtn.addEventListener("click", () => {
 
 lockNewSessionBtn.addEventListener("click", () => {
   void handleCreateNewSession();
+});
+
+lockTakeoverBtn.addEventListener("click", () => {
+  void handleTakeover();
 });
 
 lockRetryBtn.addEventListener("click", () => {

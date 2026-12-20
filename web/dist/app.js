@@ -36,6 +36,13 @@ var SLASH_COMMANDS = [
     needsLock: false
   },
   {
+    name: "takeover",
+    usage: "/takeover",
+    description: "Take over control of the current locked session",
+    takesArgs: false,
+    needsLock: false
+  },
+  {
     name: "open",
     usage: "/open <folder>",
     description: "Open a local folder as workspace (alias: /ws)",
@@ -689,6 +696,18 @@ async function releaseSession(sessionId, clientId) {
     keepalive: true
   });
 }
+async function takeoverSession(sessionId, clientId) {
+  const res = await fetch("/sessions/takeover", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  const data = await res.json();
+  return data.session;
+}
 async function setPermissionMode(sessionId, clientId, mode) {
   const res = await fetch("/permissions", {
     method: "POST",
@@ -810,6 +829,7 @@ var newSessionBtn = requireEl("new-session-btn");
 var lockBanner = requireEl("lock-banner");
 var lockReason = requireEl("lock-reason");
 var lockNewSessionBtn = requireEl("lock-new-session-btn");
+var lockTakeoverBtn = requireEl("lock-takeover-btn");
 var lockRetryBtn = requireEl("lock-retry-btn");
 var timeline = requireEl("timeline");
 var emptyState = requireEl("empty-state");
@@ -1266,6 +1286,10 @@ Try /new or /session <id>.`, true);
       await switchToSession(target.id);
       return true;
     }
+    case "takeover": {
+      await handleTakeover();
+      return true;
+    }
     case "open": {
       if (!parsed.args) {
         appendNoticeCard("OPEN WORKSPACE", "Usage: /open /path/to/folder", true);
@@ -1470,6 +1494,19 @@ function handleEvent(event) {
       break;
   }
 }
+async function handleTakeover() {
+  lockTakeoverBtn.disabled = true;
+  try {
+    await takeoverSession(activeSessionId, clientId);
+    if (!activeSource) {
+      await switchToSession(activeSessionId);
+    }
+  } catch (err) {
+    appendNoticeCard("TAKEOVER FAILED", err instanceof Error ? err.message : String(err), true);
+  } finally {
+    lockTakeoverBtn.disabled = false;
+  }
+}
 async function switchToSession(nextSessionId) {
   const prevSessionId = activeSessionId;
   if (activeSource) {
@@ -1625,6 +1662,9 @@ newSessionBtn.addEventListener("click", () => {
 });
 lockNewSessionBtn.addEventListener("click", () => {
   handleCreateNewSession();
+});
+lockTakeoverBtn.addEventListener("click", () => {
+  handleTakeover();
 });
 lockRetryBtn.addEventListener("click", () => {
   switchToSession(activeSessionId);
