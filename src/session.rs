@@ -357,12 +357,23 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             });
         }
 
+        // Stop the worker first and verify it is no longer draining before removing files on disk
+        // so an in-flight worker cannot race and recreate `.jsonl` / `.meta.json`.
+        self.thread_manager.remove_thread(session_id);
+        if self
+            .thread_manager
+            .wait_if_draining(session_id, Duration::from_millis(200))
+        {
+            return Err(SessionError::ChannelClosed(format!(
+                "session '{session_id}' worker is still shutting down; retry delete shortly"
+            )));
+        }
+
         let removed = self
             .sessions
             .remove(session_id)
             .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
         let ws_root = removed.workspace_root.clone();
-        self.thread_manager.remove_thread(session_id);
         drop(removed);
 
         let mut store = JsonlSessionStore::for_workspace(&ws_root);
@@ -589,7 +600,12 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             });
         }
 
-        if entry.file_lock.is_none() {
+        let had_file_lock = entry.file_lock.is_some();
+        let prev_locked_by = entry.info.locked_by.clone();
+        let prev_writer_conn = entry.writer_conn_id;
+        let prev_observer = entry.observer_conns.get(client_id).copied();
+
+        if !had_file_lock {
             match SessionFileLock::acquire(&entry.workspace_root, session_id, client_id) {
                 Ok(lock) => entry.file_lock = Some(lock),
                 Err(holder) => {
@@ -611,7 +627,22 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         }
         entry.observer_conns.remove(client_id);
         entry.info.observer_count = entry.observer_conns.len();
-        self.ensure_session_thread(session_id)?;
+
+        if let Err(err) = self.ensure_session_thread(session_id) {
+            // Roll back lock state so a spawn failure never leaks an exclusive lock.
+            if let Some(e) = self.sessions.get_mut(session_id) {
+                e.info.locked_by = prev_locked_by;
+                e.writer_conn_id = prev_writer_conn;
+                if let Some(obs_conn) = prev_observer {
+                    e.observer_conns.insert(client_id.to_string(), obs_conn);
+                }
+                e.info.observer_count = e.observer_conns.len();
+                if !had_file_lock {
+                    e.file_lock.take();
+                }
+            }
+            return Err(err);
+        }
         Ok(self.sessions.get(session_id).unwrap().info.clone())
     }
 
@@ -638,6 +669,21 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             return Ok((None, entry.info.clone()));
         }
 
+        // Acquire the on-disk lock BEFORE mutating in-memory lock/observer state (if this process
+        // already owns the file lock, keep it without dropping to avoid a cross-process race).
+        let had_file_lock = entry.file_lock.is_some();
+        if !had_file_lock {
+            match SessionFileLock::acquire(&entry.workspace_root, session_id, new_client_id) {
+                Ok(lock) => entry.file_lock = Some(lock),
+                Err(holder) => {
+                    return Err(SessionError::Locked {
+                        session_id: session_id.to_string(),
+                        locked_by: holder,
+                    });
+                }
+            }
+        }
+
         if let Some(pending) = self.thread_manager.pending_approvals(session_id) {
             deny_all_pending(&pending);
         }
@@ -648,24 +694,17 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             entry.observer_conns.insert(old_client.clone(), old_conn);
         }
 
-        entry.file_lock.take();
-        match SessionFileLock::acquire(&entry.workspace_root, session_id, new_client_id) {
-            Ok(lock) => entry.file_lock = Some(lock),
-            Err(holder) => {
-                return Err(SessionError::Locked {
-                    session_id: session_id.to_string(),
-                    locked_by: holder,
-                });
-            }
-        }
-
         let preserved_conn = new_conn_id.or_else(|| entry.observer_conns.remove(new_client_id));
         entry.observer_conns.remove(new_client_id);
         entry.info.locked_by = Some(new_client_id.to_string());
         entry.writer_conn_id = preserved_conn;
         entry.info.observer_count = entry.observer_conns.len();
 
-        Ok((prev_holder, entry.info.clone()))
+        let _ = self.ensure_session_thread(session_id);
+        Ok((
+            prev_holder,
+            self.sessions.get(session_id).unwrap().info.clone(),
+        ))
     }
 
     /// Unconditionally releases the exclusive lock if `client_id` currently owns it.

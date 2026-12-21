@@ -261,3 +261,57 @@ fn normalize_messages_closes_unanswered_tool_calls_and_drops_orphan_tools() {
     assert_eq!(normalized[2].tool_call_id.as_deref(), Some("dup"));
     assert_eq!(normalized[3].role, Role::User);
 }
+
+#[test]
+fn jsonl_partial_tail_is_truncated_so_subsequent_appends_never_corrupt() {
+    use std::io::Write;
+
+    let dir = temp_dir("athena_hist_trunc");
+    let store = JsonlSessionStore::new(&dir);
+    let mut hist = ConversationHistory::try_with_store("sess-t", "Sys", Box::new(store.clone()))
+        .expect("init empty");
+    hist.append_message(Message::user("first"), "p", "m")
+        .unwrap();
+    hist.append_message(Message::assistant("reply 1", vec![]), "p", "m")
+        .unwrap();
+
+    // Simulate abrupt crash leaving a partial trailing JSON line without newline.
+    let log_path = dir.join("sess-t.jsonl");
+    let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+    f.write_all(br#"{"seq":3,"kind":"message","truncated"#)
+        .unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    // Reload recovers the 2 valid entries AND truncates the partial tail on disk.
+    let mut recovered =
+        ConversationHistory::try_with_store("sess-t", "Sys", Box::new(store.clone()))
+            .expect("recover partial tail");
+    assert_eq!(recovered.entries().len(), 2);
+
+    // Subsequent appends must NOT concatenate onto the truncated tail.
+    recovered
+        .append_message(Message::user("second"), "p", "m")
+        .unwrap();
+    recovered
+        .append_message(Message::assistant("reply 2", vec![]), "p", "m")
+        .unwrap();
+
+    let reloaded = ConversationHistory::try_with_store("sess-t", "Sys", Box::new(store.clone()))
+        .expect("reload cleanly after appends");
+    assert_eq!(reloaded.entries().len(), 4);
+    assert_eq!(
+        reloaded.entries().iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+
+    // Path traversal session_id is rejected.
+    let mut bad_store = store;
+    assert!(
+        bad_store
+            .append_entry("../escape", &reloaded.entries()[0])
+            .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

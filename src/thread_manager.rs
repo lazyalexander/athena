@@ -245,19 +245,29 @@ impl EventSink for ThreaderEventSink {
             Event::TurnStarted { op_id } => {
                 self.update_stats(|s| {
                     s.last_step = 0;
-                    s.state = ThreadState::Running {
-                        op_id: op_id.clone(),
-                        step: 0,
-                    };
+                    if !matches!(
+                        s.state,
+                        ThreadState::Stopping | ThreadState::Stopped | ThreadState::Panicked { .. }
+                    ) {
+                        s.state = ThreadState::Running {
+                            op_id: op_id.clone(),
+                            step: 0,
+                        };
+                    }
                 });
             }
             Event::StepStarted { op_id, step } => {
                 self.update_stats(|s| {
                     s.last_step = *step;
-                    s.state = ThreadState::Running {
-                        op_id: op_id.clone(),
-                        step: *step,
-                    };
+                    if !matches!(
+                        s.state,
+                        ThreadState::Stopping | ThreadState::Stopped | ThreadState::Panicked { .. }
+                    ) {
+                        s.state = ThreadState::Running {
+                            op_id: op_id.clone(),
+                            step: *step,
+                        };
+                    }
                 });
             }
             Event::ApprovalRequired {
@@ -268,11 +278,16 @@ impl EventSink for ThreaderEventSink {
             } => {
                 self.update_stats(|s| {
                     s.last_step = *step;
-                    s.state = ThreadState::WaitingApproval {
-                        op_id: op_id.clone(),
-                        approval_id: approval_id.clone(),
-                        step: *step,
-                    };
+                    if !matches!(
+                        s.state,
+                        ThreadState::Stopping | ThreadState::Stopped | ThreadState::Panicked { .. }
+                    ) {
+                        s.state = ThreadState::WaitingApproval {
+                            op_id: op_id.clone(),
+                            approval_id: approval_id.clone(),
+                            step: *step,
+                        };
+                    }
                 });
             }
             Event::ApprovalResolved { op_id, .. } => {
@@ -322,6 +337,7 @@ impl EventSink for ThreaderEventSink {
 struct QueuedOp {
     op: Op,
     enqueued_epoch: u64,
+    counted: bool,
 }
 
 /// Handle to one supervised worker thread (`Threader`).
@@ -334,6 +350,7 @@ pub struct Threader {
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
     pending_ops: Arc<AtomicUsize>,
+    exited: Arc<AtomicBool>,
     stats: Arc<Mutex<ThreadStats>>,
     restart_count: u32,
     worker: Option<JoinHandle<()>>,
@@ -358,7 +375,14 @@ impl Threader {
         };
         let enqueued_epoch = self.cancel_epoch.load(Ordering::SeqCst);
         self.pending_ops.fetch_add(1, Ordering::SeqCst);
-        if tx.send(QueuedOp { op, enqueued_epoch }).is_err() {
+        if tx
+            .send(QueuedOp {
+                op,
+                enqueued_epoch,
+                counted: true,
+            })
+            .is_err()
+        {
             self.pending_ops.fetch_sub(1, Ordering::SeqCst);
             return Err(format!("threader [{}] channel closed", self.id));
         }
@@ -366,9 +390,11 @@ impl Threader {
     }
 
     pub fn interrupt(&self) {
-        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        // Set `cancel_flag` and deny pending approvals BEFORE advancing `cancel_epoch` so
+        // ops enqueued under the new epoch cannot be spuriously cancelled by a preempted interrupt.
         self.cancel_flag.store(true, Ordering::SeqCst);
         deny_all_pending(&self.pending_approvals);
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn is_alive(&self) -> bool {
@@ -402,15 +428,16 @@ impl Threader {
             guard.state = ThreadState::Stopping;
             guard.last_activity_ms = now_millis();
         }
-        let enqueued_epoch = self.cancel_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.cancel_flag.store(true, Ordering::SeqCst);
         deny_all_pending(&self.pending_approvals);
+        let enqueued_epoch = self.cancel_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(tx) = &self.op_tx {
             let _ = tx.send(QueuedOp {
                 op: Op::Shutdown {
                     id: "thread_stop".to_string(),
                 },
                 enqueued_epoch,
+                counted: false,
             });
         }
     }
@@ -421,6 +448,7 @@ impl Threader {
 pub struct ThreadManager {
     config: ThreadManagerConfig,
     threads: BTreeMap<String, Threader>,
+    draining: BTreeMap<String, Arc<AtomicBool>>,
     event_forwarder: Sender<(String, Event)>,
     turn_limiter: Option<Arc<ConcurrencyLimiter>>,
     reaper_tx: Option<Sender<JoinHandle<()>>>,
@@ -441,8 +469,34 @@ impl ThreadManager {
         let reaper_handle = thread::Builder::new()
             .name("athena-thread-reaper".to_string())
             .spawn(move || {
-                while let Ok(handle) = reaper_rx.recv() {
-                    let _ = handle.join();
+                let mut pending: Vec<JoinHandle<()>> = Vec::new();
+                loop {
+                    let timeout = if pending.is_empty() {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_millis(15)
+                    };
+                    match reaper_rx.recv_timeout(timeout) {
+                        Ok(handle) => pending.push(handle),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            for handle in pending.drain(..) {
+                                if handle.is_finished() {
+                                    let _ = handle.join();
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    let mut still_running = Vec::with_capacity(pending.len());
+                    for handle in pending.drain(..) {
+                        if handle.is_finished() {
+                            let _ = handle.join();
+                        } else {
+                            still_running.push(handle);
+                        }
+                    }
+                    pending = still_running;
                 }
             })
             .ok();
@@ -452,6 +506,7 @@ impl ThreadManager {
         Self {
             config,
             threads: BTreeMap::new(),
+            draining: BTreeMap::new(),
             event_forwarder,
             turn_limiter,
             reaper_tx: Some(reaper_tx),
@@ -485,6 +540,7 @@ impl ThreadManager {
         let cancel_epoch = Arc::new(AtomicU64::new(0));
         let pending_approvals = session.pending_approvals();
         let pending_ops = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(ThreadStats::new(
             now_millis(),
             ThreadState::Starting,
@@ -505,10 +561,18 @@ impl ThreadManager {
         let worker_cancel = Arc::clone(&cancel_flag);
         let worker_epoch = Arc::clone(&cancel_epoch);
         let worker_limiter = self.turn_limiter.clone();
+        let worker_exited = Arc::clone(&exited);
 
         let worker = thread::Builder::new()
             .name(thread_name.clone())
             .spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _exit_guard = ExitGuard(worker_exited);
                 run_supervised_session_worker(
                     worker_id,
                     session,
@@ -536,6 +600,7 @@ impl ThreadManager {
                 cancel_flag,
                 cancel_epoch,
                 pending_ops,
+                exited,
                 stats,
                 restart_count,
                 worker: Some(worker),
@@ -563,6 +628,7 @@ impl ThreadManager {
         let cancel_epoch = Arc::new(AtomicU64::new(0));
         let pending_approvals = new_pending_approvals();
         let pending_ops = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(ThreadStats::new(
             now_millis(),
             ThreadState::Running {
@@ -581,10 +647,18 @@ impl ThreadManager {
         let worker_id = id.clone();
         let worker_stats = Arc::clone(&stats);
         let worker_forwarder = self.event_forwarder.clone();
+        let worker_exited = Arc::clone(&exited);
 
         let worker = thread::Builder::new()
             .name(thread_name.clone())
             .spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _exit_guard = ExitGuard(worker_exited);
                 let outcome = catch_unwind(AssertUnwindSafe(|| task(ctx)));
                 finalize_worker_outcome(
                     worker_id,
@@ -607,6 +681,7 @@ impl ThreadManager {
                 cancel_flag,
                 cancel_epoch,
                 pending_ops,
+                exited,
                 stats,
                 restart_count,
                 worker: Some(worker),
@@ -616,6 +691,10 @@ impl ThreadManager {
     }
 
     fn prepare_slot(&mut self, id: &str) -> Result<u32, String> {
+        self.reap_finished_draining();
+        if self.wait_if_draining(id, self.config.stop_wait_timeout) {
+            return Err(format!("previous worker for [{id}] is still shutting down"));
+        }
         if let Some(existing) = self.threads.get(id) {
             if existing.is_alive() {
                 return Err(format!("threader [{id}] is already active"));
@@ -625,6 +704,28 @@ impl ThreadManager {
             return Ok(next);
         }
         Ok(0)
+    }
+
+    fn reap_finished_draining(&mut self) {
+        self.draining.retain(|_, done| !done.load(Ordering::SeqCst));
+    }
+
+    /// Returns `true` if a previous worker for `id` is still running after waiting up to `timeout`.
+    pub fn wait_if_draining(&mut self, id: &str, timeout: Duration) -> bool {
+        self.reap_finished_draining();
+        let Some(done) = self.draining.get(id).cloned() else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if done.load(Ordering::SeqCst) {
+            self.draining.remove(id);
+            false
+        } else {
+            true
+        }
     }
 
     pub fn send_op(&self, id: &str, op: Op) -> Result<(), String> {
@@ -656,9 +757,12 @@ impl ThreadManager {
             .threads
             .get_mut(id)
             .ok_or_else(|| format!("threader [{id}] not found"))?;
+        let exited = Arc::clone(&threader.exited);
         threader.request_stop();
-        if let Some(handle) = threader.worker.take() {
-            Self::join_bounded_or_reap(handle, timeout, self.reaper_tx.as_ref());
+        if let Some(handle) = threader.worker.take()
+            && !Self::join_bounded_or_reap(handle, timeout, self.reaper_tx.as_ref())
+        {
+            self.draining.insert(id.to_string(), exited);
         }
         Ok(())
     }
@@ -667,13 +771,16 @@ impl ThreadManager {
         let Some(mut threader) = self.threads.remove(id) else {
             return false;
         };
+        let exited = Arc::clone(&threader.exited);
         threader.request_stop();
-        if let Some(handle) = threader.worker.take() {
-            Self::join_bounded_or_reap(
+        if let Some(handle) = threader.worker.take()
+            && !Self::join_bounded_or_reap(
                 handle,
                 self.config.stop_wait_timeout,
                 self.reaper_tx.as_ref(),
-            );
+            )
+        {
+            self.draining.insert(id.to_string(), exited);
         }
         true
     }
@@ -814,15 +921,19 @@ impl ThreadManager {
         handle: JoinHandle<()>,
         timeout: Duration,
         reaper_tx: Option<&Sender<JoinHandle<()>>>,
-    ) {
+    ) -> bool {
         let deadline = Instant::now() + timeout;
         while !handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
         }
         if handle.is_finished() {
             let _ = handle.join();
-        } else if let Some(tx) = reaper_tx {
-            let _ = tx.send(handle);
+            true
+        } else {
+            if let Some(tx) = reaper_tx {
+                let _ = tx.send(handle);
+            }
+            false
         }
     }
 }
@@ -852,14 +963,14 @@ fn run_supervised_session_worker<M: Model>(
         while let Ok(queued) = op_rx.recv() {
             let is_shutdown = matches!(queued.op, Op::Shutdown { .. });
             if !is_shutdown && queued.enqueued_epoch < cancel_epoch.load(Ordering::SeqCst) {
-                if let Op::Prompt { id: op_id, .. } = queued.op {
-                    sink.emit(Event::Error {
-                        op_id: Some(op_id),
-                        code: ErrorCode::Interrupted,
-                        message: "queued turn cancelled by interrupt".to_string(),
-                    });
+                sink.emit(Event::Error {
+                    op_id: Some(queued.op.id().to_string()),
+                    code: ErrorCode::Interrupted,
+                    message: "queued operation cancelled by interrupt".to_string(),
+                });
+                if queued.counted {
+                    pending_ops.fetch_sub(1, Ordering::SeqCst);
                 }
-                pending_ops.fetch_sub(1, Ordering::SeqCst);
                 continue;
             }
 
@@ -883,14 +994,18 @@ fn run_supervised_session_worker<M: Model>(
                                 .to_string(),
                         });
                     }
-                    pending_ops.fetch_sub(1, Ordering::SeqCst);
+                    if queued.counted {
+                        pending_ops.fetch_sub(1, Ordering::SeqCst);
+                    }
                     continue;
                 };
                 _permit = Some(permit);
             }
 
             let status = session.handle(queued.op, &mut sink);
-            pending_ops.fetch_sub(1, Ordering::SeqCst);
+            if queued.counted {
+                pending_ops.fetch_sub(1, Ordering::SeqCst);
+            }
             if status == SessionStatus::Shutdown {
                 break;
             }

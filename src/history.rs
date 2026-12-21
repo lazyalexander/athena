@@ -166,6 +166,18 @@ impl JsonlSessionStore {
         &self.dir
     }
 
+    fn validate_session_id(session_id: &str) -> Result<(), String> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+        {
+            return Err(format!("invalid session_id: '{session_id}'"));
+        }
+        Ok(())
+    }
+
     fn meta_path(&self, session_id: &str) -> PathBuf {
         self.dir.join(format!("{session_id}.meta.json"))
     }
@@ -193,14 +205,31 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn save_meta(&mut self, meta: &SessionMeta) -> Result<(), String> {
+        Self::validate_session_id(&meta.id)?;
         fs::create_dir_all(&self.dir)
             .map_err(|e| format!("failed to create sessions dir {}: {e}", self.dir.display()))?;
         let path = self.meta_path(&meta.id);
-        let tmp_path = self.dir.join(format!(".{}.meta.json.tmp", meta.id));
+        let tmp_path = self.dir.join(format!(
+            ".{}.{}.{}.meta.json.tmp",
+            meta.id,
+            std::process::id(),
+            now_millis()
+        ));
         let json = serde_json::to_string_pretty(meta)
             .map_err(|e| format!("failed to encode meta JSON: {e}"))?;
-        fs::write(&tmp_path, json)
+        let mut tmp_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
+        tmp_file
+            .write_all(json.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
+        drop(tmp_file);
         fs::rename(&tmp_path, &path)
             .map_err(|e| format!("failed to persist {}: {e}", path.display()))?;
         Ok(())
@@ -248,8 +277,16 @@ impl SessionStore for JsonlSessionStore {
             match serde_json::from_str::<HistoryEntry>(trimmed) {
                 Ok(entry) => out.push(entry),
                 Err(err) => {
-                    // Gracefully tolerate an incomplete trailing line from an abrupt crash.
+                    // Gracefully tolerate an incomplete trailing line from an abrupt crash
+                    // AND truncate those partial bytes on disk so the next append never
+                    // concatenates onto a malformed line.
                     if idx + 1 == lines.len() {
+                        let valid_prefix_len: usize =
+                            raw.split_inclusive('\n').take(idx).map(str::len).sum();
+                        if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+                            let _ = file.set_len(valid_prefix_len as u64);
+                            let _ = file.sync_data();
+                        }
                         break;
                     }
                     return Err(format!(
@@ -264,6 +301,7 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn append_entry(&mut self, session_id: &str, entry: &HistoryEntry) -> Result<(), String> {
+        Self::validate_session_id(session_id)?;
         fs::create_dir_all(&self.dir)
             .map_err(|e| format!("failed to create sessions dir {}: {e}", self.dir.display()))?;
         let path = self.log_path(session_id);
@@ -277,8 +315,8 @@ impl SessionStore for JsonlSessionStore {
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         file.write_all(line.as_bytes())
             .map_err(|e| format!("failed to append {}: {e}", path.display()))?;
-        file.flush()
-            .map_err(|e| format!("failed to flush {}: {e}", path.display()))?;
+        file.sync_data()
+            .map_err(|e| format!("failed to sync {}: {e}", path.display()))?;
         Ok(())
     }
 
@@ -312,6 +350,31 @@ impl ConversationHistory {
         Self::with_store(session_id, system_prompt, Box::new(InMemoryStore::new()))
     }
 
+    pub fn try_with_store(
+        session_id: impl Into<String>,
+        system_prompt: impl Into<String>,
+        store: Box<dyn SessionStore>,
+    ) -> Result<Self, String> {
+        let session_id = session_id.into();
+        let system_prompt = system_prompt.into();
+        let entries = store.load_entries(&session_id)?;
+        let next_seq = entries
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .map(|s| s + 1)
+            .unwrap_or(1);
+        let active_messages = compute_active_messages(&system_prompt, &entries);
+        Ok(Self {
+            session_id,
+            system_prompt,
+            entries,
+            active_messages,
+            next_seq,
+            store,
+        })
+    }
+
     pub fn with_store(
         session_id: impl Into<String>,
         system_prompt: impl Into<String>,
@@ -319,8 +382,19 @@ impl ConversationHistory {
     ) -> Self {
         let session_id = session_id.into();
         let system_prompt = system_prompt.into();
-        let entries = store.load_entries(&session_id).unwrap_or_default();
-        let next_seq = entries.last().map(|e| e.seq + 1).unwrap_or(1);
+        let entries = match store.load_entries(&session_id) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                eprintln!("Athena history load warning [{session_id}]: {err}");
+                Vec::new()
+            }
+        };
+        let next_seq = entries
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .map(|s| s + 1)
+            .unwrap_or(1);
         let active_messages = compute_active_messages(&system_prompt, &entries);
         Self {
             session_id,
@@ -369,12 +443,12 @@ impl ConversationHistory {
                 message: message.clone(),
             },
         );
-        self.store.append_entry(&self.session_id, &entry)?;
+        let persist_res = self.store.append_entry(&self.session_id, &entry);
         self.entries.push(entry);
         if message.role != Role::System {
             self.active_messages.push(message);
         }
-        Ok(())
+        persist_res
     }
 
     pub fn record_model_switch(
@@ -512,10 +586,10 @@ impl ConversationHistory {
 
     pub fn record_reset(&mut self, provider: &str, model: &str) -> Result<(), String> {
         let entry = self.make_entry(provider, model, HistoryEntryKind::Reset);
-        self.store.append_entry(&self.session_id, &entry)?;
+        let persist_res = self.store.append_entry(&self.session_id, &entry);
         self.entries.push(entry);
         self.active_messages = compute_active_messages(&self.system_prompt, &self.entries);
-        Ok(())
+        persist_res
     }
 
     /// Projects active history into a provider-compatible `Vec<Message>` for the next model turn.

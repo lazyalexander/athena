@@ -269,14 +269,14 @@ pub enum SessionStatus {
     Shutdown,
 }
 
-struct OutOfBandApprovalGate {
+pub struct OutOfBandApprovalGate {
     pending: PendingApprovals,
     waiters: HashMap<String, Receiver<ApprovalDecision>>,
     cancel_flag: Arc<AtomicBool>,
 }
 
 impl OutOfBandApprovalGate {
-    fn new(pending: PendingApprovals, cancel_flag: Arc<AtomicBool>) -> Self {
+    pub fn new(pending: PendingApprovals, cancel_flag: Arc<AtomicBool>) -> Self {
         Self {
             pending,
             waiters: HashMap::new(),
@@ -287,8 +287,15 @@ impl OutOfBandApprovalGate {
 
 impl ApprovalGate for OutOfBandApprovalGate {
     fn prepare(&mut self, approval_id: &str) {
+        if self.is_cancelled() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         if let Ok(mut map) = self.pending.lock() {
+            // Re-check cancellation under lock so an intervening `interrupt()` cannot race past us.
+            if self.is_cancelled() {
+                return;
+            }
             map.insert(approval_id.to_string(), tx);
         }
         self.waiters.insert(approval_id.to_string(), rx);
@@ -304,7 +311,16 @@ impl ApprovalGate for OutOfBandApprovalGate {
         let Some(rx) = self.waiters.remove(approval_id) else {
             return ApprovalDecision::Deny;
         };
-        let decision = rx.recv().unwrap_or(ApprovalDecision::Deny);
+        let decision = loop {
+            if self.is_cancelled() {
+                break ApprovalDecision::Deny;
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(dec) => break dec,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break ApprovalDecision::Deny,
+            }
+        };
         if let Ok(mut map) = self.pending.lock() {
             map.remove(approval_id);
         }
@@ -344,6 +360,7 @@ impl<M: Model> AgentSession<M> {
     }
 
     pub fn with_cancel_signal(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
+        self.agent.set_cancel_signal(Arc::clone(&cancel_flag));
         self.cancel_flag = cancel_flag;
         self
     }

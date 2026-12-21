@@ -455,3 +455,109 @@ fn thread_manager_runs_background_tasks_and_enforces_concurrency_cap() {
     }
     assert_eq!(peak.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn stop_thread_no_pending_underflow_draining_blocks_duplicate_and_cancelled_gate_exits() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use athena::protocol::OutOfBandApprovalGate;
+    use athena::{ApprovalDecision, ApprovalGate, ThreadManagerConfig, new_pending_approvals};
+
+    struct FastEchoModel;
+    impl Model for FastEchoModel {
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            Ok(ModelOutput::text("ok"))
+        }
+    }
+
+    // 1. OutOfBandApprovalGate cancelled before prepare/request must not deadlock.
+    let pending = new_pending_approvals();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let mut gate = OutOfBandApprovalGate::new(pending, cancel);
+    gate.prepare("appr_cancelled");
+    let dec = gate.request(
+        1,
+        "appr_cancelled",
+        &athena::ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            args: "{}".into(),
+        },
+        "test",
+    );
+    assert_eq!(dec, ApprovalDecision::Deny);
+
+    // 2. Stopping an idle thread must not underflow `pending_ops` to `usize::MAX`.
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let mut tm = ThreadManager::with_config(
+        ev_tx,
+        ThreadManagerConfig {
+            stop_wait_timeout: Duration::from_millis(20),
+            ..ThreadManagerConfig::default()
+        },
+    );
+    let agent = Agent::new(FastEchoModel, ToolRegistry::new(), AgentConfig::default());
+    tm.spawn_session_worker("s-idle", "s-idle", AgentSession::new("s-idle", agent))
+        .unwrap();
+    let _ = ev_rx.recv();
+    tm.stop_thread("s-idle").unwrap();
+    let snap = tm.snapshot("s-idle").unwrap();
+    assert_eq!(snap.pending_ops, 0);
+
+    // 3. Draining slow worker prevents spawning a duplicate concurrent worker for same session ID.
+    struct SlowStopModel;
+    impl Model for SlowStopModel {
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            thread::sleep(Duration::from_millis(160));
+            Ok(ModelOutput::text("slow done"))
+        }
+    }
+
+    let slow_agent = Agent::new(SlowStopModel, ToolRegistry::new(), AgentConfig::default());
+    tm.spawn_session_worker(
+        "s-drain",
+        "s-drain",
+        AgentSession::new("s-drain", slow_agent),
+    )
+    .unwrap();
+    let _ = ev_rx.recv();
+    tm.send_op(
+        "s-drain",
+        Op::Prompt {
+            id: "p_slow".into(),
+            input: "wait".into(),
+        },
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    tm.remove_thread("s-drain");
+    let dup_agent = Agent::new(FastEchoModel, ToolRegistry::new(), AgentConfig::default());
+    let dup_err = tm
+        .spawn_session_worker(
+            "s-drain",
+            "s-drain",
+            AgentSession::new("s-drain", dup_agent),
+        )
+        .unwrap_err();
+    assert!(dup_err.contains("still shutting down"), "got: {dup_err}");
+
+    // Once the slow worker finishes, respawning succeeds cleanly.
+    thread::sleep(Duration::from_millis(200));
+    let fresh_agent = Agent::new(FastEchoModel, ToolRegistry::new(), AgentConfig::default());
+    tm.spawn_session_worker(
+        "s-drain",
+        "s-drain",
+        AgentSession::new("s-drain", fresh_agent),
+    )
+    .unwrap();
+}

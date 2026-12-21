@@ -112,6 +112,10 @@ impl<M: Model> Agent<M> {
         self
     }
 
+    pub fn set_cancel_signal(&mut self, cancel_flag: Arc<AtomicBool>) {
+        self.cancel_flag = cancel_flag;
+    }
+
     pub fn with_compactor<C: Model + Send + 'static>(mut self, compactor: C) -> Self {
         self.compactor_override = Some((None, Box::new(compactor)));
         self
@@ -500,7 +504,9 @@ impl<M: Model> Agent<M> {
             return;
         }
         for msg in produced {
-            let _ = self.history.append_message(msg.clone(), provider, model);
+            if let Err(err) = self.history.append_message(msg.clone(), provider, model) {
+                eprintln!("Athena persistence warning (commit_turn): {err}");
+            }
         }
         self.touch_meta();
     }
@@ -555,7 +561,9 @@ impl<M: Model> Agent<M> {
 
     pub fn reset(&mut self) {
         let (provider, model) = self.model_label();
-        let _ = self.history.record_reset(&provider, &model);
+        if let Err(err) = self.history.record_reset(&provider, &model) {
+            eprintln!("Athena persistence warning (reset): {err}");
+        }
         self.touch_meta();
     }
 

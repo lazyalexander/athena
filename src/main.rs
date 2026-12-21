@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use athena::wire::event_to_json;
 use athena::{
@@ -67,23 +67,29 @@ fn runtime_factory(registry: Arc<ProviderRegistry>) -> AgentFactory<SwitchableMo
     Box::new(move |ws: &Workspace| build_workspace_agent(ws, Arc::clone(&registry)))
 }
 
-fn is_terminal_event(event: &Event) -> bool {
-    matches!(
-        event,
+fn is_terminal_event(
+    event: &Event,
+    expected_op_id: &str,
+    expects_compaction_terminal: bool,
+) -> bool {
+    match event {
+        Event::CompactionCompleted { op_id, .. } => {
+            expects_compaction_terminal && op_id == expected_op_id
+        }
         Event::TurnCompleted { .. }
-            | Event::CompactionCompleted { .. }
-            | Event::PermissionModeChanged { .. }
-            | Event::ModelChanged { .. }
-            | Event::SandboxChanged { .. }
-            | Event::SessionReset { .. }
-            | Event::ToolsList { .. }
-            | Event::SkillsList { .. }
-            | Event::SkillActivated { .. }
-            | Event::SkillDeactivated { .. }
-            | Event::HistorySnapshot { .. }
-            | Event::Error { .. }
-            | Event::ShutdownAck { .. }
-    )
+        | Event::PermissionModeChanged { .. }
+        | Event::ModelChanged { .. }
+        | Event::SandboxChanged { .. }
+        | Event::SessionReset { .. }
+        | Event::ToolsList { .. }
+        | Event::SkillsList { .. }
+        | Event::SkillActivated { .. }
+        | Event::SkillDeactivated { .. }
+        | Event::HistorySnapshot { .. }
+        | Event::Error { .. }
+        | Event::ShutdownAck { .. } => true,
+        _ => false,
+    }
 }
 
 fn render_tui_event(event: &Event) {
@@ -367,17 +373,21 @@ fn main() {
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
             Ok(0) => {
-                let _ = manager.dispatch(
-                    &session.id,
-                    &client_id,
-                    Op::Shutdown {
-                        id: format!("op_{next_op}"),
-                    },
-                );
-                while let Ok((_, ev)) = ev_rx.recv() {
-                    emit_event(&ev);
-                    if matches!(ev, Event::ShutdownAck { .. }) {
-                        break;
+                if manager
+                    .dispatch(
+                        &session.id,
+                        &client_id,
+                        Op::Shutdown {
+                            id: format!("op_{next_op}"),
+                        },
+                    )
+                    .is_ok()
+                {
+                    while let Ok((_, ev)) = ev_rx.recv_timeout(Duration::from_secs(2)) {
+                        emit_event(&ev);
+                        if matches!(ev, Event::ShutdownAck { .. }) {
+                            break;
+                        }
                     }
                 }
                 break;
@@ -535,6 +545,8 @@ fn main() {
             }
         };
 
+        let dispatched_op_id = op.id().to_string();
+        let expects_compaction_terminal = matches!(op, Op::Compact { .. });
         let is_shutdown = matches!(op, Op::Shutdown { .. });
         if let Err(err) = manager.dispatch(&session.id, &client_id, op) {
             eprintln!("Dispatch error: {err}");
@@ -542,6 +554,19 @@ fn main() {
         }
 
         while let Ok((_, ev)) = ev_rx.recv() {
+            match &ev {
+                Event::ModelChanged {
+                    provider, model, ..
+                } => manager.sync_model_info(&session.id, provider.clone(), model.clone()),
+                Event::SandboxChanged { mode, network, .. } => {
+                    manager.sync_sandbox_info(&session.id, *mode, *network);
+                }
+                Event::SkillActivated { active_skills, .. }
+                | Event::SkillDeactivated { active_skills, .. } => {
+                    manager.sync_active_skills(&session.id, active_skills.clone());
+                }
+                _ => {}
+            }
             emit_event(&ev);
             if let Event::ApprovalRequired {
                 approval_id,
@@ -555,7 +580,7 @@ fn main() {
                     prompt_cli_approval(&stdin, &mut stdout, json_mode, *step, call, reason);
                 let _ = manager.resolve_approval(&session.id, &client_id, approval_id, decision);
             }
-            if is_terminal_event(&ev) {
+            if is_terminal_event(&ev, &dispatched_op_id, expects_compaction_terminal) {
                 break;
             }
         }
