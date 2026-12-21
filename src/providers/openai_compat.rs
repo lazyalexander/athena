@@ -12,6 +12,7 @@ pub struct OpenAICompatModel {
     api_key: String,
     model: String,
     http: ureq::Agent,
+    next_call_id: usize,
 }
 
 impl OpenAICompatModel {
@@ -40,6 +41,7 @@ impl OpenAICompatModel {
             api_key,
             model,
             http: config.into(),
+            next_call_id: 1,
         })
     }
 }
@@ -83,7 +85,7 @@ impl Model for OpenAICompatModel {
             return Err(format_http_error(&self.provider_id, status, &text));
         }
 
-        parse_openai_response(&text)
+        parse_openai_response_with_counter(&text, &mut self.next_call_id)
     }
 
     fn context_window(&self) -> Option<usize> {
@@ -187,6 +189,14 @@ pub fn build_openai_request_with_limit(
 }
 
 pub fn parse_openai_response(raw: &str) -> Result<ModelOutput, String> {
+    let mut seq = 1usize;
+    parse_openai_response_with_counter(raw, &mut seq)
+}
+
+pub fn parse_openai_response_with_counter(
+    raw: &str,
+    next_call_id: &mut usize,
+) -> Result<ModelOutput, String> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid JSON from OpenAI-compatible provider: {e}"))?;
 
@@ -197,20 +207,29 @@ pub fn parse_openai_response(raw: &str) -> Result<ModelOutput, String> {
         .and_then(|c| c.get("message"))
         .ok_or_else(|| "missing choices[0].message in provider response".to_string())?;
 
-    let text = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let text = match message.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.as_str().or_else(|| p.get("text").and_then(Value::as_str)))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
 
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for (idx, call) in calls.iter().enumerate() {
+        for call in calls {
             let id = call
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string)
-                .unwrap_or_else(|| format!("call_{}", idx + 1));
+                .unwrap_or_else(|| {
+                    let seq = *next_call_id;
+                    *next_call_id += 1;
+                    format!("call_{seq}")
+                });
             let func = call
                 .get("function")
                 .ok_or_else(|| "missing function object in tool_call".to_string())?;
@@ -221,8 +240,8 @@ pub fn parse_openai_response(raw: &str) -> Result<ModelOutput, String> {
                 .to_string();
             let args = match func.get("arguments") {
                 Some(Value::String(s)) => s.clone(),
-                Some(other) => serde_json::to_string(other).unwrap_or_default(),
-                None => String::new(),
+                Some(Value::Null) | None => "{}".to_string(),
+                Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
             };
             tool_calls.push(ToolCall { id, name, args });
         }

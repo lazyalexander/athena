@@ -304,3 +304,22 @@ fn mutating_workspace_tools_obey_dynamic_read_only_sandbox_policy() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn delete_file_blocks_lexically_indirect_symlink_paths() {
+    let dir = temp_dir("athena_del_norm_link");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("real.txt"), "keep me").unwrap();
+    std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
+
+    let ws = Workspace::open("ws", &dir).unwrap();
+    let mut tools = ToolRegistry::new();
+    register_workspace_tools_with_sandbox(&mut tools, ws, None);
+
+    assert!(exec(&tools, "delete_file", r#"{"path":"sub/../link.txt"}"#).is_err());
+    assert!(dir.join("real.txt").exists());
+    assert!(dir.join("link.txt").symlink_metadata().is_ok());
+
+    let _ = fs::remove_dir_all(&dir);
+}

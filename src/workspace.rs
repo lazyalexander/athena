@@ -55,8 +55,7 @@ impl Workspace {
         })
     }
 
-    /// Resolves a relative path strictly within `self.root`, rejecting `..` or symlink escapes.
-    pub fn resolve_inside(&self, rel: &str) -> Result<PathBuf, String> {
+    fn normalize_lexical(&self, rel: &str) -> Result<PathBuf, String> {
         let trimmed = rel.trim();
         let candidate_rel = if trimmed.is_empty() || trimmed == "." {
             Path::new(".")
@@ -83,6 +82,12 @@ impl Workspace {
                 }
             }
         }
+        Ok(normalized)
+    }
+
+    /// Resolves a relative path strictly within `self.root`, rejecting `..` or symlink escapes.
+    pub fn resolve_inside(&self, rel: &str) -> Result<PathBuf, String> {
+        let normalized = self.normalize_lexical(rel)?;
 
         // Reject dangling symlinks and resolve existing paths canonically.
         if let Ok(meta) = fs::symlink_metadata(&normalized) {
@@ -362,9 +367,10 @@ impl Workspace {
         if trimmed.is_empty() || trimmed == "." {
             return Err("file path is required".into());
         }
-        // Check un-canonicalized path first so deleting a symlink never follows it to the target file.
-        let raw_candidate = self.root.join(trimmed);
-        if let Ok(raw_meta) = fs::symlink_metadata(&raw_candidate)
+        // Check lexically normalized path first (resolving `sub/../link` and trailing slashes)
+        // so deleting a symlink never follows it to the target file.
+        let normalized = self.normalize_lexical(trimmed)?;
+        if let Ok(raw_meta) = fs::symlink_metadata(&normalized)
             && raw_meta.file_type().is_symlink()
         {
             return Err(format!("refusing to delete symlink: {trimmed}"));
@@ -482,9 +488,10 @@ impl Workspace {
             {
                 continue;
             }
-            if is_protected_write_target(&self.root, &abs)
-                && rel_str.starts_with(".athena/sessions")
-            {
+            if path_starts_with_ignore_ascii_case(
+                Path::new(&rel_str),
+                Path::new(".athena/sessions"),
+            ) {
                 continue;
             }
             let Ok(mut file) = fs::File::open(&abs) else {

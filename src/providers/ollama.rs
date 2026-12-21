@@ -152,8 +152,12 @@ pub fn build_ollama_request_with_limit(
                         .tool_calls
                         .iter()
                         .map(|c| {
-                            let args_val: Value = serde_json::from_str(&c.args)
-                                .unwrap_or_else(|_| json!({ "input": c.args }));
+                            let args_val: Value = match serde_json::from_str::<Value>(&c.args) {
+                                Ok(Value::Object(map)) => Value::Object(map),
+                                Ok(Value::Null) => json!({}),
+                                _ if c.args.trim().is_empty() => json!({}),
+                                _ => json!({ "input": c.args }),
+                            };
                             json!({
                                 "function": {
                                     "name": c.name,
@@ -249,8 +253,8 @@ pub fn parse_ollama_response(raw: &str, next_call_id: &mut usize) -> Result<Mode
                 });
             let args = match func.get("arguments") {
                 Some(Value::String(s)) => s.clone(),
-                Some(other) => serde_json::to_string(other).unwrap_or_default(),
-                None => "{}".to_string(),
+                Some(Value::Null) | None => "{}".to_string(),
+                Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
             };
             tool_calls.push(ToolCall { id, name, args });
         }

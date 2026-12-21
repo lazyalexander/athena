@@ -285,19 +285,20 @@ impl SharedState {
         self.release_dropped(dropped);
     }
 
-    fn release_dropped(&self, dropped: Vec<(String, String, u64)>) {
-        if dropped.is_empty() {
-            return;
-        }
-        let mut any_changed = false;
-        if let Ok(mut mgr) = self.manager.lock() {
-            for (sid, cid, conn_id) in dropped {
-                if mgr.release_if_conn(&sid, &cid, conn_id) {
-                    any_changed = true;
+    fn release_dropped(&self, mut pending_dropped: Vec<(String, String, u64)>) {
+        while !pending_dropped.is_empty() {
+            let batch = std::mem::take(&mut pending_dropped);
+            let mut any_changed = false;
+            if let Ok(mut mgr) = self.manager.lock() {
+                for (sid, cid, conn_id) in batch {
+                    if mgr.release_if_conn(&sid, &cid, conn_id) {
+                        any_changed = true;
+                    }
                 }
             }
-        }
-        if any_changed {
+            if !any_changed {
+                break;
+            }
             let snap = match self.manager.lock() {
                 Ok(mgr) => mgr.snapshot(),
                 Err(_) => return,
@@ -305,7 +306,16 @@ impl SharedState {
             let frame = format_raw_sse("state_snapshot", &state_to_json(&snap));
             if let Ok(mut subs) = self.subscribers.lock() {
                 subs.retain_mut(|sub| {
-                    sub.stream.write_all(frame.as_bytes()).is_ok() && sub.stream.flush().is_ok()
+                    let ok = sub.stream.write_all(frame.as_bytes()).is_ok()
+                        && sub.stream.flush().is_ok();
+                    if !ok {
+                        pending_dropped.push((
+                            sub.session_id.clone(),
+                            sub.client_id.clone(),
+                            sub.conn_id,
+                        ));
+                    }
+                    ok
                 });
             }
         }
@@ -433,7 +443,9 @@ impl WebServer {
                     if self.state.shutting_down.load(Ordering::Relaxed) {
                         break;
                     }
-                    return Err(err);
+                    eprintln!("Athena web accept warning: {err}");
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
                 }
             };
             let state = Arc::clone(&self.state);
@@ -476,9 +488,47 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+enum HttpParseError {
+    HeadersTooLarge,
+    BodyTooLarge,
+    BadRequest(&'static str),
+    NotImplemented(&'static str),
+    Io(io::Error),
+}
+
 fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<()> {
-    let Some(req) = read_http_request(&mut stream)? else {
-        return Ok(());
+    let req = match read_http_request(&mut stream) {
+        Ok(Some(req)) => req,
+        Ok(None) => return Ok(()),
+        Err(HttpParseError::HeadersTooLarge) => {
+            return write_json(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                r#"{"ok":false,"error":"request_headers_too_large"}"#,
+            );
+        }
+        Err(HttpParseError::BodyTooLarge) => {
+            return write_json(
+                &mut stream,
+                "413 Payload Too Large",
+                r#"{"ok":false,"error":"request_body_too_large"}"#,
+            );
+        }
+        Err(HttpParseError::BadRequest(msg)) => {
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &format!(r#"{{"ok":false,"error":{}}}"#, json_escape(msg)),
+            );
+        }
+        Err(HttpParseError::NotImplemented(msg)) => {
+            return write_json(
+                &mut stream,
+                "501 Not Implemented",
+                &format!(r#"{{"ok":false,"error":{}}}"#, json_escape(msg)),
+            );
+        }
+        Err(HttpParseError::Io(err)) => return Err(err),
     };
 
     // Block DNS rebinding on every route (including static assets).
@@ -1629,7 +1679,7 @@ fn write_response_with_headers(
     stream.flush()
 }
 
-fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> {
+fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, HttpParseError> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
@@ -1639,12 +1689,9 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request headers too large",
-            ));
+            return Err(HttpParseError::HeadersTooLarge);
         }
-        let n = stream.read(&mut chunk)?;
+        let n = stream.read(&mut chunk).map_err(HttpParseError::Io)?;
         if n == 0 {
             return Ok(None);
         }
@@ -1659,8 +1706,11 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let path = parts.next().unwrap_or_default().to_string();
+    if method.is_empty() || path.is_empty() {
+        return Err(HttpParseError::BadRequest("malformed_request_line"));
+    }
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut content_type = String::new();
     let mut host = None;
     let mut origin = None;
@@ -1670,8 +1720,22 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let val = v.trim();
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().unwrap_or(0);
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                if !val.eq_ignore_ascii_case("identity") {
+                    return Err(HttpParseError::NotImplemented(
+                        "transfer_encoding_not_supported",
+                    ));
+                }
+            } else if k.eq_ignore_ascii_case("content-length") {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| HttpParseError::BadRequest("invalid_content_length"))?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(HttpParseError::BadRequest("conflicting_content_length"));
+                }
+                content_length = Some(parsed);
             } else if k.eq_ignore_ascii_case("content-type") {
                 content_type = val.to_string();
             } else if k.eq_ignore_ascii_case("host") {
@@ -1688,11 +1752,9 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "request body too large",
-        ));
+        return Err(HttpParseError::BodyTooLarge);
     }
 
     let body_start = header_end + 4;
@@ -1700,9 +1762,11 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
     while body.len() < content_length {
         let remaining = content_length - body.len();
         let to_read = remaining.min(chunk.len());
-        let n = stream.read(&mut chunk[..to_read])?;
+        let n = stream
+            .read(&mut chunk[..to_read])
+            .map_err(HttpParseError::Io)?;
         if n == 0 {
-            break;
+            return Err(HttpParseError::BadRequest("truncated_request_body"));
         }
         body.extend_from_slice(&chunk[..n]);
     }

@@ -289,3 +289,132 @@ fn enforces_never_when_necessary_and_always_permission_modes() {
     assert_eq!(out3.reply, "done");
     assert_eq!(always_count, 1);
 }
+
+#[test]
+fn approval_ids_are_unique_across_turns_and_cancellation_stops_between_read_only_tools() {
+    use athena::{ApprovalDecision, ApprovalGate, PermissionMode};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TwoTurnSensitiveModel(usize);
+    impl Model for TwoTurnSensitiveModel {
+        fn generate(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            if messages
+                .last()
+                .is_some_and(|m| m.role == athena::Role::Tool)
+            {
+                return Ok(ModelOutput::text("done"));
+            }
+            self.0 += 1;
+            Ok(ModelOutput::with_tools(
+                "",
+                vec![ToolCall {
+                    id: format!("c_{}", self.0),
+                    name: "danger".into(),
+                    args: "x".into(),
+                }],
+            ))
+        }
+    }
+
+    let mut tools = ToolRegistry::new();
+    tools.register(FnTool::sensitive(
+        "danger",
+        "sensitive",
+        |_| Ok("ok".into()),
+    ));
+    let mut agent = Agent::new(
+        TwoTurnSensitiveModel(0),
+        tools,
+        AgentConfig {
+            permission_mode: PermissionMode::WhenNecessary,
+            ..AgentConfig::default()
+        },
+    );
+
+    let mut seen_ids = Vec::new();
+    let mut allow_gate = |_step: usize, id: &str, _call: &ToolCall, _reason: &str| {
+        seen_ids.push(id.to_string());
+        ApprovalDecision::Allow
+    };
+    agent
+        .prompt_with_gate("t1", |_| {}, &mut allow_gate)
+        .unwrap();
+    agent
+        .prompt_with_gate("t2", |_| {}, &mut allow_gate)
+        .unwrap();
+    assert_eq!(seen_ids.len(), 2);
+    assert_ne!(seen_ids[0], seen_ids[1]);
+
+    // Cancellation between two ReadOnly tools in a single step stops before tool #2 runs.
+    struct TwoReadToolsModel;
+    impl Model for TwoReadToolsModel {
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            Ok(ModelOutput::with_tools(
+                "",
+                vec![
+                    ToolCall {
+                        id: "r1".into(),
+                        name: "step_tool".into(),
+                        args: "1".into(),
+                    },
+                    ToolCall {
+                        id: "r2".into(),
+                        name: "step_tool".into(),
+                        args: "2".into(),
+                    },
+                ],
+            ))
+        }
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_in_tool = Arc::clone(&cancel);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_in_tool = Arc::clone(&ran);
+    let mut ro_tools = ToolRegistry::new();
+    ro_tools.register(FnTool::new("step_tool", "read-only tool", move |_| {
+        ran_in_tool.fetch_add(1, Ordering::SeqCst);
+        cancel_in_tool.store(true, Ordering::SeqCst);
+        Ok("ok".into())
+    }));
+
+    struct CancelGate(Arc<AtomicBool>);
+    impl ApprovalGate for CancelGate {
+        fn request(
+            &mut self,
+            _step: usize,
+            _id: &str,
+            _call: &ToolCall,
+            _reason: &str,
+        ) -> ApprovalDecision {
+            ApprovalDecision::Allow
+        }
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let mut ro_agent = Agent::new(
+        TwoReadToolsModel,
+        ro_tools,
+        AgentConfig {
+            permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
+        },
+    );
+    let mut gate = CancelGate(cancel);
+    let err = ro_agent
+        .prompt_with_gate("go", |_| {}, &mut gate)
+        .unwrap_err();
+    assert!(matches!(err, AgentError::Interrupted));
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}

@@ -131,3 +131,59 @@ fn registry_validates_missing_keys_and_switches_models() {
         Some(("ollama".to_string(), "qwen3:1.7b".to_string()))
     );
 }
+
+#[test]
+fn providers_handle_non_object_ollama_args_array_openai_content_and_monotonic_ids() {
+    use athena::providers::ollama::{build_ollama_request, parse_ollama_response};
+    use athena::providers::openai_compat::parse_openai_response_with_counter;
+
+    // 1. Ollama non-object JSON args (null, array, string) must always encode as a JSON object.
+    let msgs = vec![
+        Message::user("hi"),
+        Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    args: "null".into(),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    args: "[1,2]".into(),
+                },
+            ],
+        ),
+    ];
+    let req = build_ollama_request("qwen3:8b", &msgs, &[]);
+    let calls = req["messages"][1]["tool_calls"].as_array().unwrap();
+    assert!(calls[0]["function"]["arguments"].is_object());
+    assert!(calls[1]["function"]["arguments"].is_object());
+
+    // Ollama null arguments parse cleanly to "{}" instead of "null".
+    let mut seq = 1;
+    let parsed_ollama = parse_ollama_response(
+        r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"current_time","arguments":null}}]}}"#,
+        &mut seq,
+    )
+    .unwrap();
+    assert_eq!(parsed_ollama.tool_calls[0].args, "{}");
+
+    // 2. OpenAI array content parts concatenate cleanly and missing tool_call IDs stay monotonic.
+    let mut oai_seq = 1;
+    let r1 = parse_openai_response_with_counter(
+        r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"}],"tool_calls":[{"function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]}}]}"#,
+        &mut oai_seq,
+    )
+    .unwrap();
+    assert_eq!(r1.text, "Hello world");
+    assert_eq!(r1.tool_calls[0].id, "call_1");
+
+    let r2 = parse_openai_response_with_counter(
+        r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read_file","arguments":"{\"path\":\"b\"}"}}]}}]}"#,
+        &mut oai_seq,
+    )
+    .unwrap();
+    assert_eq!(r2.tool_calls[0].id, "call_2");
+}

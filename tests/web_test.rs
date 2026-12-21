@@ -543,3 +543,67 @@ fn web_server_enforces_auth_host_origin_and_content_type() {
     let _ = server_thread.join();
     let _ = fs::remove_dir_all(&ws_dir);
 }
+
+#[test]
+fn web_server_rejects_malformed_http_framing() {
+    let ws_dir = temp_dir("athena_web_framing");
+    let factory: AgentFactory<ScriptedWebModel> = Box::new(|_ws: &Workspace| {
+        Agent::new(
+            ScriptedWebModel {
+                responses: Arc::new(Mutex::new(VecDeque::new())),
+            },
+            ToolRegistry::new(),
+            AgentConfig::default(),
+        )
+    });
+
+    let server =
+        WebServer::bind_workspace(&ws_dir, factory, "127.0.0.1:0").expect("bind ephemeral port");
+    let addr = server.local_addr();
+    let token = server.auth_token().to_string();
+    let shutdown = server.shutdown_handle();
+    let server_thread = thread::spawn(move || server.serve());
+
+    // 1. Invalid Content-Length -> 400 Bad Request.
+    let bad_cl = http_request(
+        addr,
+        &format!(
+            "POST /prompt HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: abc\r\n\r\n{{}}"
+        ),
+    );
+    assert!(
+        bad_cl.starts_with("HTTP/1.1 400 Bad Request"),
+        "got: {bad_cl}"
+    );
+
+    // 2. Transfer-Encoding: chunked -> 501 Not Implemented.
+    let chunked = http_request(
+        addr,
+        &format!(
+            "POST /prompt HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ),
+    );
+    assert!(
+        chunked.starts_with("HTTP/1.1 501 Not Implemented"),
+        "got: {chunked}"
+    );
+
+    // 3. Premature EOF before Content-Length -> 400 Bad Request (when half-closed via shutdown(Write)).
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let req = format!(
+        "POST /prompt HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"input\":\"cut"
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+
+    shutdown.shutdown();
+    let _ = server_thread.join();
+    let _ = fs::remove_dir_all(&ws_dir);
+}

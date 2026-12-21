@@ -1,9 +1,13 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::model::Model;
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason,
     ToolCall, ToolResult, TurnOutcome, needs_approval,
 };
+
+static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Hook invoked by `run_turn_with_gate` whenever `PermissionMode` requires user approval.
 pub trait ApprovalGate {
@@ -138,9 +142,13 @@ where
         }
 
         for (idx, call) in output.tool_calls.iter().enumerate() {
+            if gate.is_cancelled() {
+                return Err(AgentError::Interrupted);
+            }
             let risk = tools.risk_of(&call.name);
             if needs_approval(config.permission_mode, risk) {
-                let approval_id = format!("appr_{step}_{}", idx + 1);
+                let seq = NEXT_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+                let approval_id = format!("appr_{seq}_{step}_{}", idx + 1);
                 let reason = match config.permission_mode {
                     PermissionMode::Always => "always-ask policy requires approval",
                     PermissionMode::WhenNecessary => "sensitive tool requires approval",
