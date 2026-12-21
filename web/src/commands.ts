@@ -272,11 +272,17 @@ export function parseSandboxArgs(
     }
     const m = parseSandboxModeArg(lower);
     if (m) {
+      if (mode !== undefined) {
+        return null;
+      }
       mode = m;
       continue;
     }
-    const n = parseNetworkArg(lower);
+    const n = parseBareNetworkArg(lower);
     if (n) {
+      if (network !== undefined) {
+        return null;
+      }
       network = n;
       continue;
     }
@@ -306,6 +312,24 @@ function parseSandboxModeArg(raw: string): SandboxMode | null {
     case "full-access":
     case "bypass":
       return "full_access";
+    default:
+      return null;
+  }
+}
+
+function parseBareNetworkArg(raw: string): NetworkAccess | null {
+  switch (raw) {
+    case "denied":
+    case "deny":
+    case "none":
+      return "denied";
+    case "localhost":
+    case "localhost_only":
+    case "local":
+      return "localhost";
+    case "allowed":
+    case "allow":
+      return "allowed";
     default:
       return null;
   }

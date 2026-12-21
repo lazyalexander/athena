@@ -315,3 +315,62 @@ fn jsonl_partial_tail_is_truncated_so_subsequent_appends_never_corrupt() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn normalize_messages_pairs_reordered_results_with_original_rewritten_ids() {
+    let raw = vec![
+        // Turn 1 uses call_1
+        Message::user("t1"),
+        Message::assistant(
+            "",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "echo".into(),
+                args: "a".into(),
+            }],
+        ),
+        Message::tool_result(&ToolResult {
+            call_id: "call_1".into(),
+            name: "echo".into(),
+            output: "a".into(),
+            is_error: false,
+        }),
+        // Turn 2 reuses call_1 and call_2, and ONLY call_2's result arrived.
+        Message::user("t2"),
+        Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "call_1".into(),
+                    name: "echo".into(),
+                    args: "b1".into(),
+                },
+                ToolCall {
+                    id: "call_2".into(),
+                    name: "echo".into(),
+                    args: "b2".into(),
+                },
+            ],
+        ),
+        Message::tool_result(&ToolResult {
+            call_id: "call_2".into(),
+            name: "echo".into(),
+            output: "result_for_2".into(),
+            is_error: false,
+        }),
+    ];
+
+    let norm = normalize_messages_for_model(&raw);
+    let t2_asst = &norm[4];
+    assert_eq!(t2_asst.tool_calls.len(), 2);
+    let id_for_call1 = &t2_asst.tool_calls[0].id;
+    let id_for_call2 = &t2_asst.tool_calls[1].id;
+    assert_eq!(norm[5].tool_call_id.as_deref(), Some(id_for_call1.as_str()));
+    assert!(
+        norm[5]
+            .content
+            .contains("tool execution did not complete before interruption")
+    );
+    assert_eq!(norm[6].tool_call_id.as_deref(), Some(id_for_call2.as_str()));
+    assert_eq!(norm[6].content, "result_for_2");
+}

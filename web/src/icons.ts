@@ -420,12 +420,13 @@ export function createPixelIcon(name: PixelIconName, size = 16): SVGSVGElement {
 
   if (name === "athena" || isSigilName(name)) {
     const sigil = name === "athena" ? activeSigil : name;
+    const sprite = SIGIL_SPRITES[sigil] ?? SIGIL_SPRITES.pallas;
     svg.setAttribute("viewBox", "0 0 32 32");
     svg.classList.add("px-sigil");
-    svg.innerHTML = compileSpriteRects(SIGIL_SPRITES[sigil]);
+    svg.innerHTML = compileSpriteRects(sprite);
   } else {
     svg.setAttribute("viewBox", "0 0 16 16");
-    svg.innerHTML = UI_ICON_RECTS[name];
+    svg.innerHTML = UI_ICON_RECTS[name] ?? "";
   }
 
   return svg;

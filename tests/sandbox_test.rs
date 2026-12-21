@@ -199,6 +199,32 @@ fn macos_seatbelt_enforces_workspace_write_readonly_secrets_and_cancel() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn runner_clamps_extreme_timeout_and_does_not_hang_on_background_grandchild() {
+    use athena::sandbox::CommandSpec;
+
+    let ws = temp_dir("athena_sb_bg");
+    let policy = SandboxPolicy::for_workspace(&ws);
+    let runner = SandboxRunner::new();
+    let cancel = AtomicBool::new(false);
+
+    // 1. u64::MAX timeout_ms must clamp cleanly instead of panicking on Instant overflow.
+    let spec_max = CommandSpec::shell("echo clamped_ok", &ws, Some(u64::MAX));
+    let res_max = runner.run(&spec_max, &policy, &cancel).unwrap();
+    assert_eq!(res_max.exit_code, 0);
+    assert_eq!(res_max.stdout.trim(), "clamped_ok");
+
+    // 2. Background grandchild keeping stdout open must not hang runner.run().
+    let started = std::time::Instant::now();
+    let spec_bg = CommandSpec::shell("sleep 10 & echo fast_parent", &ws, Some(5000));
+    let res_bg = runner.run(&spec_bg, &policy, &cancel).unwrap();
+    assert_eq!(res_bg.exit_code, 0);
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
 struct CmdTestModel {
     responses: VecDeque<Result<ModelOutput, String>>,
     observed_tool_outputs: Arc<Mutex<Vec<String>>>,

@@ -243,8 +243,8 @@ pub fn partition_turns<'a>(
         if keep_count > 0 && kept_tokens + turn.tokens > recent_token_budget {
             break;
         }
-        if keep_count == 0 && turn.tokens > recent_token_budget.max(512) && turns.len() == 1 {
-            // Single oversized turn: shrink/compact it instead of preserving verbatim overflow.
+        if keep_count == 0 && turn.tokens > recent_token_budget.max(512) {
+            // Oversized latest turn: compact it too instead of preserving verbatim overflow.
             break;
         }
         kept_tokens += turn.tokens;
@@ -651,16 +651,18 @@ pub fn head_tail_truncate(text: &str, max_tokens: usize) -> String {
     if estimate_tokens(text) <= max_tokens {
         return text.to_string();
     }
-    let char_budget = (max_tokens * 3).max(120);
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= char_budget {
+    let usable = max_tokens.saturating_sub(12).max(16);
+    let head_budget = usable / 2;
+    let tail_budget = usable - head_budget;
+    let head = take_prefix_tokens(text, head_budget);
+    let tail = take_suffix_tokens(text, tail_budget);
+    let omitted = text
+        .chars()
+        .count()
+        .saturating_sub(head.chars().count() + tail.chars().count());
+    if omitted == 0 {
         return text.to_string();
     }
-    let head_len = (char_budget * 2) / 5;
-    let tail_len = (char_budget * 2) / 5;
-    let omitted = chars.len().saturating_sub(head_len + tail_len);
-    let head: String = chars[..head_len].iter().collect();
-    let tail: String = chars[chars.len() - tail_len..].iter().collect();
     format!("{head}\n... [omitted {omitted} chars] ...\n{tail}")
 }
 
@@ -668,9 +670,50 @@ fn truncate_tokens(text: &str, max_tokens: usize) -> String {
     if estimate_tokens(text) <= max_tokens {
         return text.to_string();
     }
-    let target_chars = (max_tokens * 3).max(80);
-    let truncated: String = text.chars().take(target_chars).collect();
-    format!("{truncated}...")
+    let prefix = take_prefix_tokens(text, max_tokens.saturating_sub(2).max(1));
+    format!("{prefix}...")
+}
+
+fn take_prefix_tokens(text: &str, max_tokens: usize) -> String {
+    let mut out = String::new();
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        let (next_cjk, next_other) = if is_wide_or_cjk(ch) {
+            (cjk + 1, other)
+        } else {
+            (cjk, other + 1)
+        };
+        let next_tok = (next_cjk * 2).div_ceil(3) + (next_other * 2).div_ceil(7);
+        if next_tok > max_tokens && !out.is_empty() {
+            break;
+        }
+        cjk = next_cjk;
+        other = next_other;
+        out.push(ch);
+    }
+    out
+}
+
+fn take_suffix_tokens(text: &str, max_tokens: usize) -> String {
+    let mut rev_chars = Vec::new();
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars().rev() {
+        let (next_cjk, next_other) = if is_wide_or_cjk(ch) {
+            (cjk + 1, other)
+        } else {
+            (cjk, other + 1)
+        };
+        let next_tok = (next_cjk * 2).div_ceil(3) + (next_other * 2).div_ceil(7);
+        if next_tok > max_tokens && !rev_chars.is_empty() {
+            break;
+        }
+        cjk = next_cjk;
+        other = next_other;
+        rev_chars.push(ch);
+    }
+    rev_chars.into_iter().rev().collect()
 }
 
 fn trim_inline(text: &str, max_chars: usize) -> String {

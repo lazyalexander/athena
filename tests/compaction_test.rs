@@ -828,3 +828,17 @@ fn agent_auto_compacts_pre_turn_and_recovers_on_overflow_error() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir2);
 }
+
+#[test]
+fn cjk_head_tail_truncation_respects_token_budget() {
+    use athena::compaction::head_tail_truncate;
+
+    let cjk_text = "雅典娜上下文压缩系统测试内容。".repeat(80); // ~1200 CJK chars -> ~800 tokens
+    let truncated = head_tail_truncate(&cjk_text, 200);
+    assert!(truncated.contains("[omitted"));
+    assert!(
+        estimate_tokens(&truncated) <= 200,
+        "truncated CJK exceeded budget: {} tokens",
+        estimate_tokens(&truncated)
+    );
+}

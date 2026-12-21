@@ -128,11 +128,13 @@ let currentProvider = "demo";
 let currentModel = "demo";
 let currentActiveSkills: string[] = [];
 let currentSigil: AthenaSigilName = "pallas";
-let activeTurnCount = 0;
+let submittingPrompt = false;
+let switchGen = 0;
 
 let slashMatches: SlashCommandDef[] = [];
 let slashSelectedIdx = 0;
 
+const activeTurnOps = new Set<string>();
 const turns = new Map<string, TurnCard>();
 const approvals = new Map<string, ApprovalBox>();
 const pendingPrompts = new Map<string, string>();
@@ -204,12 +206,15 @@ function updateLockUi(): void {
     inputEl.placeholder = "Session locked — use /takeover, /new, /session <id>, /theme, or /help...";
   } else {
     inputEl.placeholder = "Message Athena or type /help for commands... (Enter to send)";
+    const open = activeSource?.readyState === EventSource.OPEN;
+    statusDot.dataset.state = open ? "online" : "offline";
+    statusText.textContent = open ? "ONLINE" : "SYNC...";
   }
   updateSubmitState();
 }
 
 function updateSubmitState(): void {
-  sendBtn.disabled = activeTurnCount > 0;
+  sendBtn.disabled = submittingPrompt || activeTurnOps.size > 0;
 }
 
 function renderSidebar(): void {
@@ -349,7 +354,7 @@ function clearTimeline(): void {
   turns.clear();
   approvals.clear();
   pendingPrompts.clear();
-  activeTurnCount = 0;
+  activeTurnOps.clear();
   timeline.replaceChildren(emptyState);
   emptyState.hidden = false;
   updateSubmitState();
@@ -968,7 +973,9 @@ function handleEvent(event: ProtocolEvent): void {
       updateSubbarMeta();
       updateLockUi();
       setConnected(true);
-      void requestHistory(event.session_id, clientId);
+      if (activeTurnOps.size === 0) {
+        void requestHistory(event.session_id, clientId);
+      }
       break;
     }
     case "permission_mode_changed": {
@@ -1020,7 +1027,7 @@ function handleEvent(event: ProtocolEvent): void {
       const current = sessions.find((s) => s.id === activeSessionId);
       if (current && current.locked_by && current.locked_by !== clientId) {
         lockedByOther = current.locked_by;
-      } else if (current && current.locked_by === clientId) {
+      } else if (current && (current.locked_by === clientId || current.locked_by === null)) {
         lockedByOther = null;
       }
       updateLockUi();
@@ -1028,7 +1035,9 @@ function handleEvent(event: ProtocolEvent): void {
       break;
     }
     case "history_snapshot": {
-      renderHistorySnapshot(event.messages, event.entries);
+      if (activeTurnOps.size === 0) {
+        renderHistorySnapshot(event.messages, event.entries);
+      }
       break;
     }
     case "session_deleted": {
@@ -1051,7 +1060,7 @@ function handleEvent(event: ProtocolEvent): void {
       break;
     }
     case "turn_started": {
-      activeTurnCount += 1;
+      activeTurnOps.add(event.op_id);
       updateSubmitState();
       ensureTurnCard(event.op_id);
       break;
@@ -1124,7 +1133,7 @@ function handleEvent(event: ProtocolEvent): void {
       break;
     }
     case "turn_completed": {
-      activeTurnCount = Math.max(0, activeTurnCount - 1);
+      activeTurnOps.delete(event.op_id);
       updateSubmitState();
       const card = ensureTurnCard(event.op_id);
       card.statusEl.textContent = `${event.steps} STEP${event.steps === 1 ? "" : "S"} · ${event.stop_reason.toUpperCase()}`;
@@ -1137,8 +1146,10 @@ function handleEvent(event: ProtocolEvent): void {
       break;
     }
     case "error": {
-      activeTurnCount = Math.max(0, activeTurnCount - 1);
-      updateSubmitState();
+      if (event.op_id && activeTurnOps.has(event.op_id)) {
+        activeTurnOps.delete(event.op_id);
+        updateSubmitState();
+      }
       if (event.op_id) {
         const card = ensureTurnCard(event.op_id);
         card.statusEl.textContent = `ERROR: ${event.code.toUpperCase()}`;
@@ -1210,7 +1221,32 @@ async function handleDeleteSession(sessionId: string): Promise<void> {
   }
 }
 
+function attachEventSource(sessionId: string): void {
+  if (activeSource) {
+    activeSource.close();
+    activeSource = null;
+  }
+  const source = subscribeSessionEvents(
+    sessionId,
+    clientId,
+    (ev) => {
+      if (source !== activeSource) {
+        return;
+      }
+      handleEvent(ev);
+    },
+    (connected) => {
+      if (source !== activeSource) {
+        return;
+      }
+      setConnected(connected);
+    }
+  );
+  activeSource = source;
+}
+
 async function switchToSession(nextSessionId: string): Promise<void> {
+  const gen = ++switchGen;
   const prevSessionId = activeSessionId;
   if (activeSource) {
     activeSource.close();
@@ -1223,6 +1259,9 @@ async function switchToSession(nextSessionId: string): Promise<void> {
       // Ignore release errors during transition.
     }
   }
+  if (gen !== switchGen) {
+    return;
+  }
 
   activeSessionId = nextSessionId;
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, activeSessionId);
@@ -1230,7 +1269,7 @@ async function switchToSession(nextSessionId: string): Promise<void> {
   clearTimeline();
   renderSidebar();
 
-  activeSource = subscribeSessionEvents(activeSessionId, clientId, handleEvent, setConnected);
+  attachEventSource(activeSessionId);
 }
 
 async function submitPromptText(raw: string): Promise<void> {
@@ -1260,7 +1299,7 @@ async function submitPromptText(raw: string): Promise<void> {
     return;
   }
 
-  if (activeTurnCount > 0) {
+  if (submittingPrompt || activeTurnOps.size > 0) {
     return;
   }
   if (lockedByOther !== null) {
@@ -1273,6 +1312,8 @@ async function submitPromptText(raw: string): Promise<void> {
   }
 
   inputEl.value = "";
+  submittingPrompt = true;
+  updateSubmitState();
   try {
     const res = await sendPrompt(activeSessionId, clientId, text);
     pendingPrompts.set(res.op_id, text);
@@ -1291,12 +1332,23 @@ async function submitPromptText(raw: string): Promise<void> {
     }
     const message = err instanceof Error ? err.message : String(err);
     sessionMeta.textContent = `request failed: ${message}`;
+  } finally {
+    submittingPrompt = false;
+    updateSubmitState();
   }
 }
 
 async function handleCreateNewSession(): Promise<void> {
-  const created = await createSession(activeWorkspaceId);
-  await switchToSession(created.id);
+  try {
+    const created = await createSession(activeWorkspaceId);
+    await switchToSession(created.id);
+  } catch (err) {
+    appendNoticeCard(
+      "CREATE SESSION FAILED",
+      err instanceof Error ? err.message : String(err),
+      true
+    );
+  }
 }
 
 form.addEventListener("submit", (e) => {
@@ -1416,12 +1468,11 @@ async function bootstrap(): Promise<void> {
     // SSE will still deliver state_snapshot once connected.
   }
 
-  activeSource = subscribeSessionEvents(activeSessionId, clientId, handleEvent, setConnected);
+  attachEventSource(activeSessionId);
 }
 
 applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) ?? "white-purple");
-applySigil(
-  (window.localStorage.getItem(SIGIL_STORAGE_KEY) as AthenaSigilName | null) ?? "pallas"
-);
+const savedSigil = window.localStorage.getItem(SIGIL_STORAGE_KEY);
+applySigil((savedSigil ? parseSigilArg(savedSigil) : null) ?? "pallas");
 
 void bootstrap();

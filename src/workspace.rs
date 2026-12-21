@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -156,12 +157,16 @@ impl Workspace {
         if !target.is_file() {
             return Err(format!("not a file: {rel}"));
         }
-        let bytes = fs::read(&target).map_err(|e| format!("failed to read {rel}: {e}"))?;
+        let file = fs::File::open(&target).map_err(|e| format!("failed to read {rel}: {e}"))?;
+        let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut bytes = Vec::new();
+        file.take((MAX_READ_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("failed to read {rel}: {e}"))?;
         if bytes.len() > MAX_READ_BYTES {
             let slice = String::from_utf8_lossy(&bytes[..MAX_READ_BYTES]);
             return Ok(format!(
-                "{slice}\n\n... [truncated after {MAX_READ_BYTES} bytes, total {} bytes]",
-                bytes.len()
+                "{slice}\n\n... [truncated after {MAX_READ_BYTES} bytes, total {total_len} bytes]"
             ));
         }
         Ok(String::from_utf8_lossy(&bytes).to_string())
@@ -244,7 +249,7 @@ fn extract_write_args(raw: &str) -> Result<(String, String), String> {
         let content = ["content", "text", "body"]
             .iter()
             .find_map(|k| map.get(*k).and_then(Value::as_str))
-            .unwrap_or("");
+            .ok_or_else(|| "missing string 'content' field in JSON arguments".to_string())?;
         return Ok((path.to_string(), content.to_string()));
     }
     let (path, content) = raw.split_once('\n').ok_or_else(|| {

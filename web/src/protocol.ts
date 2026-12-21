@@ -302,12 +302,22 @@ export function subscribeSessionEvents(
 
 async function parseErrorOrThrow(res: Response): Promise<never> {
   const text = await res.text();
+  let parsed: {
+    error?: string;
+    session_id?: string;
+    locked_by?: string;
+  } | null = null;
   try {
-    const parsed = JSON.parse(text) as {
+    parsed = JSON.parse(text) as {
       error?: string;
       session_id?: string;
       locked_by?: string;
     };
+  } catch {
+    // Non-JSON error body; fall back to raw text below.
+  }
+
+  if (parsed) {
     if (res.status === 423 || parsed.error === "session_locked") {
       throw new SessionLockedError(
         parsed.session_id ?? "unknown",
@@ -315,12 +325,8 @@ async function parseErrorOrThrow(res: Response): Promise<never> {
       );
     }
     throw new Error(parsed.error ?? `HTTP ${res.status}`);
-  } catch (err) {
-    if (err instanceof SessionLockedError) {
-      throw err;
-    }
-    throw new Error(text || `HTTP ${res.status}`);
   }
+  throw new Error(text || `HTTP ${res.status}`);
 }
 
 export async function fetchState(): Promise<StateSnapshot> {

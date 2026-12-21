@@ -247,11 +247,17 @@ function parseSandboxArgs(raw) {
     }
     const m = parseSandboxModeArg(lower);
     if (m) {
+      if (mode !== undefined) {
+        return null;
+      }
       mode = m;
       continue;
     }
-    const n = parseNetworkArg(lower);
+    const n = parseBareNetworkArg(lower);
     if (n) {
+      if (network !== undefined) {
+        return null;
+      }
       network = n;
       continue;
     }
@@ -280,6 +286,23 @@ function parseSandboxModeArg(raw) {
     case "full-access":
     case "bypass":
       return "full_access";
+    default:
+      return null;
+  }
+}
+function parseBareNetworkArg(raw) {
+  switch (raw) {
+    case "denied":
+    case "deny":
+    case "none":
+      return "denied";
+    case "localhost":
+    case "localhost_only":
+    case "local":
+      return "localhost";
+    case "allowed":
+    case "allow":
+      return "allowed";
     default:
       return null;
   }
@@ -713,12 +736,13 @@ function createPixelIcon(name, size = 16) {
   svg.classList.add("px-icon");
   if (name === "athena" || isSigilName(name)) {
     const sigil = name === "athena" ? activeSigil : name;
+    const sprite = SIGIL_SPRITES[sigil] ?? SIGIL_SPRITES.pallas;
     svg.setAttribute("viewBox", "0 0 32 32");
     svg.classList.add("px-sigil");
-    svg.innerHTML = compileSpriteRects(SIGIL_SPRITES[sigil]);
+    svg.innerHTML = compileSpriteRects(sprite);
   } else {
     svg.setAttribute("viewBox", "0 0 16 16");
-    svg.innerHTML = UI_ICON_RECTS[name];
+    svg.innerHTML = UI_ICON_RECTS[name] ?? "";
   }
   return svg;
 }
@@ -801,18 +825,17 @@ function subscribeSessionEvents(sessionId, clientId, onEvent, onStatus) {
 }
 async function parseErrorOrThrow(res) {
   const text = await res.text();
+  let parsed = null;
   try {
-    const parsed = JSON.parse(text);
+    parsed = JSON.parse(text);
+  } catch {}
+  if (parsed) {
     if (res.status === 423 || parsed.error === "session_locked") {
       throw new SessionLockedError(parsed.session_id ?? "unknown", parsed.locked_by ?? "another client");
     }
     throw new Error(parsed.error ?? `HTTP ${res.status}`);
-  } catch (err) {
-    if (err instanceof SessionLockedError) {
-      throw err;
-    }
-    throw new Error(text || `HTTP ${res.status}`);
   }
+  throw new Error(text || `HTTP ${res.status}`);
 }
 async function fetchState() {
   const res = await fetch("/state");
@@ -1106,9 +1129,11 @@ var currentProvider = "demo";
 var currentModel = "demo";
 var currentActiveSkills = [];
 var currentSigil = "pallas";
-var activeTurnCount = 0;
+var submittingPrompt = false;
+var switchGen = 0;
 var slashMatches = [];
 var slashSelectedIdx = 0;
+var activeTurnOps = new Set;
 var turns = new Map;
 var approvals = new Map;
 var pendingPrompts = new Map;
@@ -1166,11 +1191,14 @@ function updateLockUi() {
     inputEl.placeholder = "Session locked — use /takeover, /new, /session <id>, /theme, or /help...";
   } else {
     inputEl.placeholder = "Message Athena or type /help for commands... (Enter to send)";
+    const open = activeSource?.readyState === EventSource.OPEN;
+    statusDot.dataset.state = open ? "online" : "offline";
+    statusText.textContent = open ? "ONLINE" : "SYNC...";
   }
   updateSubmitState();
 }
 function updateSubmitState() {
-  sendBtn.disabled = activeTurnCount > 0;
+  sendBtn.disabled = submittingPrompt || activeTurnOps.size > 0;
 }
 function renderSidebar() {
   const activeSession = sessions.find((s) => s.id === activeSessionId);
@@ -1287,7 +1315,7 @@ function clearTimeline() {
   turns.clear();
   approvals.clear();
   pendingPrompts.clear();
-  activeTurnCount = 0;
+  activeTurnOps.clear();
   timeline.replaceChildren(emptyState);
   emptyState.hidden = false;
   updateSubmitState();
@@ -1763,7 +1791,9 @@ function handleEvent(event) {
       updateSubbarMeta();
       updateLockUi();
       setConnected(true);
-      requestHistory(event.session_id, clientId);
+      if (activeTurnOps.size === 0) {
+        requestHistory(event.session_id, clientId);
+      }
       break;
     }
     case "permission_mode_changed": {
@@ -1809,7 +1839,7 @@ function handleEvent(event) {
       const current = sessions.find((s) => s.id === activeSessionId);
       if (current && current.locked_by && current.locked_by !== clientId) {
         lockedByOther = current.locked_by;
-      } else if (current && current.locked_by === clientId) {
+      } else if (current && (current.locked_by === clientId || current.locked_by === null)) {
         lockedByOther = null;
       }
       updateLockUi();
@@ -1817,7 +1847,9 @@ function handleEvent(event) {
       break;
     }
     case "history_snapshot": {
-      renderHistorySnapshot(event.messages, event.entries);
+      if (activeTurnOps.size === 0) {
+        renderHistorySnapshot(event.messages, event.entries);
+      }
       break;
     }
     case "session_deleted": {
@@ -1838,7 +1870,7 @@ function handleEvent(event) {
       break;
     }
     case "turn_started": {
-      activeTurnCount += 1;
+      activeTurnOps.add(event.op_id);
       updateSubmitState();
       ensureTurnCard(event.op_id);
       break;
@@ -1889,7 +1921,7 @@ function handleEvent(event) {
       break;
     }
     case "turn_completed": {
-      activeTurnCount = Math.max(0, activeTurnCount - 1);
+      activeTurnOps.delete(event.op_id);
       updateSubmitState();
       const card = ensureTurnCard(event.op_id);
       card.statusEl.textContent = `${event.steps} STEP${event.steps === 1 ? "" : "S"} · ${event.stop_reason.toUpperCase()}`;
@@ -1902,8 +1934,10 @@ function handleEvent(event) {
       break;
     }
     case "error": {
-      activeTurnCount = Math.max(0, activeTurnCount - 1);
-      updateSubmitState();
+      if (event.op_id && activeTurnOps.has(event.op_id)) {
+        activeTurnOps.delete(event.op_id);
+        updateSubmitState();
+      }
       if (event.op_id) {
         const card = ensureTurnCard(event.op_id);
         card.statusEl.textContent = `ERROR: ${event.code.toUpperCase()}`;
@@ -1964,7 +1998,26 @@ async function handleDeleteSession(sessionId) {
     appendNoticeCard("DELETE FAILED", err instanceof Error ? err.message : String(err), true);
   }
 }
+function attachEventSource(sessionId) {
+  if (activeSource) {
+    activeSource.close();
+    activeSource = null;
+  }
+  const source = subscribeSessionEvents(sessionId, clientId, (ev) => {
+    if (source !== activeSource) {
+      return;
+    }
+    handleEvent(ev);
+  }, (connected) => {
+    if (source !== activeSource) {
+      return;
+    }
+    setConnected(connected);
+  });
+  activeSource = source;
+}
 async function switchToSession(nextSessionId) {
+  const gen = ++switchGen;
   const prevSessionId = activeSessionId;
   if (activeSource) {
     activeSource.close();
@@ -1975,12 +2028,15 @@ async function switchToSession(nextSessionId) {
       await releaseSession(prevSessionId, clientId);
     } catch {}
   }
+  if (gen !== switchGen) {
+    return;
+  }
   activeSessionId = nextSessionId;
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, activeSessionId);
   lockedByOther = null;
   clearTimeline();
   renderSidebar();
-  activeSource = subscribeSessionEvents(activeSessionId, clientId, handleEvent, setConnected);
+  attachEventSource(activeSessionId);
 }
 async function submitPromptText(raw) {
   const text = raw.trim();
@@ -2002,7 +2058,7 @@ async function submitPromptText(raw) {
     }
     return;
   }
-  if (activeTurnCount > 0) {
+  if (submittingPrompt || activeTurnOps.size > 0) {
     return;
   }
   if (lockedByOther !== null) {
@@ -2011,6 +2067,8 @@ Use /new or /session <id>.`, true);
     return;
   }
   inputEl.value = "";
+  submittingPrompt = true;
+  updateSubmitState();
   try {
     const res = await sendPrompt(activeSessionId, clientId, text);
     pendingPrompts.set(res.op_id, text);
@@ -2029,11 +2087,18 @@ Use /new or /session <id>.`, true);
     }
     const message = err instanceof Error ? err.message : String(err);
     sessionMeta.textContent = `request failed: ${message}`;
+  } finally {
+    submittingPrompt = false;
+    updateSubmitState();
   }
 }
 async function handleCreateNewSession() {
-  const created = await createSession(activeWorkspaceId);
-  await switchToSession(created.id);
+  try {
+    const created = await createSession(activeWorkspaceId);
+    await switchToSession(created.id);
+  } catch (err) {
+    appendNoticeCard("CREATE SESSION FAILED", err instanceof Error ? err.message : String(err), true);
+  }
 }
 form.addEventListener("submit", (e) => {
   e.preventDefault();
@@ -2139,8 +2204,9 @@ async function bootstrap() {
     }
     renderSidebar();
   } catch {}
-  activeSource = subscribeSessionEvents(activeSessionId, clientId, handleEvent, setConnected);
+  attachEventSource(activeSessionId);
 }
 applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) ?? "white-purple");
-applySigil(window.localStorage.getItem(SIGIL_STORAGE_KEY) ?? "pallas");
+var savedSigil = window.localStorage.getItem(SIGIL_STORAGE_KEY);
+applySigil((savedSigil ? parseSigilArg(savedSigil) : null) ?? "pallas");
 bootstrap();

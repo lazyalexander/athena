@@ -31,6 +31,7 @@ pub struct Agent<M: Model> {
     cancel_flag: Arc<AtomicBool>,
     compaction_config: CompactionConfig,
     compactor_override: Option<BoxedCompactor>,
+    last_auto_compact_seq: u64,
 }
 
 impl<M: Model> Agent<M> {
@@ -48,6 +49,7 @@ impl<M: Model> Agent<M> {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
+            last_auto_compact_seq: 0,
         }
     }
 
@@ -88,6 +90,7 @@ impl<M: Model> Agent<M> {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
+            last_auto_compact_seq: 0,
         }
     }
 
@@ -436,6 +439,10 @@ impl<M: Model> Agent<M> {
         let Some(window) = self.model.context_window() else {
             return;
         };
+        let current_seq = self.history.entries().last().map(|e| e.seq).unwrap_or(0);
+        if current_seq == 0 || current_seq == self.last_auto_compact_seq {
+            return;
+        }
         let (provider, model) = self.model_label();
         let skill_section = self.rendered_skill_section();
         let projected_tokens = self.history.estimate_projected_tokens(
@@ -451,6 +458,7 @@ impl<M: Model> Agent<M> {
             return;
         }
 
+        self.last_auto_compact_seq = current_seq;
         let _ = self.compact_with_events(
             CompactionRequest {
                 keep_recent_turns: None,
@@ -474,6 +482,7 @@ impl<M: Model> Agent<M> {
             };
             if let Ok(out) = self.compact_with_events(req, false, &mut *on_event)
                 && out.skipped_reason.is_none()
+                && out.tokens_after < out.tokens_before
             {
                 return true;
             }

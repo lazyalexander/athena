@@ -930,6 +930,13 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| state.next_client_id());
 
+            let existing_conn_id = state.subscribers.lock().ok().and_then(|subs| {
+                subs.iter()
+                    .rev()
+                    .find(|s| s.session_id == session_id && s.client_id == client_id)
+                    .map(|s| s.conn_id)
+            });
+
             let res = {
                 let Ok(mut mgr) = state.manager.lock() else {
                     return write_json(
@@ -938,7 +945,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                         r#"{"ok":false,"error":"lock_poisoned"}"#,
                     );
                 };
-                mgr.force_takeover(&session_id, &client_id, None)
+                mgr.force_takeover(&session_id, &client_id, existing_conn_id)
             };
 
             match res {
@@ -1327,21 +1334,30 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
 
             match lock_res {
                 Ok(info) => {
-                    stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n",
-                    )?;
-                    let ready = Event::SessionReady {
-                        session_id: info.id.clone(),
-                        tools: info.tools.clone(),
-                        permission_mode: info.permission_mode,
-                        provider: info.provider.clone(),
-                        model: info.model.clone(),
-                    };
-                    stream.write_all(format_sse(&ready).as_bytes())?;
-                    stream.write_all(
-                        format_raw_sse("state_snapshot", &state_to_json(&snap)).as_bytes(),
-                    )?;
-                    stream.flush()?;
+                    let handshake: io::Result<()> = (|| {
+                        stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n",
+                        )?;
+                        let ready = Event::SessionReady {
+                            session_id: info.id.clone(),
+                            tools: info.tools.clone(),
+                            permission_mode: info.permission_mode,
+                            provider: info.provider.clone(),
+                            model: info.model.clone(),
+                        };
+                        stream.write_all(format_sse(&ready).as_bytes())?;
+                        stream.write_all(
+                            format_raw_sse("state_snapshot", &state_to_json(&snap)).as_bytes(),
+                        )?;
+                        stream.flush()
+                    })();
+                    if let Err(err) = handshake {
+                        if let Ok(mut mgr) = state.manager.lock() {
+                            mgr.release_if_conn(&session_id, &client_id, conn_id);
+                        }
+                        state.broadcast_state();
+                        return Err(err);
+                    }
 
                     if let Ok(mut subs) = state.subscribers.lock() {
                         subs.retain(|s| !(s.session_id == session_id && s.client_id == client_id));
@@ -1865,42 +1881,10 @@ fn extract_prompt_input(content_type: &str, body: &str) -> Option<String> {
 }
 
 fn parse_json_string_field(json: &str, field: &str) -> Option<String> {
-    let key_pattern = format!("\"{field}\"");
-    let key_idx = json.find(&key_pattern)?;
-    let after_key = json[key_idx + key_pattern.len()..].trim_start();
-    let after_colon = after_key.strip_prefix(':')?.trim_start();
-    let mut chars = after_colon.chars();
-    if chars.next()? != '"' {
-        return None;
-    }
-
-    let mut out = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'b' => out.push('\u{0008}'),
-                'f' => out.push('\u{000c}'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if hex.len() != 4 {
-                        return None;
-                    }
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
-                    out.push(char::from_u32(code)?);
-                }
-                other => out.push(other),
-            },
-            c => out.push(c),
-        }
-    }
-    None
+    let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    val.get(field)
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
 }
 
 fn parse_json_usize_field(json: &str, field: &str) -> Option<usize> {

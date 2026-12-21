@@ -770,8 +770,10 @@ pub fn normalize_messages_for_model(messages: &[Message]) -> Vec<Message> {
                 }
 
                 let mut normalized_calls = Vec::with_capacity(msg.tool_calls.len());
+                let mut original_ids = Vec::with_capacity(msg.tool_calls.len());
                 for call in &msg.tool_calls {
-                    let mut id = call.id.trim().to_string();
+                    let orig_id = call.id.trim().to_string();
+                    let mut id = orig_id.clone();
                     if id.is_empty() || seen_ids.contains(&id) {
                         loop {
                             let candidate = format!("call_norm_{synth_seq}");
@@ -786,9 +788,10 @@ pub fn normalize_messages_for_model(messages: &[Message]) -> Vec<Message> {
                     let mut fixed = call.clone();
                     fixed.id = id;
                     normalized_calls.push(fixed);
+                    original_ids.push(orig_id);
                 }
 
-                // Pair consecutive Role::Tool messages with `normalized_calls`.
+                // Pair consecutive Role::Tool messages with `normalized_calls`, matching original IDs first.
                 let mut matched_tools: Vec<Option<Message>> = vec![None; normalized_calls.len()];
                 let mut j = i + 1;
                 while j < messages.len() && messages[j].role == Role::Tool {
@@ -802,7 +805,10 @@ pub fn normalize_messages_for_model(messages: &[Message]) -> Vec<Message> {
                             normalized_calls
                                 .iter()
                                 .enumerate()
-                                .find(|(idx, c)| c.id == id && matched_tools[*idx].is_none())
+                                .find(|(idx, c)| {
+                                    matched_tools[*idx].is_none()
+                                        && (original_ids[*idx] == id || c.id == id)
+                                })
                                 .map(|(idx, _)| idx)
                         })
                         .or_else(|| matched_tools.iter().position(Option::is_none));

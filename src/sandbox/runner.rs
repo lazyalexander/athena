@@ -154,9 +154,16 @@ impl SandboxBackend for SystemSandboxRunner {
         let stdout_handle = child.stdout.take().map(|r| spawn_reader(r, max_bytes));
         let stderr_handle = child.stderr.take().map(|r| spawn_reader(r, max_bytes));
 
-        let timeout_ms = spec.timeout_ms.unwrap_or(policy.default_timeout_ms).max(50);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        const MAX_TIMEOUT_MS: u64 = 300_000;
+        let timeout_ms = spec
+            .timeout_ms
+            .unwrap_or(policy.default_timeout_ms)
+            .clamp(50, MAX_TIMEOUT_MS);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(MAX_TIMEOUT_MS));
 
+        let pgid = child.id();
         let mut timed_out = false;
         let mut cancelled = false;
         let status = loop {
@@ -175,16 +182,18 @@ impl SandboxBackend for SystemSandboxRunner {
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => break None,
+                Err(_) => {
+                    kill_process_group(&mut child);
+                    let _ = child.wait();
+                    break None;
+                }
             }
         };
 
-        let stdout = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        // Guard against background grandchildren (e.g. `sleep 300 &`) keeping stdio pipes open
+        // after the shell exits: wait briefly for EOF, then terminate remaining group members.
+        let stdout = join_reader_bounded(stdout_handle, pgid);
+        let stderr = join_reader_bounded(stderr_handle, pgid);
 
         let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
         let sandbox_blocked =
@@ -244,11 +253,9 @@ fn build_command(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (profile_path, tmp_dir);
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args);
-        Ok((
-            cmd,
-            format!("unsandboxed-non-macos:{}", policy.mode.short_label()),
+        Err(format!(
+            "OS sandbox ({}) is only supported on macOS; switch to /sandbox off (full_access) to run unsandboxed",
+            policy.mode.as_str()
         ))
     }
 }
@@ -318,16 +325,47 @@ fn spawn_reader<R: Read + Send + 'static>(
     })
 }
 
+fn join_reader_bounded(handle: Option<thread::JoinHandle<String>>, pgid: u32) -> String {
+    let Some(h) = handle else {
+        return String::new();
+    };
+    let drain_deadline = Instant::now() + Duration::from_millis(150);
+    while !h.is_finished() && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !h.is_finished() {
+        kill_pgid_force(pgid);
+    }
+    h.join().unwrap_or_default()
+}
+
+fn kill_pgid_force(pid: u32) {
+    #[cfg(unix)]
+    {
+        let pgid_arg = format!("-{pid}");
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &pgid_arg])
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
 fn kill_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id();
         let pgid_arg = format!("-{pid}");
-        let _ = Command::new("kill").args(["-TERM", &pgid_arg]).status();
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pgid_arg])
+            .status();
         thread::sleep(Duration::from_millis(20));
-        if matches!(child.try_wait(), Ok(None)) {
-            let _ = Command::new("kill").args(["-KILL", &pgid_arg]).status();
-        }
+        // Always SIGKILL the entire process group so grandchildren ignoring SIGTERM cannot survive.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &pgid_arg])
+            .status();
     }
     let _ = child.kill();
 }
