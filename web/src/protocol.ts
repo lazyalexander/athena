@@ -128,6 +128,21 @@ export type HistoryEntry =
       timestamp_ms: number;
       provider: string;
       model: string;
+      kind: "compaction";
+      summary: string;
+      compacted_up_to_seq: number;
+      first_kept_seq: number;
+      tokens_before: number;
+      tokens_after: number;
+      compacted_by_provider: string;
+      compacted_by_model: string;
+      used_fallback: boolean;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
       kind: "reset";
     };
 
@@ -173,6 +188,17 @@ export type ProtocolEvent =
     }
   | { type: "tool_started"; op_id: string; step: number; call: ToolCall }
   | { type: "tool_finished"; op_id: string; step: number; result: ToolResult }
+  | { type: "compaction_started"; op_id: string; manual: boolean }
+  | {
+      type: "compaction_completed";
+      op_id: string;
+      compacted_turns: number;
+      kept_turns: number;
+      tokens_before: number;
+      tokens_after: number;
+      used_fallback: boolean;
+      skipped_reason: string | null;
+    }
   | {
       type: "turn_completed";
       op_id: string;
@@ -214,6 +240,8 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "approval_resolved",
   "tool_started",
   "tool_finished",
+  "compaction_started",
+  "compaction_completed",
   "turn_completed",
   "history_snapshot",
   "tools_list",
@@ -577,6 +605,28 @@ export async function resetSession(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId, client_id: clientId }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as OpResponse;
+}
+
+export async function compactSession(
+  sessionId: string,
+  clientId: string,
+  keepRecentTurns?: number,
+  focus?: string
+): Promise<OpResponse> {
+  const res = await fetch("/sessions/compact", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      keep_recent_turns: keepRecentTurns ?? null,
+      focus: focus ?? "",
+    }),
   });
   if (!res.ok) {
     await parseErrorOrThrow(res);

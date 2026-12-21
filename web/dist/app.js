@@ -113,6 +113,13 @@ var SLASH_COMMANDS = [
     needsLock: true
   },
   {
+    name: "compact",
+    usage: "/compact [keep_turns] [focus]",
+    description: "Summarize older turns while keeping recent N turns",
+    takesArgs: true,
+    needsLock: true
+  },
+  {
     name: "reset",
     usage: "/reset",
     description: "Reset current session conversation",
@@ -295,6 +302,19 @@ function parseNetworkArg(raw) {
     default:
       return null;
   }
+}
+function parseCompactArgs(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {};
+  }
+  const match = trimmed.match(/^(\d+)(?:\s+([\s\S]+))?$/);
+  if (match) {
+    const keepRecentTurns = Number.parseInt(match[1] ?? "", 10);
+    const focus = match[2]?.trim() || undefined;
+    return { keepRecentTurns, focus };
+  }
+  return { focus: trimmed };
 }
 function parseSigilArg(raw) {
   switch (raw.trim().toLowerCase()) {
@@ -735,6 +755,8 @@ var EVENT_TYPES = [
   "approval_resolved",
   "tool_started",
   "tool_finished",
+  "compaction_started",
+  "compaction_completed",
   "turn_completed",
   "history_snapshot",
   "tools_list",
@@ -982,6 +1004,22 @@ async function resetSession(sessionId, clientId) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId, client_id: clientId })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return await res.json();
+}
+async function compactSession(sessionId, clientId, keepRecentTurns, focus) {
+  const res = await fetch("/sessions/compact", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      keep_recent_turns: keepRecentTurns ?? null,
+      focus: focus ?? ""
+    })
   });
   if (!res.ok) {
     await parseErrorOrThrow(res);
@@ -1409,6 +1447,11 @@ function renderHistorySnapshot(messages, entries) {
       appendNoticeCard(entry.active ? "SKILL PINNED" : "SKILL UNPINNED", `${entry.active ? "Pinned" : "Unpinned"} skill: ${entry.name}`);
       continue;
     }
+    if (entry.kind === "compaction") {
+      const mode = entry.used_fallback ? "fallback" : `${entry.compacted_by_provider}:${entry.compacted_by_model}`;
+      appendNoticeCard(`CONTEXT COMPACTED · ~${entry.tokens_before} -> ~${entry.tokens_after} TOKENS [${mode}]`, entry.summary);
+      continue;
+    }
     if (entry.kind !== "message") {
       continue;
     }
@@ -1568,6 +1611,11 @@ Usage: /skill <name> | /skill off <name> | /skill clear`);
     }
     case "history": {
       await requestHistory(activeSessionId, clientId);
+      return true;
+    }
+    case "compact": {
+      const { keepRecentTurns, focus } = parseCompactArgs(parsed.args);
+      await compactSession(activeSessionId, clientId, keepRecentTurns, focus);
       return true;
     }
     case "new": {
@@ -1824,6 +1872,20 @@ function handleEvent(event) {
     case "tool_finished": {
       const card = ensureTurnCard(event.op_id);
       appendStepLine(card, event.result.is_error ? "cross" : "check", `STEP ${event.step} <- ${event.result.is_error ? "ERR" : "OK"}`, event.result.output, event.result.is_error ? "err" : "ok");
+      break;
+    }
+    case "compaction_started": {
+      const mode = event.manual ? "MANUAL" : "AUTO";
+      appendNoticeCard("COMPACTING CONTEXT", `Summarizing older turns (${mode})...`);
+      break;
+    }
+    case "compaction_completed": {
+      if (event.skipped_reason) {
+        appendNoticeCard("COMPACTION SKIPPED", event.skipped_reason);
+      } else {
+        const mode = event.used_fallback ? "fallback" : "llm";
+        appendNoticeCard("CONTEXT COMPACTED", `${event.compacted_turns} turn(s) compressed (${event.kept_turns} kept) · ~${event.tokens_before} -> ~${event.tokens_after} tokens [${mode}]`);
+      }
       break;
     }
     case "turn_completed": {

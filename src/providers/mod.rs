@@ -147,6 +147,19 @@ impl ProviderRegistry {
         ("demo".to_string(), Some("demo".to_string()))
     }
 
+    /// Optional dedicated compaction model from `ATHENA_COMPACT_PROVIDER` / `ATHENA_COMPACT_MODEL`.
+    pub fn build_compactor_model(&self) -> Option<(String, String, Box<dyn Model + Send>)> {
+        let provider = env::var("ATHENA_COMPACT_PROVIDER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())?;
+        let model = env::var("ATHENA_COMPACT_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.build_model(&provider, model.as_deref()).ok()
+    }
+
     pub fn build_model(
         &self,
         provider_id: &str,
@@ -253,6 +266,30 @@ impl Model for SwitchableModel {
         tools: &[ToolSpec],
     ) -> Result<ModelOutput, String> {
         self.inner.generate(messages, tools)
+    }
+
+    fn generate_with_limit(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        max_output_tokens: Option<usize>,
+    ) -> Result<ModelOutput, String> {
+        self.inner
+            .generate_with_limit(messages, tools, max_output_tokens)
+    }
+
+    fn context_window(&self) -> Option<usize> {
+        if let Ok(raw) = env::var("ATHENA_CONTEXT_WINDOW")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+            && parsed >= 1024
+        {
+            return Some(parsed);
+        }
+        self.inner.context_window()
+    }
+
+    fn supports_llm_compaction(&self) -> bool {
+        self.provider_id != "demo" && self.inner.supports_llm_compaction()
     }
 
     fn model_label(&self) -> Option<(String, String)> {

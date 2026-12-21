@@ -424,6 +424,27 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     assert!(state_after_sb.contains("\"sandbox_mode\":\"read_only\""));
     assert!(state_after_sb.contains("\"network_access\":\"localhost\""));
 
+    // 13. Manual compaction via POST /sessions/compact -> emits compaction events and records entry in /history.
+    let compact_res = json_post(
+        addr,
+        "/sessions/compact",
+        r#"{"session_id":"sess-1","client_id":"tab-1","keep_recent_turns":1,"focus":"keep approved writes"}"#,
+    );
+    assert!(compact_res.starts_with("HTTP/1.1 200 OK"));
+    let ev_comp_start = read_sse_until(&mut reader1, "\"type\":\"compaction_started\"");
+    assert!(ev_comp_start.contains("\"manual\":true"));
+    let ev_comp_done = read_sse_until(&mut reader1, "\"type\":\"compaction_completed\"");
+    assert!(ev_comp_done.contains("\"kept_turns\":1"));
+    assert!(ev_comp_done.contains("\"skipped_reason\":null"));
+
+    let hist_res = http_request(
+        addr,
+        "GET /history?session_id=sess-1&client_id=tab-1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(hist_res.starts_with("HTTP/1.1 200 OK"));
+    let ev_hist = read_sse_until(&mut reader1, "\"type\":\"history_snapshot\"");
+    assert!(ev_hist.contains("\"kind\":\"compaction\""));
+
     shutdown.shutdown();
     let _ = server_thread.join();
     let _ = fs::remove_dir_all(&ws_dir);

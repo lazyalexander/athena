@@ -123,6 +123,13 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: true,
   },
   {
+    name: "compact",
+    usage: "/compact [keep_turns] [focus]",
+    description: "Summarize older turns while keeping recent N turns",
+    takesArgs: true,
+    needsLock: true,
+  },
+  {
     name: "reset",
     usage: "/reset",
     description: "Reset current session conversation",
@@ -322,6 +329,23 @@ function parseNetworkArg(raw: string): NetworkAccess | null {
     default:
       return null;
   }
+}
+
+export function parseCompactArgs(raw: string): {
+  keepRecentTurns?: number;
+  focus?: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {};
+  }
+  const match = trimmed.match(/^(\d+)(?:\s+([\s\S]+))?$/);
+  if (match) {
+    const keepRecentTurns = Number.parseInt(match[1] ?? "", 10);
+    const focus = match[2]?.trim() || undefined;
+    return { keepRecentTurns, focus };
+  }
+  return { focus: trimmed };
 }
 
 export function parseSigilArg(raw: string): AthenaSigilName | null {

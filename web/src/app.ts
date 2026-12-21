@@ -1,6 +1,7 @@
 import {
   type SlashCommandDef,
   filterSlashCommands,
+  parseCompactArgs,
   parsePermissionArg,
   parseSandboxArgs,
   parseSigilArg,
@@ -27,6 +28,7 @@ import {
   SessionLockedError,
   type ToolSpec,
   type WorkspaceSnapshot,
+  compactSession,
   createSession,
   deleteSession,
   dropSkill,
@@ -563,6 +565,16 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
       );
       continue;
     }
+    if (entry.kind === "compaction") {
+      const mode = entry.used_fallback
+        ? "fallback"
+        : `${entry.compacted_by_provider}:${entry.compacted_by_model}`;
+      appendNoticeCard(
+        `CONTEXT COMPACTED · ~${entry.tokens_before} -> ~${entry.tokens_after} TOKENS [${mode}]`,
+        entry.summary
+      );
+      continue;
+    }
     if (entry.kind !== "message") {
       continue;
     }
@@ -769,6 +781,11 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
     }
     case "history": {
       await requestHistory(activeSessionId, clientId);
+      return true;
+    }
+    case "compact": {
+      const { keepRecentTurns, focus } = parseCompactArgs(parsed.args);
+      await compactSession(activeSessionId, clientId, keepRecentTurns, focus);
       return true;
     }
     case "new": {
@@ -1087,6 +1104,23 @@ function handleEvent(event: ProtocolEvent): void {
         event.result.output,
         event.result.is_error ? "err" : "ok"
       );
+      break;
+    }
+    case "compaction_started": {
+      const mode = event.manual ? "MANUAL" : "AUTO";
+      appendNoticeCard("COMPACTING CONTEXT", `Summarizing older turns (${mode})...`);
+      break;
+    }
+    case "compaction_completed": {
+      if (event.skipped_reason) {
+        appendNoticeCard("COMPACTION SKIPPED", event.skipped_reason);
+      } else {
+        const mode = event.used_fallback ? "fallback" : "llm";
+        appendNoticeCard(
+          "CONTEXT COMPACTED",
+          `${event.compacted_turns} turn(s) compressed (${event.kept_turns} kept) · ~${event.tokens_before} -> ~${event.tokens_after} tokens [${mode}]`
+        );
+      }
       break;
     }
     case "turn_completed": {

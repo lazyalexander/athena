@@ -49,14 +49,18 @@ fn build_workspace_agent(
             r#"{"type":"object","properties":{"text":{"type":"string","description":"Text to echo back"}},"required":["text"]}"#,
         ),
     );
-    Agent::new(
-        SwitchableModel::from_registry(registry),
+    let mut agent = Agent::new(
+        SwitchableModel::from_registry(Arc::clone(&registry)),
         tools,
         AgentConfig::default(),
     )
     .with_skills(skills)
     .with_sandbox_policy(sandbox_policy)
-    .with_cancel_signal(cancel_flag)
+    .with_cancel_signal(cancel_flag);
+    if let Some((cp, cm, comp_model)) = registry.build_compactor_model() {
+        agent = agent.with_labeled_compactor(cp, cm, comp_model);
+    }
+    agent
 }
 
 fn runtime_factory(registry: Arc<ProviderRegistry>) -> AgentFactory<SwitchableModel> {
@@ -67,6 +71,7 @@ fn is_terminal_event(event: &Event) -> bool {
     matches!(
         event,
         Event::TurnCompleted { .. }
+            | Event::CompactionCompleted { .. }
             | Event::PermissionModeChanged { .. }
             | Event::ModelChanged { .. }
             | Event::SandboxChanged { .. }
@@ -124,6 +129,28 @@ fn render_tui_event(event: &Event) {
         Event::ToolFinished { step, result, .. } => {
             let tag = if result.is_error { "err" } else { "ok" };
             println!("  [step {step}] <- [{tag}] {}", result.output);
+        }
+        Event::CompactionStarted { manual, .. } => {
+            let tag = if *manual { "manual" } else { "auto" };
+            println!("  [compaction] starting ({tag})...");
+        }
+        Event::CompactionCompleted {
+            compacted_turns,
+            kept_turns,
+            tokens_before,
+            tokens_after,
+            used_fallback,
+            skipped_reason,
+            ..
+        } => {
+            if let Some(reason) = skipped_reason {
+                println!("  [compaction] skipped: {reason}");
+            } else {
+                let mode = if *used_fallback { "fallback" } else { "llm" };
+                println!(
+                    "  [compaction] {compacted_turns} turn(s) -> summary ({kept_turns} kept), ~{tokens_before} -> ~{tokens_after} tokens [{mode}]"
+                );
+            }
         }
         Event::TurnCompleted {
             reply,
@@ -369,7 +396,7 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /skills, /skill <name|off <name>>, /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
             );
             continue;
         }
@@ -487,6 +514,14 @@ fn main() {
                     name: trimmed.to_string(),
                 }
             }
+        } else if input == "/compact" || input.starts_with("/compact ") {
+            let rest = input.strip_prefix("/compact").unwrap_or("").trim();
+            let (keep_recent_turns, focus) = parse_compact_args(rest);
+            Op::Compact {
+                id: op_id,
+                keep_recent_turns,
+                focus,
+            }
         } else {
             match input {
                 "/exit" => Op::Shutdown { id: op_id },
@@ -531,4 +566,23 @@ fn main() {
     }
 
     manager.release_lock(&session.id, &client_id);
+}
+
+fn parse_compact_args(rest: &str) -> (Option<usize>, Option<String>) {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    if let Ok(n) = first.parse::<usize>() {
+        let focus = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        (Some(n), focus)
+    } else {
+        (None, Some(trimmed.to_string()))
+    }
 }

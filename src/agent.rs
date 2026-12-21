@@ -1,7 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::agent_loop::{ApprovalGate, run_turn, run_turn_with_gate};
+use crate::agent_loop::{AllowAllGate, ApprovalGate, run_turn_with_gate};
+use crate::compaction::{
+    CompactionConfig, CompactionOutcome, CompactionRequest, estimate_tokens,
+    is_context_overflow_error, partition_turns, run_compaction,
+};
 use crate::history::{ConversationHistory, HistoryEntry, SessionMeta, now_millis};
 use crate::model::Model;
 use crate::sandbox::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy};
@@ -10,6 +14,9 @@ use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, Message, PermissionMode, ToolSpec, TurnOutcome,
 };
+
+/// Optional labeled compactor backend override stored inside `Agent`.
+pub type BoxedCompactor = (Option<(String, String)>, Box<dyn Model + Send>);
 
 /// Stateful personal agent holding conversation history, model backend, tools, skills, and sandbox policy.
 pub struct Agent<M: Model> {
@@ -22,6 +29,8 @@ pub struct Agent<M: Model> {
     active_skills: Vec<String>,
     sandbox_policy: SharedSandboxPolicy,
     cancel_flag: Arc<AtomicBool>,
+    compaction_config: CompactionConfig,
+    compactor_override: Option<BoxedCompactor>,
 }
 
 impl<M: Model> Agent<M> {
@@ -37,6 +46,8 @@ impl<M: Model> Agent<M> {
             active_skills: Vec::new(),
             sandbox_policy: SandboxPolicy::default().shared(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            compaction_config: CompactionConfig::default(),
+            compactor_override: None,
         }
     }
 
@@ -75,6 +86,8 @@ impl<M: Model> Agent<M> {
             active_skills,
             sandbox_policy,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            compaction_config: CompactionConfig::default(),
+            compactor_override: None,
         }
     }
 
@@ -97,6 +110,39 @@ impl<M: Model> Agent<M> {
     pub fn with_cancel_signal(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
         self.cancel_flag = cancel_flag;
         self
+    }
+
+    pub fn with_compactor<C: Model + Send + 'static>(mut self, compactor: C) -> Self {
+        self.compactor_override = Some((None, Box::new(compactor)));
+        self
+    }
+
+    pub fn with_labeled_compactor(
+        mut self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        compactor: Box<dyn Model + Send>,
+    ) -> Self {
+        self.compactor_override = Some((Some((provider.into(), model.into())), compactor));
+        self
+    }
+
+    pub fn with_boxed_compactor(mut self, compactor: Option<BoxedCompactor>) -> Self {
+        self.compactor_override = compactor;
+        self
+    }
+
+    pub fn take_compactor(&mut self) -> Option<BoxedCompactor> {
+        self.compactor_override.take()
+    }
+
+    pub fn with_compaction_config(mut self, cfg: CompactionConfig) -> Self {
+        self.compaction_config = cfg;
+        self
+    }
+
+    pub fn compaction_config(&self) -> &CompactionConfig {
+        &self.compaction_config
     }
 
     pub fn skills_registry(&self) -> Option<&SkillRegistry> {
@@ -223,30 +269,22 @@ impl<M: Model> Agent<M> {
     where
         F: FnMut(AgentEvent),
     {
-        let (provider, model, mut turn_ctx) = self.prepare_turn_context();
-        let base_len = turn_ctx.len();
-        let res = run_turn(
-            &mut self.model,
-            &self.tools,
-            &self.config,
-            &mut turn_ctx,
-            input,
-            on_event,
-        );
-        self.commit_turn(&turn_ctx[base_len..], res.is_ok(), &provider, &model);
-        res
+        let mut gate = AllowAllGate;
+        self.prompt_with_gate(input, on_event, &mut gate)
     }
 
     pub fn prompt_with_gate<F, G>(
         &mut self,
         input: &str,
-        on_event: F,
+        mut on_event: F,
         gate: &mut G,
     ) -> Result<TurnOutcome, AgentError>
     where
         F: FnMut(AgentEvent),
         G: ApprovalGate + ?Sized,
     {
+        self.maybe_auto_compact(input, &mut on_event);
+
         let (provider, model, mut turn_ctx) = self.prepare_turn_context();
         let base_len = turn_ctx.len();
         let res = run_turn_with_gate(
@@ -255,22 +293,205 @@ impl<M: Model> Agent<M> {
             &self.config,
             &mut turn_ctx,
             input,
-            on_event,
+            &mut on_event,
             gate,
         );
+
+        // If the initial model request fails with a context overflow before any tool execution,
+        // run an emergency forced compaction and retry cleanly once.
+        if let Err(AgentError::ModelFailure(ref err_msg)) = res
+            && turn_ctx[base_len..].len() <= 1
+            && is_context_overflow_error(err_msg)
+            && self.try_emergency_compact(&mut on_event)
+        {
+            let (retry_provider, retry_model, mut retry_ctx) = self.prepare_turn_context();
+            let retry_base = retry_ctx.len();
+            let retry_res = run_turn_with_gate(
+                &mut self.model,
+                &self.tools,
+                &self.config,
+                &mut retry_ctx,
+                input,
+                &mut on_event,
+                gate,
+            );
+            self.commit_turn(
+                &retry_ctx[retry_base..],
+                retry_res.is_ok(),
+                &retry_provider,
+                &retry_model,
+            );
+            return retry_res;
+        }
+
         self.commit_turn(&turn_ctx[base_len..], res.is_ok(), &provider, &model);
         res
     }
 
+    /// Manually compacts older turns into an append-only `Compaction` summary entry.
+    pub fn compact(&mut self, req: CompactionRequest) -> Result<CompactionOutcome, String> {
+        self.compact_with_events(req, true, |_| {})
+    }
+
+    /// Runs context compaction while emitting `CompactionStarted` / `CompactionCompleted` events.
+    pub fn compact_with_events<F>(
+        &mut self,
+        req: CompactionRequest,
+        manual: bool,
+        mut on_event: F,
+    ) -> Result<CompactionOutcome, String>
+    where
+        F: FnMut(AgentEvent),
+    {
+        let chat_window = self.model.context_window().unwrap_or(32_768);
+        let requested_keep = req
+            .keep_recent_turns
+            .unwrap_or(self.compaction_config.default_keep_recent_turns);
+        let recent_budget = ((chat_window as f64) * self.compaction_config.keep_recent_budget_ratio)
+            .floor() as usize;
+
+        {
+            let (_, turns) = self.history.compaction_window();
+            if turns.is_empty() {
+                return Err("no active conversation turns to compact".to_string());
+            }
+            let (to_compact, to_keep) =
+                partition_turns(&turns, requested_keep, recent_budget.max(512));
+            if to_compact.is_empty() {
+                return Err(format!(
+                    "not enough older turns to compact while keeping {} recent turn(s)",
+                    to_keep.len()
+                ));
+            }
+        }
+
+        on_event(AgentEvent::CompactionStarted { manual });
+
+        let (chat_provider, chat_model) = self.model_label();
+        let (comp_provider, comp_model, outcome) = {
+            let (prev_summary, turns) = self.history.compaction_window();
+            if let Some((label, compactor)) = self.compactor_override.as_mut() {
+                let (cp, cm) = label
+                    .clone()
+                    .or_else(|| compactor.model_label())
+                    .unwrap_or_else(|| (chat_provider.clone(), chat_model.clone()));
+                let out = run_compaction(
+                    compactor,
+                    prev_summary,
+                    &turns,
+                    chat_window,
+                    &req,
+                    &self.compaction_config,
+                    &self.cancel_flag,
+                )?;
+                (cp, cm, out)
+            } else {
+                let out = run_compaction(
+                    &mut self.model,
+                    prev_summary,
+                    &turns,
+                    chat_window,
+                    &req,
+                    &self.compaction_config,
+                    &self.cancel_flag,
+                )?;
+                (chat_provider, chat_model, out)
+            }
+        };
+
+        if outcome.skipped_reason.is_none() {
+            self.history.record_compaction(
+                outcome.summary.clone(),
+                outcome.compacted_up_to_seq,
+                outcome.first_kept_seq,
+                outcome.tokens_before,
+                outcome.tokens_after,
+                &comp_provider,
+                &comp_model,
+                outcome.used_fallback,
+            )?;
+            self.touch_meta();
+        }
+
+        on_event(AgentEvent::CompactionCompleted {
+            compacted_turns: outcome.compacted_turns,
+            kept_turns: outcome.kept_turns,
+            tokens_before: outcome.tokens_before,
+            tokens_after: outcome.tokens_after,
+            used_fallback: outcome.used_fallback,
+            skipped_reason: outcome.skipped_reason.clone(),
+        });
+
+        Ok(outcome)
+    }
+
+    fn maybe_auto_compact<F>(&mut self, pending_input: &str, on_event: &mut F)
+    where
+        F: FnMut(AgentEvent),
+    {
+        let Some(window) = self.model.context_window() else {
+            return;
+        };
+        let (provider, model) = self.model_label();
+        let skill_section = self.rendered_skill_section();
+        let projected_tokens = self.history.estimate_projected_tokens(
+            &provider,
+            &model,
+            skill_section.as_deref(),
+            Some(&self.compaction_config),
+        ) + estimate_tokens(pending_input)
+            + 16;
+        let threshold =
+            ((window as f64) * self.compaction_config.soft_trigger_ratio).floor() as usize;
+        if projected_tokens < threshold {
+            return;
+        }
+
+        let _ = self.compact_with_events(
+            CompactionRequest {
+                keep_recent_turns: None,
+                focus: None,
+                force: false,
+            },
+            false,
+            on_event,
+        );
+    }
+
+    fn try_emergency_compact<F>(&mut self, on_event: &mut F) -> bool
+    where
+        F: FnMut(AgentEvent),
+    {
+        for keep in [Some(1), Some(0)] {
+            let req = CompactionRequest {
+                keep_recent_turns: keep,
+                focus: None,
+                force: true,
+            };
+            if let Ok(out) = self.compact_with_events(req, false, &mut *on_event)
+                && out.skipped_reason.is_none()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rendered_skill_section(&self) -> Option<String> {
+        self.skills
+            .as_ref()
+            .and_then(|reg| reg.render_system_section(&self.active_skills))
+    }
+
     fn prepare_turn_context(&self) -> (String, String, Vec<Message>) {
         let (provider, model) = self.model_label();
-        let skill_section = self
-            .skills
-            .as_ref()
-            .and_then(|reg| reg.render_system_section(&self.active_skills));
-        let ctx =
-            self.history
-                .project_for_model_with_skills(&provider, &model, skill_section.as_deref());
+        let skill_section = self.rendered_skill_section();
+        let ctx = self.history.project_for_model_with_options(
+            &provider,
+            &model,
+            skill_section.as_deref(),
+            Some(&self.compaction_config),
+        );
         (provider, model, ctx)
     }
 

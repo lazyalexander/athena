@@ -35,8 +35,18 @@ impl Model for OllamaModel {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelOutput, String> {
+        self.generate_with_limit(messages, tools, None)
+    }
+
+    fn generate_with_limit(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        max_output_tokens: Option<usize>,
+    ) -> Result<ModelOutput, String> {
         let url = format!("{}/api/chat", self.host);
-        let payload = build_ollama_request(&self.model, messages, tools);
+        let payload =
+            build_ollama_request_with_limit(&self.model, messages, tools, max_output_tokens);
         let body = serde_json::to_string(&payload)
             .map_err(|e| format!("failed to encode ollama request: {e}"))?;
 
@@ -59,6 +69,29 @@ impl Model for OllamaModel {
         }
 
         parse_ollama_response(&text, &mut self.next_call_id)
+    }
+
+    fn context_window(&self) -> Option<usize> {
+        Some(infer_ollama_context_window(&self.model))
+    }
+}
+
+fn infer_ollama_context_window(model: &str) -> usize {
+    if let Ok(raw) = std::env::var("OLLAMA_CONTEXT_WINDOW")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1024
+    {
+        return parsed;
+    }
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("qwen3")
+        || lower.contains("llama3.1")
+        || lower.contains("llama3.2")
+        || lower.contains("gemma3")
+    {
+        32_768
+    } else {
+        16_384
     }
 }
 
@@ -97,6 +130,15 @@ pub fn list_installed_models(host: &str) -> Result<Vec<String>, String> {
 }
 
 pub fn build_ollama_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> Value {
+    build_ollama_request_with_limit(model, messages, tools, None)
+}
+
+pub fn build_ollama_request_with_limit(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    max_output_tokens: Option<usize>,
+) -> Value {
     let encoded_msgs: Vec<Value> = messages
         .iter()
         .map(|msg| match msg.role {
@@ -141,6 +183,9 @@ pub fn build_ollama_request(model: &str, messages: &[Message], tools: &[ToolSpec
         "think": false,
         "messages": encoded_msgs
     });
+    if let Some(limit) = max_output_tokens {
+        req["options"] = json!({ "num_predict": limit });
+    }
 
     if !tools.is_empty() {
         let encoded_tools: Vec<Value> = tools

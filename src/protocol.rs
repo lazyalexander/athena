@@ -71,6 +71,11 @@ pub enum Op {
         id: String,
         name: String,
     },
+    Compact {
+        id: String,
+        keep_recent_turns: Option<usize>,
+        focus: Option<String>,
+    },
     Shutdown {
         id: String,
     },
@@ -89,6 +94,7 @@ impl Op {
             | Self::ListSkills { id }
             | Self::UseSkill { id, .. }
             | Self::DropSkill { id, .. }
+            | Self::Compact { id, .. }
             | Self::Shutdown { id } => id,
         }
     }
@@ -173,6 +179,19 @@ pub enum Event {
         op_id: String,
         step: usize,
         result: ToolResult,
+    },
+    CompactionStarted {
+        op_id: String,
+        manual: bool,
+    },
+    CompactionCompleted {
+        op_id: String,
+        compacted_turns: usize,
+        kept_turns: usize,
+        tokens_before: usize,
+        tokens_after: usize,
+        used_fallback: bool,
+        skipped_reason: Option<String>,
     },
     TurnCompleted {
         op_id: String,
@@ -479,6 +498,30 @@ impl<M: Model> AgentSession<M> {
                 });
                 SessionStatus::Active
             }
+            Op::Compact {
+                id,
+                keep_recent_turns,
+                focus,
+            } => {
+                let op_id = id.clone();
+                let req = crate::compaction::CompactionRequest {
+                    keep_recent_turns,
+                    focus,
+                    force: true,
+                };
+                if let Err(message) = self.agent.compact_with_events(req, true, |ev| {
+                    if let Some(mapped) = map_agent_event(&op_id, ev) {
+                        sink.emit(mapped);
+                    }
+                }) {
+                    sink.emit(Event::Error {
+                        op_id: Some(id),
+                        code: ErrorCode::InvalidConfig,
+                        message,
+                    });
+                }
+                SessionStatus::Active
+            }
             Op::Shutdown { id } => {
                 deny_all_pending(&self.pending_approvals);
                 sink.emit(Event::ShutdownAck { op_id: id });
@@ -543,6 +586,25 @@ fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
             op_id,
             step,
             result,
+        }),
+        AgentEvent::CompactionStarted { manual } => {
+            Some(Event::CompactionStarted { op_id, manual })
+        }
+        AgentEvent::CompactionCompleted {
+            compacted_turns,
+            kept_turns,
+            tokens_before,
+            tokens_after,
+            used_fallback,
+            skipped_reason,
+        } => Some(Event::CompactionCompleted {
+            op_id,
+            compacted_turns,
+            kept_turns,
+            tokens_before,
+            tokens_after,
+            used_fallback,
+            skipped_reason,
         }),
         AgentEvent::TurnEnd { .. } => None,
     }

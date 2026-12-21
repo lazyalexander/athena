@@ -21,6 +21,8 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::ApprovalResolved { .. } => "approval_resolved",
         Event::ToolStarted { .. } => "tool_started",
         Event::ToolFinished { .. } => "tool_finished",
+        Event::CompactionStarted { .. } => "compaction_started",
+        Event::CompactionCompleted { .. } => "compaction_completed",
         Event::TurnCompleted { .. } => "turn_completed",
         Event::HistorySnapshot { .. } => "history_snapshot",
         Event::ToolsList { .. } => "tools_list",
@@ -225,6 +227,40 @@ pub fn event_to_json(event: &Event) -> String {
             out.push(',');
             push_key(&mut out, "result");
             push_tool_result(&mut out, result);
+        }
+        Event::CompactionStarted { op_id, manual } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_bool(&mut out, "manual", *manual);
+        }
+        Event::CompactionCompleted {
+            op_id,
+            compacted_turns,
+            kept_turns,
+            tokens_before,
+            tokens_after,
+            used_fallback,
+            skipped_reason,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "compacted_turns", *compacted_turns);
+            out.push(',');
+            push_kv_usize(&mut out, "kept_turns", *kept_turns);
+            out.push(',');
+            push_kv_usize(&mut out, "tokens_before", *tokens_before);
+            out.push(',');
+            push_kv_usize(&mut out, "tokens_after", *tokens_after);
+            out.push(',');
+            push_kv_bool(&mut out, "used_fallback", *used_fallback);
+            out.push(',');
+            push_key(&mut out, "skipped_reason");
+            match skipped_reason {
+                Some(reason) => push_json_str(&mut out, reason),
+                None => out.push_str("null"),
+            }
         }
         Event::TurnCompleted {
             op_id,

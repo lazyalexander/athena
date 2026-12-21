@@ -1377,6 +1377,30 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 &op_id,
             )
         }
+        ("POST", "/sessions/compact") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let keep_recent_turns = parse_json_usize_field(&body_str, "keep_recent_turns");
+            let focus = parse_json_string_field(&body_str, "focus")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::Compact {
+                    id: op_id.clone(),
+                    keep_recent_turns,
+                    focus,
+                },
+                &op_id,
+            )
+        }
         ("GET", "/tools") => {
             let session_id = query
                 .get("session_id")
@@ -1670,6 +1694,13 @@ fn parse_json_string_field(json: &str, field: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_json_usize_field(json: &str, field: &str) -> Option<usize> {
+    let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    val.get(field)
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
 }
 
 fn write_session_error(stream: &mut TcpStream, err: SessionError) -> io::Result<()> {

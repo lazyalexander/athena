@@ -236,6 +236,17 @@ pub enum AgentEvent {
         step: usize,
         result: ToolResult,
     },
+    CompactionStarted {
+        manual: bool,
+    },
+    CompactionCompleted {
+        compacted_turns: usize,
+        kept_turns: usize,
+        tokens_before: usize,
+        tokens_after: usize,
+        used_fallback: bool,
+        skipped_reason: Option<String>,
+    },
     TurnEnd {
         steps: usize,
         stop_reason: StopReason,

@@ -6,6 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::compaction::{
+    CompactionConfig, TurnGroup, estimate_message_tokens, group_turn_entries, prune_tool_outputs,
+};
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::types::{Message, PermissionMode, Role, ToolResult};
 
@@ -58,6 +61,16 @@ pub enum HistoryEntryKind {
     SkillChange {
         name: String,
         active: bool,
+    },
+    Compaction {
+        summary: String,
+        compacted_up_to_seq: u64,
+        first_kept_seq: u64,
+        tokens_before: usize,
+        tokens_after: usize,
+        compacted_by_provider: String,
+        compacted_by_model: String,
+        used_fallback: bool,
     },
     Reset,
 }
@@ -435,6 +448,68 @@ impl ConversationHistory {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_compaction(
+        &mut self,
+        summary: String,
+        compacted_up_to_seq: u64,
+        first_kept_seq: u64,
+        tokens_before: usize,
+        tokens_after: usize,
+        provider: &str,
+        model: &str,
+        used_fallback: bool,
+    ) -> Result<(), String> {
+        let entry = self.make_entry(
+            provider,
+            model,
+            HistoryEntryKind::Compaction {
+                summary,
+                compacted_up_to_seq,
+                first_kept_seq,
+                tokens_before,
+                tokens_after,
+                compacted_by_provider: provider.to_string(),
+                compacted_by_model: model.to_string(),
+                used_fallback,
+            },
+        );
+        self.store.append_entry(&self.session_id, &entry)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Returns `(latest_compaction_summary, uncompacted_turns)` within the current non-Reset window.
+    pub fn compaction_window(&self) -> (Option<&str>, Vec<TurnGroup<'_>>) {
+        let active = self.active_entries();
+        let latest_comp_pos = active
+            .iter()
+            .rposition(|e| matches!(e.kind, HistoryEntryKind::Compaction { .. }));
+
+        match latest_comp_pos {
+            Some(pos) => {
+                if let HistoryEntryKind::Compaction {
+                    summary,
+                    first_kept_seq,
+                    ..
+                } = &active[pos].kind
+                {
+                    // Collect all turns starting at or after `first_kept_seq` (note: those messages
+                    // were recorded BEFORE the Compaction entry in seq order, plus any newer ones AFTER!).
+                    let tail_start = active
+                        .iter()
+                        .position(|e| e.seq >= *first_kept_seq)
+                        .unwrap_or(pos + 1);
+                    let turns = group_turn_entries(&active[tail_start..]);
+                    (Some(summary.as_str()), turns)
+                } else {
+                    (None, group_turn_entries(active))
+                }
+            }
+            None => (None, group_turn_entries(active)),
+        }
+    }
+
     pub fn record_reset(&mut self, provider: &str, model: &str) -> Result<(), String> {
         let entry = self.make_entry(provider, model, HistoryEntryKind::Reset);
         self.store.append_entry(&self.session_id, &entry)?;
@@ -449,14 +524,46 @@ impl ConversationHistory {
     }
 
     /// Projects active history into a provider-compatible `Vec<Message>`, optionally appending
-    /// discovered skill catalog / pinned skill instructions into the system prompt.
+    /// discovered skill catalog / pinned skill instructions into the system prompt and applying
+    /// active `Compaction` summary + Stage 1 tool-output micro-pruning when requested.
     pub fn project_for_model_with_skills(
         &self,
         target_provider: &str,
         target_model: &str,
         skill_section: Option<&str>,
     ) -> Vec<Message> {
+        self.project_for_model_with_options(target_provider, target_model, skill_section, None)
+    }
+
+    pub fn project_for_model_with_options(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        skill_section: Option<&str>,
+        prune_cfg: Option<&CompactionConfig>,
+    ) -> Vec<Message> {
         let active = self.active_entries();
+        let latest_comp = active.iter().rev().find_map(|e| match &e.kind {
+            HistoryEntryKind::Compaction {
+                summary,
+                first_kept_seq,
+                compacted_up_to_seq,
+                ..
+            } => Some((summary.as_str(), *first_kept_seq, *compacted_up_to_seq)),
+            _ => None,
+        });
+
+        let msg_slice = match latest_comp {
+            Some((_, first_kept_seq, _)) => {
+                let start = active
+                    .iter()
+                    .position(|e| e.seq >= first_kept_seq)
+                    .unwrap_or(active.len());
+                &active[start..]
+            }
+            None => active,
+        };
+
         let has_model_switch = active.iter().any(|entry| match &entry.kind {
             HistoryEntryKind::ModelSwitch { .. } => true,
             HistoryEntryKind::Message { .. } => {
@@ -475,6 +582,11 @@ impl ConversationHistory {
         if let Some(skills_txt) = skill_section.map(str::trim).filter(|s| !s.is_empty()) {
             sys_parts.push(skills_txt.to_string());
         }
+        if let Some((summary, _, up_to_seq)) = latest_comp {
+            sys_parts.push(format!(
+                "<compacted_history up_to_seq=\"{up_to_seq}\">\n{summary}\n</compacted_history>"
+            ));
+        }
         if has_model_switch {
             sys_parts.push(format!(
                 "[Session handoff: continuing conversation under {target_provider}:{target_model}. Prior turns may have been generated by another model; preserve prior tool outputs and follow the active tool definitions.]"
@@ -484,7 +596,7 @@ impl ConversationHistory {
             projected.push(Message::system(sys_parts.join("\n\n")));
         }
 
-        let raw_msgs: Vec<Message> = active
+        let raw_msgs: Vec<Message> = msg_slice
             .iter()
             .filter_map(|e| match &e.kind {
                 HistoryEntryKind::Message { message } if message.role != Role::System => {
@@ -494,8 +606,30 @@ impl ConversationHistory {
             })
             .collect();
 
-        projected.extend(normalize_messages_for_model(&raw_msgs));
+        let pruned = match prune_cfg {
+            Some(cfg) => prune_tool_outputs(
+                &raw_msgs,
+                cfg.micro_prune_keep_turns,
+                cfg.micro_prune_tool_chars,
+            ),
+            None => raw_msgs,
+        };
+
+        projected.extend(normalize_messages_for_model(&pruned));
         projected
+    }
+
+    pub fn estimate_projected_tokens(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        skill_section: Option<&str>,
+        prune_cfg: Option<&CompactionConfig>,
+    ) -> usize {
+        self.project_for_model_with_options(target_provider, target_model, skill_section, prune_cfg)
+            .iter()
+            .map(estimate_message_tokens)
+            .sum()
     }
 
     pub fn save_meta(&mut self, meta: &SessionMeta) -> Result<(), String> {

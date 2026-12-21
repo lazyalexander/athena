@@ -911,17 +911,21 @@ fn release_writer_lock(entry: &mut SessionEntry, session_id: &str, threads: &Thr
 }
 
 fn rebuild_agent_with_history<M: Model>(
-    base: Agent<M>,
+    mut base: Agent<M>,
     history: ConversationHistory,
     meta: SessionMeta,
 ) -> Agent<M> {
     let skills = base.skills_registry().cloned();
     let sandbox_policy = base.sandbox_policy_shared();
     let cancel_signal = base.cancel_signal();
+    let compactor = base.take_compactor();
+    let compaction_config = base.compaction_config().clone();
     let (model_backend, tools, config) = base.into_parts();
     let mut agent = Agent::with_history(model_backend, tools, config, history, Some(meta))
         .with_sandbox_policy(sandbox_policy)
-        .with_cancel_signal(cancel_signal);
+        .with_cancel_signal(cancel_signal)
+        .with_compaction_config(compaction_config)
+        .with_boxed_compactor(compactor);
     if let Some(sk) = skills {
         agent = agent.with_skills(sk);
     }

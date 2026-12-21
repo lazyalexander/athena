@@ -25,6 +25,14 @@ impl Default for DemoModel {
 }
 
 impl Model for DemoModel {
+    fn context_window(&self) -> Option<usize> {
+        Some(16_384)
+    }
+
+    fn supports_llm_compaction(&self) -> bool {
+        false
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],

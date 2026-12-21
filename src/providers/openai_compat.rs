@@ -50,8 +50,18 @@ impl Model for OpenAICompatModel {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelOutput, String> {
+        self.generate_with_limit(messages, tools, None)
+    }
+
+    fn generate_with_limit(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        max_output_tokens: Option<usize>,
+    ) -> Result<ModelOutput, String> {
         let url = format!("{}/chat/completions", self.base_url);
-        let payload = build_openai_request(&self.model, messages, tools);
+        let payload =
+            build_openai_request_with_limit(&self.model, messages, tools, max_output_tokens);
         let body = serde_json::to_string(&payload)
             .map_err(|e| format!("failed to encode request: {e}"))?;
 
@@ -75,9 +85,34 @@ impl Model for OpenAICompatModel {
 
         parse_openai_response(&text)
     }
+
+    fn context_window(&self) -> Option<usize> {
+        Some(infer_openai_compat_context_window(
+            &self.provider_id,
+            &self.model,
+        ))
+    }
+}
+
+fn infer_openai_compat_context_window(_provider_id: &str, model: &str) -> usize {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("gpt-4.1") {
+        128_000
+    } else {
+        64_000
+    }
 }
 
 pub fn build_openai_request(model: &str, messages: &[Message], tools: &[ToolSpec]) -> Value {
+    build_openai_request_with_limit(model, messages, tools, None)
+}
+
+pub fn build_openai_request_with_limit(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    max_output_tokens: Option<usize>,
+) -> Value {
     let encoded_msgs: Vec<Value> = messages
         .iter()
         .map(|msg| match msg.role {
@@ -125,6 +160,9 @@ pub fn build_openai_request(model: &str, messages: &[Message], tools: &[ToolSpec
         "model": model,
         "messages": encoded_msgs
     });
+    if let Some(limit) = max_output_tokens {
+        req["max_tokens"] = json!(limit);
+    }
 
     if !tools.is_empty() {
         let encoded_tools: Vec<Value> = tools
