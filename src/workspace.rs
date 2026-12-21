@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -74,7 +75,11 @@ impl Workspace {
             }
         }
 
-        if normalized.exists() {
+        // Reject dangling symlinks and resolve existing paths canonically.
+        if let Ok(meta) = fs::symlink_metadata(&normalized) {
+            if meta.file_type().is_symlink() && !normalized.exists() {
+                return Err("dangling symlink is not allowed inside workspace".into());
+            }
             let real = fs::canonicalize(&normalized)
                 .map_err(|e| format!("failed to resolve path: {e}"))?;
             if !real.starts_with(&self.root) {
@@ -83,17 +88,39 @@ impl Workspace {
             return Ok(real);
         }
 
-        if let Some(parent) = normalized.parent()
-            && parent.exists()
-        {
-            let real_parent = fs::canonicalize(parent)
-                .map_err(|e| format!("failed to resolve parent path: {e}"))?;
-            if !real_parent.starts_with(&self.root) {
-                return Err("symlink parent escapes workspace root".into());
+        // For non-existent targets, walk upward to the deepest existing ancestor,
+        // verify it stays inside `self.root` after canonicalization, and rebuild
+        // the resolved path from that canonical ancestor so internal symlinks
+        // (e.g. `link -> .git/hooks`) cannot bypass protected-path guards.
+        let mut cursor = normalized.as_path();
+        let mut suffix: Vec<OsString> = Vec::new();
+        while !cursor.exists() {
+            if let Ok(meta) = fs::symlink_metadata(cursor)
+                && meta.file_type().is_symlink()
+            {
+                return Err("dangling symlink ancestor is not allowed inside workspace".into());
             }
+            let Some(name) = cursor.file_name() else {
+                return Err("path escapes workspace root".into());
+            };
+            suffix.push(name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                return Err("path escapes workspace root".into());
+            };
+            cursor = parent;
         }
 
-        Ok(normalized)
+        let real_ancestor = fs::canonicalize(cursor)
+            .map_err(|e| format!("failed to resolve ancestor path: {e}"))?;
+        if !real_ancestor.starts_with(&self.root) {
+            return Err("symlink ancestor escapes workspace root".into());
+        }
+
+        let mut resolved = real_ancestor;
+        for part in suffix.into_iter().rev() {
+            resolved.push(part);
+        }
+        Ok(resolved)
     }
 
     pub fn list_entries(&self, rel: &str) -> Result<Vec<String>, String> {
@@ -171,7 +198,22 @@ fn is_protected_write_target(ws_root: &Path, target: &Path) -> bool {
     ];
     protected_prefixes
         .iter()
-        .any(|p| rel == *p || rel.starts_with(p))
+        .any(|p| path_starts_with_ignore_ascii_case(rel, p))
+}
+
+fn path_starts_with_ignore_ascii_case(path: &Path, prefix: &Path) -> bool {
+    let mut path_comps = path.components();
+    for p_comp in prefix.components() {
+        let Some(t_comp) = path_comps.next() else {
+            return false;
+        };
+        let p_str = p_comp.as_os_str().to_string_lossy();
+        let t_str = t_comp.as_os_str().to_string_lossy();
+        if !p_str.eq_ignore_ascii_case(&t_str) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Extracts a string argument from either a JSON object `{"path": "..."}` or a plain string.

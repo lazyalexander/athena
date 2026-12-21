@@ -1393,10 +1393,12 @@ workspaceForm.addEventListener("submit", async (e) => {
 
 window.addEventListener("pagehide", () => {
   if (lockedByOther === null && activeSessionId) {
-    navigator.sendBeacon(
-      "/sessions/release",
-      JSON.stringify({ session_id: activeSessionId, client_id: clientId })
-    );
+    void fetch("/sessions/release", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: activeSessionId, client_id: clientId }),
+      keepalive: true,
+    });
   }
 });
 

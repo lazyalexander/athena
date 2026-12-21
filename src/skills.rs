@@ -1,12 +1,17 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::tool::{FnTool, ToolRegistry};
 use crate::workspace::extract_string_arg;
+
+const MAX_SKILL_BYTES: usize = 128 * 1024;
+const MAX_SIBLING_DEPTH: usize = 5;
+const MAX_SIBLING_FILES: usize = 200;
 
 /// Origin scope of a discovered `SKILL.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,24 +224,48 @@ fn scan_root(root: &Path, scope: SkillScope, out: &mut BTreeMap<String, SkillDoc
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return;
+    };
     let mut subdirs: Vec<PathBuf> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() || !ft.is_dir() {
+                return None;
+            }
+            let p = e.path();
+            let hidden = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|n| n.starts_with('.'));
+            if hidden {
+                return None;
+            }
+            let real_dir = fs::canonicalize(&p).ok()?;
+            if !real_dir.starts_with(&canonical_root) {
+                return None;
+            }
+            Some(real_dir)
         })
         .collect();
     subdirs.sort();
 
     for dir in subdirs {
         let skill_md = dir.join("SKILL.md");
-        if !skill_md.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&skill_md) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&skill_md) else {
+        let Ok(real_md) = fs::canonicalize(&skill_md) else {
+            continue;
+        };
+        if !real_md.starts_with(&canonical_root) {
+            continue;
+        }
+        let Some(raw) = read_bounded_utf8(&real_md, MAX_SKILL_BYTES) else {
             continue;
         };
         let fallback_name = dir
@@ -249,7 +278,7 @@ fn scan_root(root: &Path, scope: SkillScope, out: &mut BTreeMap<String, SkillDoc
         };
 
         let mut sibling_files = Vec::new();
-        collect_sibling_files(&dir, &dir, &mut sibling_files);
+        collect_sibling_files(&dir, &dir, 0, &mut sibling_files);
         sibling_files.sort();
 
         let key = name.to_ascii_lowercase();
@@ -260,7 +289,7 @@ fn scan_root(root: &Path, scope: SkillScope, out: &mut BTreeMap<String, SkillDoc
                     name,
                     description,
                     scope,
-                    path: skill_md.display().to_string(),
+                    path: real_md.display().to_string(),
                     dir: dir.display().to_string(),
                     sibling_files,
                 },
@@ -270,11 +299,35 @@ fn scan_root(root: &Path, scope: SkillScope, out: &mut BTreeMap<String, SkillDoc
     }
 }
 
-fn collect_sibling_files(base: &Path, current: &Path, out: &mut Vec<String>) {
+fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn collect_sibling_files(base: &Path, current: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth >= MAX_SIBLING_DEPTH || out.len() >= MAX_SIBLING_FILES {
+        return;
+    }
     let Ok(entries) = fs::read_dir(current) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_SIBLING_FILES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -282,9 +335,9 @@ fn collect_sibling_files(base: &Path, current: &Path, out: &mut Vec<String>) {
         if fname.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
-            collect_sibling_files(base, &path, out);
-        } else if path.is_file()
+        if ft.is_dir() {
+            collect_sibling_files(base, &path, depth + 1, out);
+        } else if ft.is_file()
             && fname != "SKILL.md"
             && let Ok(rel) = path.strip_prefix(base)
         {

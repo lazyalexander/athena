@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -86,12 +87,38 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy, run_tmp_dir: Option<&Path>
 
         if !policy.protected_rel_paths.is_empty() {
             sb.push_str("(deny file-write*\n");
+            let mut protected_parents = BTreeSet::new();
             for rel in &policy.protected_rel_paths {
                 let target = ws_root.join(rel);
                 let resolved = canonical_or_raw(&target);
                 push_subpath(&mut sb, &resolved);
+
+                // Collect intermediate directories (e.g. `.git`, `.athena`) between `ws_root`
+                // and the protected leaf so `mv .git .git_tmp` cannot bypass child denials.
+                let mut cur = rel.parent();
+                while let Some(parent_rel) = cur {
+                    if parent_rel.as_os_str().is_empty() {
+                        break;
+                    }
+                    let parent_abs = canonical_or_raw(&ws_root.join(parent_rel));
+                    protected_parents.insert(parent_abs);
+                    cur = parent_rel.parent();
+                }
             }
             sb.push_str(")\n\n");
+
+            if !protected_parents.is_empty() {
+                sb.push_str("(deny file-write-unlink\n");
+                for parent in &protected_parents {
+                    push_literal(&mut sb, parent);
+                }
+                sb.push_str(")\n");
+                sb.push_str("(deny file-write-mode\n");
+                for parent in &protected_parents {
+                    push_literal(&mut sb, parent);
+                }
+                sb.push_str(")\n\n");
+            }
         }
     }
 
@@ -126,6 +153,12 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
 
 fn push_subpath(out: &mut String, path: &Path) {
     out.push_str("  (subpath \"");
+    out.push_str(&escape_sbpl_str(&path.display().to_string()));
+    out.push_str("\")\n");
+}
+
+fn push_literal(out: &mut String, path: &Path) {
+    out.push_str("  (literal \"");
     out.push_str(&escape_sbpl_str(&path.display().to_string()));
     out.push_str("\")\n");
 }

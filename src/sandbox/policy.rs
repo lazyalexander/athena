@@ -141,6 +141,8 @@ impl SandboxPolicy {
                 ".aws",
                 ".gnupg",
                 ".kube",
+                ".cargo/credentials",
+                ".cargo/credentials.toml",
                 "Library/Keychains",
                 "Library/Application Support/Google/Chrome",
                 "Library/Application Support/BraveSoftware",
@@ -198,10 +200,26 @@ impl SandboxPolicy {
         out
     }
 
-    /// Returns true if `rel_path` falls under one of the protected workspace subpaths.
+    /// Returns true if `rel_path` falls under one of the protected workspace subpaths
+    /// (ASCII case-insensitive so macOS APFS cannot bypass via `.GIT/...`).
     pub fn is_protected_workspace_rel(&self, rel: &Path) -> bool {
         self.protected_rel_paths
             .iter()
-            .any(|p| rel == p || rel.starts_with(p))
+            .any(|p| path_starts_with_ignore_ascii_case(rel, p))
     }
+}
+
+fn path_starts_with_ignore_ascii_case(path: &Path, prefix: &Path) -> bool {
+    let mut path_comps = path.components();
+    for p_comp in prefix.components() {
+        let Some(t_comp) = path_comps.next() else {
+            return false;
+        };
+        let p_str = p_comp.as_os_str().to_string_lossy();
+        let t_str = t_comp.as_os_str().to_string_lossy();
+        if !p_str.eq_ignore_ascii_case(&t_str) {
+            return false;
+        }
+    }
+    true
 }

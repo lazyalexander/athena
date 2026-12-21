@@ -290,3 +290,48 @@ fn protocol_skill_ops_emit_events_and_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn skill_discovery_blocks_symlinks_and_sibling_loops() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("athena_skills_sec");
+    let skills_root = root.join("ws/.athena/skills");
+    let secret = root.join("host_secret.txt");
+    fs::write(&secret, "TOP_SECRET_PRIVATE_KEY").unwrap();
+
+    // 1. Symlinked SKILL.md pointing outside the skills root.
+    fs::create_dir_all(skills_root.join("leak")).unwrap();
+    symlink(&secret, skills_root.join("leak/SKILL.md")).unwrap();
+
+    // 2. Symlinked skill directory pointing outside.
+    let external_skill = root.join("ext_skill");
+    fs::create_dir_all(&external_skill).unwrap();
+    fs::write(
+        external_skill.join("SKILL.md"),
+        "---\nname: ext\ndescription: outside\n---\nExternal body.",
+    )
+    .unwrap();
+    symlink(&external_skill, skills_root.join("ext_link")).unwrap();
+
+    // 3. Valid skill with a cyclic directory symlink in its sibling files.
+    let safe_dir = skills_root.join("safe");
+    fs::create_dir_all(&safe_dir).unwrap();
+    fs::write(
+        safe_dir.join("SKILL.md"),
+        "---\nname: safe\ndescription: Legitimate skill\n---\nSafe instructions.",
+    )
+    .unwrap();
+    symlink(&safe_dir, safe_dir.join("loop")).unwrap();
+
+    let registry = SkillRegistry::with_roots(vec![skills_root], Vec::new());
+    let specs = registry.specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].name, "safe");
+    assert!(specs[0].sibling_files.is_empty());
+    assert!(registry.find("leak").is_none());
+    assert!(registry.find("ext").is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}

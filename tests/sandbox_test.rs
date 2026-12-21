@@ -143,6 +143,24 @@ fn macos_seatbelt_enforces_workspace_write_readonly_secrets_and_cancel() {
     assert_ne!(res_prot.exit_code, 0);
     assert!(res_prot.sandbox_blocked, "stderr: {}", res_prot.stderr);
 
+    // 3b. Renaming protected parent directories (.athena / .git) cannot bypass child write denials.
+    fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+    let spec_mv_git = CommandSpec::shell("mv .git .git_tmp", &ws, Some(5000));
+    let res_mv_git = runner.run(&spec_mv_git, &policy, &cancel).unwrap();
+    assert_ne!(res_mv_git.exit_code, 0);
+    assert!(res_mv_git.sandbox_blocked, "stderr: {}", res_mv_git.stderr);
+    assert!(ws.join(".git").exists());
+
+    let spec_mv_athena = CommandSpec::shell("mv .athena .athena_tmp", &ws, Some(5000));
+    let res_mv_athena = runner.run(&spec_mv_athena, &policy, &cancel).unwrap();
+    assert_ne!(res_mv_athena.exit_code, 0);
+    assert!(
+        res_mv_athena.sandbox_blocked,
+        "stderr: {}",
+        res_mv_athena.stderr
+    );
+    assert!(ws.join(".athena").exists());
+
     // 4. Reading denied secret dir is blocked by kernel Seatbelt.
     let spec_secret = CommandSpec::shell(
         format!("cat '{}'", secret_dir.join("id_rsa").display()),
@@ -319,4 +337,47 @@ fn agent_run_command_obeys_dynamic_sandbox_mode_and_persists_across_restart() {
     std::thread::sleep(Duration::from_millis(20));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_blocks_symlink_escapes_and_case_insensitive_protected_paths() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("athena_ws_sec");
+    let ws_dir = root.join("ws");
+    let outside_dir = root.join("outside");
+    fs::create_dir_all(ws_dir.join(".git/hooks")).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. Dangling symlink pointing outside workspace.
+    let outside_file = outside_dir.join("pwned.txt");
+    symlink(&outside_file, ws_dir.join("dangling_out")).unwrap();
+
+    // 2. Directory symlink pointing outside workspace (multi-level non-existent child).
+    symlink(&outside_dir, ws_dir.join("escape_dir")).unwrap();
+
+    // 3. Internal symlink pointing into protected `.git/hooks`.
+    symlink(ws_dir.join(".git/hooks"), ws_dir.join("hook_link")).unwrap();
+
+    let ws = Workspace::open("ws-sec", &ws_dir).unwrap();
+
+    assert!(ws.write_file("dangling_out", "bad").is_err());
+    assert!(!outside_file.exists());
+
+    assert!(ws.write_file("escape_dir/sub/pwn.txt", "bad").is_err());
+    assert!(!outside_dir.join("sub/pwn.txt").exists());
+
+    assert!(ws.write_file("hook_link/pre-commit", "#!/bin/sh").is_err());
+    assert!(!ws_dir.join(".git/hooks/pre-commit").exists());
+
+    // 4. Case-insensitive protected paths (macOS APFS bypass guard).
+    assert!(ws.write_file(".GIT/hooks/pre-commit", "#!/bin/sh").is_err());
+    assert!(ws.write_file(".Athena/sessions/evil.json", "{}").is_err());
+
+    let policy = SandboxPolicy::for_workspace(&ws_dir);
+    assert!(policy.is_protected_workspace_rel(std::path::Path::new(".GIT/config")));
+    assert!(policy.is_protected_workspace_rel(std::path::Path::new(".Athena/sessions/a.jsonl")));
+
+    let _ = fs::remove_dir_all(&root);
 }

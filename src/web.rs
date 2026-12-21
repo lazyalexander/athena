@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::model::Model;
 use crate::protocol::{Event, Op};
@@ -207,6 +208,8 @@ struct SharedState {
     next_client_id: AtomicUsize,
     next_conn_id: AtomicU64,
     shutting_down: AtomicBool,
+    auth_token: String,
+    bound_port: u16,
 }
 
 impl SharedState {
@@ -349,6 +352,8 @@ impl WebServer {
             next_client_id: AtomicUsize::new(1),
             next_conn_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
+            auth_token: generate_auth_token(),
+            bound_port: bound_addr.port(),
         });
 
         let broadcaster_state = Arc::clone(&state);
@@ -412,6 +417,11 @@ impl WebServer {
         self.addr
     }
 
+    /// Returns the per-launch secret token required by API and SSE endpoints.
+    pub fn auth_token(&self) -> &str {
+        &self.state.auth_token
+    }
+
     pub fn serve(&self) -> io::Result<()> {
         for incoming in self.listener.incoming() {
             if self.state.shutting_down.load(Ordering::Relaxed) {
@@ -458,6 +468,11 @@ struct HttpRequest {
     method: String,
     path: String,
     content_type: String,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    cookie: Option<String>,
+    auth_header: Option<String>,
     body: Vec<u8>,
 }
 
@@ -466,39 +481,88 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
         return Ok(());
     };
 
+    // Block DNS rebinding on every route (including static assets).
+    if !is_allowed_host(req.host.as_deref(), state.bound_port) {
+        return write_json(
+            &mut stream,
+            "403 Forbidden",
+            r#"{"ok":false,"error":"forbidden_host"}"#,
+        );
+    }
+
     let (path, query) = match req.path.split_once('?') {
         Some((p, q)) => (p, parse_query(q)),
         None => (req.path.as_str(), HashMap::new()),
     };
 
+    // Static assets (never loaded from implicit CWD to prevent untrusted-repo JS hijacking).
     match (req.method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            let html = load_asset("web/index.html", EMBEDDED_HTML);
-            write_response(
+            let html = load_asset("index.html", EMBEDDED_HTML);
+            let set_cookie = format!(
+                "Set-Cookie: athena_token={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                state.auth_token
+            );
+            return write_response_with_headers(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
+                &set_cookie,
                 html.as_bytes(),
-            )
+            );
         }
         ("GET", "/styles.css") => {
-            let css = load_asset("web/styles.css", EMBEDDED_CSS);
-            write_response(
+            let css = load_asset("styles.css", EMBEDDED_CSS);
+            return write_response(
                 &mut stream,
                 "200 OK",
                 "text/css; charset=utf-8",
                 css.as_bytes(),
-            )
+            );
         }
         ("GET", "/app.js") => {
-            let js = load_asset("web/dist/app.js", EMBEDDED_JS);
-            write_response(
+            let js = load_asset("dist/app.js", EMBEDDED_JS);
+            return write_response(
                 &mut stream,
                 "200 OK",
                 "application/javascript; charset=utf-8",
                 js.as_bytes(),
-            )
+            );
         }
+        _ => {}
+    }
+
+    // Cross-origin & CSRF checks for all API and SSE endpoints.
+    if !is_allowed_origin(req.origin.as_deref(), state.bound_port) {
+        return write_json(
+            &mut stream,
+            "403 Forbidden",
+            r#"{"ok":false,"error":"forbidden_origin"}"#,
+        );
+    }
+    if !is_allowed_fetch_site(req.sec_fetch_site.as_deref()) {
+        return write_json(
+            &mut stream,
+            "403 Forbidden",
+            r#"{"ok":false,"error":"forbidden_cross_site"}"#,
+        );
+    }
+    if !is_authorized(&req, &state.auth_token) {
+        return write_json(
+            &mut stream,
+            "401 Unauthorized",
+            r#"{"ok":false,"error":"unauthorized"}"#,
+        );
+    }
+    if req.method == "POST" && !is_json_content_type(&req.content_type) {
+        return write_json(
+            &mut stream,
+            "415 Unsupported Media Type",
+            r#"{"ok":false,"error":"content_type_must_be_json"}"#,
+        );
+    }
+
+    match (req.method.as_str(), path) {
         ("GET", "/providers") => {
             let list = ProviderRegistry::from_env().descriptors();
             write_json(&mut stream, "200 OK", &providers_to_json(&list))
@@ -1501,11 +1565,16 @@ fn dispatch_web_op(
 }
 
 fn load_asset(rel_path: &str, fallback: &str) -> String {
-    let path = Path::new(rel_path);
-    if path.is_file()
-        && let Ok(content) = fs::read_to_string(path)
-    {
-        return content;
+    if let Ok(dev_dir) = env::var("ATHENA_DEV_ASSETS_DIR") {
+        let trimmed = dev_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed).join(rel_path);
+            if candidate.is_file()
+                && let Ok(content) = fs::read_to_string(candidate)
+            {
+                return content;
+            }
+        }
     }
     fallback.to_string()
 }
@@ -1525,8 +1594,18 @@ fn write_response(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    write_response_with_headers(stream, status, content_type, "", body)
+}
+
+fn write_response_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\n{extra_headers}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -1535,6 +1614,7 @@ fn write_response(
 }
 
 fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
 
@@ -1566,12 +1646,28 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
 
     let mut content_length = 0usize;
     let mut content_type = String::new();
+    let mut host = None;
+    let mut origin = None;
+    let mut sec_fetch_site = None;
+    let mut cookie = None;
+    let mut auth_header = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                content_length = val.parse::<usize>().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("content-type") {
-                content_type = v.trim().to_string();
+                content_type = val.to_string();
+            } else if k.eq_ignore_ascii_case("host") {
+                host = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("cookie") {
+                cookie = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("x-athena-token") {
+                auth_header = Some(val.to_string());
             }
         }
     }
@@ -1600,8 +1696,119 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
         method,
         path,
         content_type,
+        host,
+        origin,
+        sec_fetch_site,
+        cookie,
+        auth_header,
         body,
     }))
+}
+
+fn generate_auth_token() -> String {
+    let mut bytes = [0u8; 32];
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+            ^ (std::process::id() as u64).rotate_left(17);
+        for chunk in bytes.chunks_mut(8) {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn is_allowed_host(host: Option<&str>, bound_port: u16) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let (name, port) = if let Some(rest) = lower.strip_prefix("[::1]") {
+        match rest {
+            "" => ("[::1]", None),
+            _ if rest.starts_with(':') => ("[::1]", Some(&rest[1..])),
+            _ => return false,
+        }
+    } else if let Some((h, p)) = lower.split_once(':') {
+        (h, Some(p))
+    } else {
+        (lower.as_str(), None)
+    };
+
+    if !matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => p.parse::<u16>().ok() == Some(bound_port),
+    }
+}
+
+fn is_allowed_origin(origin: Option<&str>, bound_port: u16) -> bool {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower == format!("http://127.0.0.1:{bound_port}")
+        || lower == format!("http://localhost:{bound_port}")
+        || lower == format!("http://[::1]:{bound_port}")
+}
+
+fn is_allowed_fetch_site(sec_fetch_site: Option<&str>) -> bool {
+    let Some(raw) = sec_fetch_site.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    raw.eq_ignore_ascii_case("same-origin") || raw.eq_ignore_ascii_case("none")
+}
+
+fn is_json_content_type(content_type: &str) -> bool {
+    let media = content_type.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("application/json")
+}
+
+fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
+    if let Some(header_tok) = req.auth_header.as_deref()
+        && constant_time_eq(header_tok.as_bytes(), expected_token.as_bytes())
+    {
+        return true;
+    }
+    if let Some(cookie_hdr) = req.cookie.as_deref() {
+        for part in cookie_hdr.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k.trim() == "athena_token"
+                && constant_time_eq(v.trim().as_bytes(), expected_token.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

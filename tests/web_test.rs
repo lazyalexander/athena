@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,6 +46,14 @@ fn temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+thread_local! {
+    static TEST_AUTH_TOKEN: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn current_token() -> String {
+    TEST_AUTH_TOKEN.with(|t| t.borrow().clone())
+}
+
 fn http_request(addr: SocketAddr, raw_req: &str) -> String {
     let mut stream = TcpStream::connect(addr).expect("connect to web server");
     stream
@@ -58,9 +67,16 @@ fn http_request(addr: SocketAddr, raw_req: &str) -> String {
     response
 }
 
+fn auth_get(addr: SocketAddr, path: &str) -> String {
+    let token = current_token();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\n\r\n");
+    http_request(addr, &req)
+}
+
 fn json_post(addr: SocketAddr, path: &str, body: &str) -> String {
+    let token = current_token();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     http_request(addr, &req)
@@ -146,6 +162,8 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     let server =
         WebServer::bind_workspace(&ws_dir, factory, "127.0.0.1:0").expect("bind ephemeral port");
     let addr = server.local_addr();
+    let token = server.auth_token().to_string();
+    TEST_AUTH_TOKEN.with(|t| *t.borrow_mut() = token.clone());
     let shutdown = server.shutdown_handle();
     let server_thread = thread::spawn(move || server.serve());
 
@@ -153,12 +171,13 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     let html_res = http_request(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(html_res.starts_with("HTTP/1.1 200 OK"));
     assert!(html_res.contains("<title>Athena"));
+    assert!(html_res.contains("Set-Cookie: athena_token="));
 
     let js_res = http_request(addr, "GET /app.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(js_res.starts_with("HTTP/1.1 200 OK"));
     assert!(js_res.contains("EventSource"));
 
-    let state_res = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let state_res = auth_get(addr, "/state");
     assert!(state_res.starts_with("HTTP/1.1 200 OK"));
     assert!(state_res.contains("\"permission_mode\":\"when_necessary\""));
 
@@ -169,7 +188,10 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
         .unwrap();
     sse_tab1
         .write_all(
-            b"GET /events?session_id=sess-1&client_id=tab-1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!(
+                "GET /events?session_id=sess-1&client_id=tab-1 HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .unwrap();
     sse_tab1.flush().unwrap();
@@ -185,7 +207,10 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
         .unwrap();
     sse_tab2
         .write_all(
-            b"GET /events?session_id=sess-1&client_id=tab-2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            format!(
+                "GET /events?session_id=sess-1&client_id=tab-2 HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .unwrap();
     sse_tab2.flush().unwrap();
@@ -348,11 +373,11 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     assert!(del_ok.starts_with("HTTP/1.1 200 OK"));
     assert!(del_ok.contains(&format!(r#""deleted":"{s2_id}""#)));
 
-    let state_after_del = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let state_after_del = auth_get(addr, "/state");
     assert!(!state_after_del.contains(&s2_id));
 
     // 10. Thread manager endpoints: GET /threads, POST /sessions/interrupt, POST /sessions/restart, POST /threads/park.
-    let threads_res = http_request(addr, "GET /threads HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let threads_res = auth_get(addr, "/threads");
     assert!(threads_res.starts_with("HTTP/1.1 200 OK"));
     assert!(threads_res.contains("\"name\":\"athena-sess-1\""));
     assert!(threads_res.contains("\"kind\":\"session\""));
@@ -384,10 +409,7 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     )
     .unwrap();
 
-    let skills_res = http_request(
-        addr,
-        "GET /skills?session_id=sess-1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    );
+    let skills_res = auth_get(addr, "/skills?session_id=sess-1");
     assert!(skills_res.starts_with("HTTP/1.1 200 OK"));
     assert!(skills_res.contains("\"name\":\"git-tidy\""));
 
@@ -420,7 +442,7 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     assert!(ev_sb.contains("\"mode\":\"read_only\""));
     assert!(ev_sb.contains("\"network\":\"localhost\""));
 
-    let state_after_sb = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let state_after_sb = auth_get(addr, "/state");
     assert!(state_after_sb.contains("\"sandbox_mode\":\"read_only\""));
     assert!(state_after_sb.contains("\"network_access\":\"localhost\""));
 
@@ -437,13 +459,85 @@ fn serves_assets_enforces_locks_and_handles_out_of_band_approvals() {
     assert!(ev_comp_done.contains("\"kept_turns\":1"));
     assert!(ev_comp_done.contains("\"skipped_reason\":null"));
 
-    let hist_res = http_request(
-        addr,
-        "GET /history?session_id=sess-1&client_id=tab-1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    );
+    let hist_res = auth_get(addr, "/history?session_id=sess-1&client_id=tab-1");
     assert!(hist_res.starts_with("HTTP/1.1 200 OK"));
     let ev_hist = read_sse_until(&mut reader1, "\"type\":\"history_snapshot\"");
     assert!(ev_hist.contains("\"kind\":\"compaction\""));
+
+    shutdown.shutdown();
+    let _ = server_thread.join();
+    let _ = fs::remove_dir_all(&ws_dir);
+}
+
+#[test]
+fn web_server_enforces_auth_host_origin_and_content_type() {
+    let ws_dir = temp_dir("athena_web_sec");
+    let factory: AgentFactory<ScriptedWebModel> = Box::new(|_ws: &Workspace| {
+        Agent::new(
+            ScriptedWebModel {
+                responses: Arc::new(Mutex::new(VecDeque::new())),
+            },
+            ToolRegistry::new(),
+            AgentConfig::default(),
+        )
+    });
+
+    let server =
+        WebServer::bind_workspace(&ws_dir, factory, "127.0.0.1:0").expect("bind ephemeral port");
+    let addr = server.local_addr();
+    let token = server.auth_token().to_string();
+    let shutdown = server.shutdown_handle();
+    let server_thread = thread::spawn(move || server.serve());
+
+    // 1. DNS rebinding host is rejected with 403 even on GET /.
+    let bad_host = http_request(addr, "GET / HTTP/1.1\r\nHost: evil.com\r\n\r\n");
+    assert!(bad_host.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 2. Unauthenticated API call is rejected with 401.
+    let no_auth = http_request(addr, "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(no_auth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 3. SameSite=Strict cookie from GET / authorizes /state.
+    let index = http_request(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(index.contains(&format!(
+        "Set-Cookie: athena_token={token}; HttpOnly; SameSite=Strict; Path=/"
+    )));
+    let cookie_auth = http_request(
+        addr,
+        &format!("GET /state HTTP/1.1\r\nHost: localhost\r\nCookie: athena_token={token}\r\n\r\n"),
+    );
+    assert!(cookie_auth.starts_with("HTTP/1.1 200 OK"));
+
+    // 4. Cross-origin Origin header is rejected with 403.
+    let body = r#"{"session_id":"sess-1","client_id":"evil","input":"hi"}"#;
+    let bad_origin = http_request(
+        addr,
+        &format!(
+            "POST /prompt HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.com\r\nX-Athena-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(bad_origin.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 5. Sec-Fetch-Site: cross-site is rejected with 403.
+    let cross_site = http_request(
+        addr,
+        &format!(
+            "POST /prompt HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nX-Athena-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(cross_site.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 6. CORS simple request with text/plain is rejected with 415.
+    let text_plain = http_request(
+        addr,
+        &format!(
+            "POST /prompt HTTP/1.1\r\nHost: localhost\r\nX-Athena-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(text_plain.starts_with("HTTP/1.1 415 Unsupported Media Type"));
 
     shutdown.shutdown();
     let _ = server_thread.join();
