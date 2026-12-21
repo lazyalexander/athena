@@ -1,7 +1,7 @@
 use crate::model::Model;
 use crate::types::{Message, ModelOutput, Role, ToolCall, ToolSpec};
 
-/// Built-in deterministic demo model wired to local tools (`list_files`, `read_file`, `write_file`, `unix_time`, `echo`).
+/// Built-in deterministic demo model wired to local tools (`list_files`, `find_files`, `grep_files`, `read_file`, `write_file`, `current_time`).
 pub struct DemoModel {
     next_call_id: usize,
 }
@@ -50,8 +50,30 @@ impl Model for DemoModel {
                 "",
                 vec![ToolCall {
                     id: self.next_id(),
-                    name: "unix_time".to_string(),
+                    name: "current_time".to_string(),
                     args: String::new(),
+                }],
+            ));
+        }
+
+        if let Some(pattern) = input.strip_prefix("find ") {
+            return Ok(ModelOutput::with_tools(
+                "",
+                vec![ToolCall {
+                    id: self.next_id(),
+                    name: "find_files".to_string(),
+                    args: pattern.trim().to_string(),
+                }],
+            ));
+        }
+
+        if let Some(query) = input.strip_prefix("grep ") {
+            return Ok(ModelOutput::with_tools(
+                "",
+                vec![ToolCall {
+                    id: self.next_id(),
+                    name: "grep_files".to_string(),
+                    args: query.trim().to_string(),
                 }],
             ));
         }
@@ -93,19 +115,8 @@ impl Model for DemoModel {
             }
         }
 
-        if let Some(rest) = input.strip_prefix("echo ") {
-            return Ok(ModelOutput::with_tools(
-                "",
-                vec![ToolCall {
-                    id: self.next_id(),
-                    name: "echo".to_string(),
-                    args: rest.to_string(),
-                }],
-            ));
-        }
-
         Ok(ModelOutput::text(format!(
-            "[demo] received: {input}\nTry: 'ls', 'read Cargo.toml', 'write .athena-note.txt hello', 'echo hello', 'time'"
+            "[demo] received: {input}\nTry: 'ls', 'find *.rs', 'grep Athena', 'read Cargo.toml', 'write .athena-note.txt hello', 'time'"
         )))
     }
 }

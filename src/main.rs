@@ -8,8 +8,8 @@ use athena::wire::event_to_json;
 use athena::{
     Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, NetworkAccess, Op,
     PermissionMode, ProviderRegistry, SandboxMode, SandboxPolicy, SessionManager, SkillRegistry,
-    StopReason, SwitchableModel, ToolRegistry, WebServer, Workspace, extract_string_arg,
-    register_sandbox_tools, register_skill_tool, register_workspace_tools,
+    StopReason, SwitchableModel, ToolRegistry, WebServer, Workspace, register_sandbox_tools,
+    register_skill_tool, register_workspace_tools_with_sandbox,
 };
 
 fn build_workspace_agent(
@@ -20,7 +20,11 @@ fn build_workspace_agent(
     let sandbox_policy = SandboxPolicy::for_workspace(&ws.root).shared();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut tools = ToolRegistry::new();
-    register_workspace_tools(&mut tools, ws.clone());
+    register_workspace_tools_with_sandbox(
+        &mut tools,
+        ws.clone(),
+        Some(Arc::clone(&sandbox_policy)),
+    );
     register_skill_tool(&mut tools, skills.clone());
     register_sandbox_tools(
         &mut tools,
@@ -29,25 +33,17 @@ fn build_workspace_agent(
     );
     tools.register(
         FnTool::new(
-            "unix_time",
-            "Returns current UNIX timestamp in seconds.",
+            "current_time",
+            "Returns the current UTC timestamp (ISO-8601) and UNIX epoch seconds.",
             |_| {
                 let secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_err(|e| e.to_string())?
                     .as_secs();
-                Ok(secs.to_string())
+                Ok(format_utc_and_unix(secs))
             },
         )
         .with_parameters(r#"{"type":"object","properties":{}}"#),
-    );
-    tools.register(
-        FnTool::new("echo", "Echoes back the provided text.", |args| {
-            Ok(extract_string_arg(args, &["text", "input", "message"]))
-        })
-        .with_parameters(
-            r#"{"type":"object","properties":{"text":{"type":"string","description":"Text to echo back"}},"required":["text"]}"#,
-        ),
     );
     let mut agent = Agent::new(
         SwitchableModel::from_registry(Arc::clone(&registry)),
@@ -610,4 +606,29 @@ fn parse_compact_args(rest: &str) -> (Option<usize>, Option<String>) {
     } else {
         (None, Some(trimmed.to_string()))
     }
+}
+
+fn format_utc_and_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z (unix: {secs})")
+}
+
+/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> UTC Y-M-D).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
 }

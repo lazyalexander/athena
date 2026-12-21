@@ -58,4 +58,6 @@ pub use types::{
     Role, StopReason, ToolCall, ToolResult, ToolRisk, ToolSpec, TurnOutcome, needs_approval,
 };
 pub use web::{WebServer, WebShutdownHandle};
-pub use workspace::{Workspace, extract_string_arg, register_workspace_tools};
+pub use workspace::{
+    Workspace, extract_string_arg, register_workspace_tools, register_workspace_tools_with_sandbox,
+};

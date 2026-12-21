@@ -435,11 +435,17 @@ export function createPixelIcon(name: PixelIconName, size = 16): SVGSVGElement {
 export function iconForTool(toolName: string): PixelIconName {
   switch (toolName) {
     case "list_files":
+    case "find_files":
       return "folder";
     case "read_file":
+    case "grep_files":
       return "file";
     case "write_file":
+    case "edit_file":
       return "quill";
+    case "delete_file":
+      return "cross";
+    case "current_time":
     case "unix_time":
       return "clock";
     case "echo":
