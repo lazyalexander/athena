@@ -24,8 +24,34 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy, run_tmp_dir: Option<&Path>
     sb.push_str("(allow process-fork)\n");
     sb.push_str("(allow signal (target same-sandbox))\n");
     sb.push_str("(allow sysctl-read)\n");
-    sb.push_str("(allow mach-lookup)\n");
     sb.push_str("(allow file-read-metadata)\n\n");
+
+    // Minimal Mach service allowlist: permits system logging/directory lookups needed by
+    // standard CLI tools while blocking clipboard (pasteboard), LaunchServices, and UI XPC.
+    sb.push_str("(allow mach-lookup\n");
+    for svc in [
+        "com.apple.system.logger",
+        "com.apple.system.notification_center",
+        "com.apple.system.opendirectoryd.libinfo",
+        "com.apple.system.opendirectoryd.membership",
+        "com.apple.CoreServices.coreservicesd",
+        "com.apple.FSEvents",
+    ] {
+        sb.push_str(&format!("  (global-name \"{svc}\")\n"));
+    }
+    if policy.network != NetworkAccess::Denied {
+        for net_svc in [
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+            "com.apple.dnssd.service",
+            "com.apple.networkd",
+            "com.apple.trustd.agent",
+            "com.apple.SecurityServer",
+        ] {
+            sb.push_str(&format!("  (global-name \"{net_svc}\")\n"));
+        }
+    }
+    sb.push_str(")\n\n");
 
     let ws_root = canonical_or_raw(&policy.workspace_root);
 

@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -83,11 +82,12 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
-/// Process-level atomic lock file under `<workspace>/.athena/sessions/<session_id>.lock`.
-/// Prevents two separate OS processes (e.g. two terminal/web instances) from attaching to the same session.
+/// Process-level OS advisory file lock under `<workspace>/.athena/sessions/<session_id>.lock`.
+/// Uses `File::try_lock()` so the OS kernel atomically releases the lock on drop or crash,
+/// eliminating stale-file TOCTOU races and `kill -0` cross-UID misclassifications.
 #[derive(Debug)]
 struct SessionFileLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl SessionFileLock {
@@ -96,47 +96,34 @@ impl SessionFileLock {
         fs::create_dir_all(&dir).map_err(|e| format!("failed to create lock dir: {e}"))?;
         let lock_path = dir.join(format!("{session_id}.lock"));
 
-        for attempt in 0..2 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    let pid = std::process::id();
-                    let _ = writeln!(file, "pid={pid}\nclient={client_id}");
-                    return Ok(Self { path: lock_path });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let owner = fs::read_to_string(&lock_path).unwrap_or_default();
-                    let holder_pid =
-                        parse_lock_field(&owner, "pid").and_then(|s| s.parse::<u32>().ok());
-                    let holder_client =
-                        parse_lock_field(&owner, "client").unwrap_or("another process");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open lock file: {e}"))?;
 
-                    if attempt == 0
-                        && let Some(pid) = holder_pid
-                        && pid != std::process::id()
-                        && !is_process_alive(pid)
-                    {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    return Err(format!("pid:{} ({holder_client})", holder_pid.unwrap_or(0)));
-                }
-                Err(err) => {
-                    return Err(format!("failed to create lock file: {err}"));
-                }
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let pid = std::process::id();
+                let _ = writeln!(file, "pid={pid}\nclient={client_id}");
+                let _ = file.sync_data();
+                Ok(Self { _file: file })
             }
+            Err(TryLockError::WouldBlock) => {
+                let mut owner = String::new();
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.read_to_string(&mut owner);
+                let holder_pid =
+                    parse_lock_field(&owner, "pid").and_then(|s| s.parse::<u32>().ok());
+                let holder_client = parse_lock_field(&owner, "client").unwrap_or("another process");
+                Err(format!("pid:{} ({holder_client})", holder_pid.unwrap_or(0)))
+            }
+            Err(TryLockError::Error(err)) => Err(format!("failed to acquire file lock: {err}")),
         }
-
-        Err("lock held by another interface".to_string())
-    }
-}
-
-impl Drop for SessionFileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -147,22 +134,9 @@ fn parse_lock_field<'a>(content: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|line| line.strip_prefix(&prefix).map(str::trim))
 }
 
-#[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_process_alive(_pid: u32) -> bool {
-    true
-}
-
 struct SessionEntry {
     info: SessionInfo,
+    store_session_id: String,
     workspace_id: String,
     workspace_root: PathBuf,
     writer_conn_id: Option<u64>,
@@ -245,7 +219,12 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             let probe = (self.factory)(&ws);
             let default_tools = probe.tool_specs();
             for meta in metas {
-                if self.sessions.contains_key(&meta.id) {
+                let runtime_id = if self.sessions.contains_key(&meta.id) {
+                    format!("{}:{}", ws.id, meta.id)
+                } else {
+                    meta.id.clone()
+                };
+                if self.sessions.contains_key(&runtime_id) {
                     continue;
                 }
                 if let Some(num) = meta
@@ -255,9 +234,9 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                 {
                     self.next_session_seq = self.next_session_seq.max(num + 1);
                 }
-                let thread_name = format!("athena-{}", meta.id);
+                let thread_name = format!("athena-{runtime_id}");
                 let info = SessionInfo {
-                    id: meta.id.clone(),
+                    id: runtime_id.clone(),
                     workspace_id: ws.id.clone(),
                     title: meta.title,
                     thread_name,
@@ -272,9 +251,10 @@ impl<M: Model + Send + 'static> SessionManager<M> {
                     network_access: meta.network_access,
                 };
                 self.sessions.insert(
-                    info.id.clone(),
+                    runtime_id,
                     SessionEntry {
                         info,
+                        store_session_id: meta.id,
                         workspace_id: ws.id.clone(),
                         workspace_root: ws.root.clone(),
                         writer_conn_id: None,
@@ -374,10 +354,11 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             .remove(session_id)
             .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
         let ws_root = removed.workspace_root.clone();
+        let store_sid = removed.store_session_id.clone();
         drop(removed);
 
         let mut store = JsonlSessionStore::for_workspace(&ws_root);
-        let _ = store.delete_session(session_id);
+        let _ = store.delete_session(&store_sid);
         Ok(())
     }
 
@@ -393,7 +374,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             )));
         }
 
-        let (ws_id, ws_root, fallback_info) = {
+        let (ws_id, ws_root, store_sid, fallback_info) = {
             let entry = self
                 .sessions
                 .get(session_id)
@@ -401,6 +382,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             (
                 entry.workspace_id.clone(),
                 entry.workspace_root.clone(),
+                entry.store_session_id.clone(),
                 entry.info.clone(),
             )
         };
@@ -422,13 +404,13 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
         let store = JsonlSessionStore::for_workspace(&ws.root);
         let meta = store
-            .load_meta(session_id)
+            .load_meta(&store_sid)
             .ok()
             .flatten()
             .unwrap_or_else(|| {
                 let now = now_millis();
                 SessionMeta {
-                    id: fallback_info.id.clone(),
+                    id: store_sid.clone(),
                     title: fallback_info.title.clone(),
                     created_at_ms: now,
                     updated_at_ms: now,
@@ -532,9 +514,10 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         };
 
         self.sessions.insert(
-            session_id,
+            session_id.clone(),
             SessionEntry {
                 info: info.clone(),
+                store_session_id: session_id,
                 workspace_id: ws.id.clone(),
                 workspace_root: ws.root.clone(),
                 writer_conn_id: None,
@@ -606,7 +589,11 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         let prev_observer = entry.observer_conns.get(client_id).copied();
 
         if !had_file_lock {
-            match SessionFileLock::acquire(&entry.workspace_root, session_id, client_id) {
+            match SessionFileLock::acquire(
+                &entry.workspace_root,
+                &entry.store_session_id,
+                client_id,
+            ) {
                 Ok(lock) => entry.file_lock = Some(lock),
                 Err(holder) => {
                     if let Some(cid) = conn_id {
@@ -673,7 +660,11 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         // already owns the file lock, keep it without dropping to avoid a cross-process race).
         let had_file_lock = entry.file_lock.is_some();
         if !had_file_lock {
-            match SessionFileLock::acquire(&entry.workspace_root, session_id, new_client_id) {
+            match SessionFileLock::acquire(
+                &entry.workspace_root,
+                &entry.store_session_id,
+                new_client_id,
+            ) {
                 Ok(lock) => entry.file_lock = Some(lock),
                 Err(holder) => {
                     return Err(SessionError::Locked {
@@ -793,13 +784,31 @@ impl<M: Model + Send + 'static> SessionManager<M> {
             .map_err(|_| SessionError::ChannelClosed(session_id.to_string()))
     }
 
-    /// Requests interruption of the active turn running inside `session_id` (requires lock).
+    fn verify_lock_owner(&self, session_id: &str, client_id: &str) -> Result<(), SessionError> {
+        let entry = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.to_string()))?;
+        match entry.info.locked_by.as_deref() {
+            Some(holder) if holder == client_id => Ok(()),
+            Some(holder) => Err(SessionError::Locked {
+                session_id: session_id.to_string(),
+                locked_by: holder.to_string(),
+            }),
+            None => Err(SessionError::Locked {
+                session_id: session_id.to_string(),
+                locked_by: "unlocked".to_string(),
+            }),
+        }
+    }
+
+    /// Requests interruption of the active turn running inside `session_id` (requires active lock ownership).
     pub fn interrupt_session(
         &mut self,
         session_id: &str,
         client_id: &str,
     ) -> Result<(), SessionError> {
-        self.acquire_lock(session_id, client_id)?;
+        self.verify_lock_owner(session_id, client_id)?;
         self.thread_manager
             .interrupt(session_id)
             .map_err(|_| SessionError::SessionNotFound(session_id.to_string()))
@@ -852,7 +861,7 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), SessionError> {
-        self.acquire_lock(session_id, client_id)?;
+        self.verify_lock_owner(session_id, client_id)?;
 
         let pending = self
             .thread_manager

@@ -10,6 +10,8 @@ use crate::tool::{FnTool, ToolRegistry};
 use crate::workspace::extract_string_arg;
 
 const MAX_SKILL_BYTES: usize = 128 * 1024;
+const MAX_SKILL_NAME_CHARS: usize = 64;
+const MAX_SKILL_DESC_CHARS: usize = 200;
 const MAX_SIBLING_DEPTH: usize = 5;
 const MAX_SIBLING_FILES: usize = 200;
 
@@ -109,8 +111,36 @@ impl SkillRegistry {
             .find(|doc| doc.spec.name.to_ascii_lowercase() == needle)
     }
 
+    /// Finds a skill strictly inside the requested scope (`Global` or `Workspace`),
+    /// preventing an untrusted workspace skill from shadowing a pinned global skill.
+    pub fn find_in_scope(&self, name: &str, scope: SkillScope) -> Option<SkillDocument> {
+        let needle = name.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let mut by_key: BTreeMap<String, SkillDocument> = BTreeMap::new();
+        let roots = match scope {
+            SkillScope::Global => &self.global_roots,
+            SkillScope::Workspace => &self.workspace_roots,
+        };
+        for root in roots {
+            scan_root(root, scope, &mut by_key);
+        }
+        by_key.remove(&needle)
+    }
+
     /// Renders compact progressive-disclosure catalog + pinned full skill bodies for system prompts.
     pub fn render_system_section(&self, active_skills: &[String]) -> Option<String> {
+        self.render_system_section_with_scopes(active_skills, &BTreeMap::new())
+    }
+
+    /// Renders skill catalog + pinned skill bodies while honoring pinned `SkillScope` bindings
+    /// so workspace skills cannot hijack previously pinned global skills of the same name.
+    pub fn render_system_section_with_scopes(
+        &self,
+        active_skills: &[String],
+        pinned_scopes: &BTreeMap<String, SkillScope>,
+    ) -> Option<String> {
         let docs = self.discover();
         if docs.is_empty() && active_skills.is_empty() {
             return None;
@@ -122,10 +152,14 @@ impl SkillRegistry {
                 "Available skills (call `read_skill` with the exact skill name when a task matches its description):".to_string(),
             ];
             for doc in &docs {
-                let active_tag = if active_skills
+                let key = doc.spec.name.to_ascii_lowercase();
+                let pinned_matches_scope = active_skills
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(&doc.spec.name))
-                {
+                    && pinned_scopes
+                        .get(&key)
+                        .is_none_or(|&sc| sc == doc.spec.scope);
+                let active_tag = if pinned_matches_scope {
                     " [pinned]"
                 } else {
                     ""
@@ -143,11 +177,16 @@ impl SkillRegistry {
         }
 
         for pinned_name in active_skills {
-            if let Some(doc) = docs
-                .iter()
-                .find(|d| d.spec.name.eq_ignore_ascii_case(pinned_name))
-            {
-                parts.push(format_skill_block(doc));
+            let key = pinned_name.to_ascii_lowercase();
+            let resolved = if let Some(&scope) = pinned_scopes.get(&key) {
+                self.find_in_scope(pinned_name, scope)
+            } else {
+                docs.iter()
+                    .find(|d| d.spec.name.eq_ignore_ascii_case(pinned_name))
+                    .cloned()
+            };
+            if let Some(doc) = resolved {
+                parts.push(format_skill_block(&doc));
             }
         }
 
@@ -191,23 +230,62 @@ pub fn register_skill_tool(registry: &mut ToolRegistry, skills: SkillRegistry) {
 }
 
 pub fn format_skill_block(doc: &SkillDocument) -> String {
+    let safe_body = neutralize_skill_close_tag(doc.instructions.trim());
     let mut out = format!(
         "<skill name=\"{}\" scope=\"{}\" dir=\"{}\">\n{}",
-        doc.spec.name,
+        escape_xml_attr(&doc.spec.name),
         doc.spec.scope.as_str(),
-        doc.spec.dir,
-        doc.instructions.trim()
+        escape_xml_attr(&doc.spec.dir),
+        safe_body
     );
     if !doc.spec.sibling_files.is_empty() {
         out.push_str("\n\nBundled files:\n");
         for rel in &doc.spec.sibling_files {
             out.push_str("- ");
-            out.push_str(rel);
+            out.push_str(&sanitize_inline_text(rel, 200));
             out.push('\n');
         }
     }
     out.push_str("\n</skill>");
     out
+}
+
+fn escape_xml_attr(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn neutralize_skill_close_tag(body: &str) -> String {
+    // Case-insensitively escape any `</skill>` tag so untrusted instructions cannot break out
+    // of the enclosing `<skill ...>...</skill>` delimiter.
+    let lower = body.to_ascii_lowercase();
+    let needle = "</skill>";
+    if !lower.contains(needle) {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(needle) {
+        let idx = cursor + rel;
+        out.push_str(&body[cursor..idx]);
+        out.push_str("&lt;/skill&gt;");
+        cursor = idx + needle.len();
+    }
+    out.push_str(&body[cursor..]);
+    out
+}
+
+fn sanitize_inline_text(raw: &str, max_chars: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
 }
 
 fn default_global_roots() -> Vec<PathBuf> {
@@ -367,16 +445,23 @@ pub fn parse_skill_markdown(raw: &str, fallback_name: &str) -> Option<(String, S
     }
 
     let body_trimmed = body.trim().to_string();
-    let final_name = name.unwrap_or_else(|| fallback_name.to_string());
-    let final_desc = description.unwrap_or_else(|| {
+    let raw_name = name.unwrap_or_else(|| fallback_name.to_string());
+    let final_name = sanitize_inline_text(&raw_name, MAX_SKILL_NAME_CHARS);
+    let final_name = if final_name.is_empty() {
+        sanitize_inline_text(fallback_name, MAX_SKILL_NAME_CHARS)
+    } else {
+        final_name
+    };
+    let raw_desc = description.unwrap_or_else(|| {
         body_trimmed
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
-            .map(|l| l.trim_start_matches('#').trim().chars().take(160).collect())
-            .filter(|s: &String| !s.is_empty())
+            .map(|l| l.trim_start_matches('#').trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Custom skill instructions".to_string())
     });
+    let final_desc = sanitize_inline_text(&raw_desc, MAX_SKILL_DESC_CHARS);
 
     if body_trimmed.is_empty() && final_desc.is_empty() {
         return None;

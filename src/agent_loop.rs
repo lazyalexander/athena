@@ -1,10 +1,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::compaction::{
+    estimate_messages_tokens, head_tail_truncate, is_context_overflow_error, prune_tool_outputs,
+};
 use crate::model::Model;
 use crate::tool::ToolRegistry;
 use crate::types::{
-    AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason,
-    ToolCall, ToolResult, TurnOutcome, needs_approval,
+    AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, Role,
+    StopReason, ToolCall, ToolResult, TurnOutcome, needs_approval,
 };
 
 static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -111,9 +114,30 @@ where
         }
         on_event(AgentEvent::StepStart { step });
 
-        let output = model
-            .generate(history, &tool_specs)
-            .map_err(AgentError::ModelFailure)?;
+        if step >= 2
+            && let Some(window) = model.context_window()
+        {
+            let soft_mid_turn_limit = ((window as f64) * 0.88).floor() as usize;
+            if estimate_messages_tokens(history) > soft_mid_turn_limit {
+                *history = prune_tool_outputs(history, 1, 800);
+            }
+        }
+
+        let output = match model.generate(history, &tool_specs) {
+            Ok(out) => out,
+            Err(err_msg) if step >= 2 && is_context_overflow_error(&err_msg) => {
+                // Mid-turn overflow recovery: shrink oversized tool outputs inside the working
+                // turn context and retry the pure model call once without re-running tools.
+                if shrink_tool_outputs_in_place(history, 250) {
+                    model
+                        .generate(history, &tool_specs)
+                        .map_err(AgentError::ModelFailure)?
+                } else {
+                    return Err(AgentError::ModelFailure(err_msg));
+                }
+            }
+            Err(err_msg) => return Err(AgentError::ModelFailure(err_msg)),
+        };
         if gate.is_cancelled() {
             return Err(AgentError::Interrupted);
         }
@@ -216,4 +240,19 @@ where
         steps: config.max_steps,
         stop_reason: StopReason::MaxStepsReached,
     })
+}
+
+fn shrink_tool_outputs_in_place(history: &mut [Message], max_tokens_per_tool: usize) -> bool {
+    let before = estimate_messages_tokens(history);
+    let mut changed = false;
+    for msg in history.iter_mut() {
+        if msg.role == Role::Tool {
+            let shrunk = head_tail_truncate(&msg.content, max_tokens_per_tool);
+            if shrunk.len() < msg.content.len() {
+                msg.content = shrunk;
+                changed = true;
+            }
+        }
+    }
+    changed && estimate_messages_tokens(history) < before
 }

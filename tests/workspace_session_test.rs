@@ -603,3 +603,88 @@ fn lazy_spawn_park_lru_cap_and_panic_auto_recovery() {
     drop(mgr);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_workspace_colliding_sess1_both_restore_and_unowned_interrupt_does_not_lock() {
+    struct NoopModel;
+    impl Model for NoopModel {
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            Ok(ModelOutput::text("ok"))
+        }
+    }
+    let make_factory = || -> athena::AgentFactory<NoopModel> {
+        Box::new(|ws: &Workspace| {
+            let mut tools = ToolRegistry::new();
+            register_workspace_tools(&mut tools, ws.clone());
+            Agent::new(NoopModel, tools, AgentConfig::default())
+        })
+    };
+
+    let ws_a = temp_dir("athena_multi_a");
+    let ws_b = temp_dir("athena_multi_b");
+
+    // Seed independent persisted `sess-1` inside both workspaces.
+    {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr_a = SessionManager::new(make_factory(), tx);
+        let a = mgr_a.open_workspace(&ws_a).unwrap();
+        let sa = mgr_a
+            .create_session(&a.id, Some("Alpha Main".into()))
+            .unwrap();
+        assert_eq!(sa.id, "sess-1");
+    }
+    {
+        let (tx, _rx) = mpsc::channel();
+        let mut mgr_b = SessionManager::new(make_factory(), tx);
+        let b = mgr_b.open_workspace(&ws_b).unwrap();
+        let sb = mgr_b
+            .create_session(&b.id, Some("Beta Main".into()))
+            .unwrap();
+        assert_eq!(sb.id, "sess-1");
+    }
+
+    // Open both workspaces in a single SessionManager: neither `sess-1` is hidden!
+    let (tx, _rx) = mpsc::channel();
+    let mut mgr = SessionManager::new(make_factory(), tx);
+    let wa = mgr.open_workspace(&ws_a).unwrap();
+    let wb = mgr.open_workspace(&ws_b).unwrap();
+
+    let snap = mgr.snapshot();
+    assert_eq!(snap.sessions.len(), 2);
+    let s_a = snap
+        .sessions
+        .iter()
+        .find(|s| s.workspace_id == wa.id)
+        .unwrap();
+    let s_b = snap
+        .sessions
+        .iter()
+        .find(|s| s.workspace_id == wb.id)
+        .unwrap();
+    assert_eq!(s_a.id, "sess-1");
+    assert_eq!(s_b.id, format!("{}:sess-1", wb.id));
+
+    // Calling interrupt_session or resolve_approval on an UNLOCKED session must NOT acquire a lock or spawn a thread.
+    assert!(matches!(
+        mgr.interrupt_session(&s_b.id, "stranger"),
+        Err(SessionError::Locked { .. })
+    ));
+    assert!(matches!(
+        mgr.resolve_approval(
+            &s_b.id,
+            "stranger",
+            "appr_1",
+            athena::ApprovalDecision::Allow
+        ),
+        Err(SessionError::Locked { .. })
+    ));
+    assert!(mgr.session_info(&s_b.id).unwrap().locked_by.is_none());
+    assert!(mgr.list_threads().is_empty());
+
+    let _ = fs::remove_dir_all(&ws_a);
+    let _ = fs::remove_dir_all(&ws_b);
+}

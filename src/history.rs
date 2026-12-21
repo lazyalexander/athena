@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use crate::compaction::{
     CompactionConfig, TurnGroup, estimate_message_tokens, group_turn_entries, prune_tool_outputs,
 };
 use crate::sandbox::{NetworkAccess, SandboxMode};
+use crate::skills::SkillScope;
 use crate::types::{Message, PermissionMode, Role, ToolResult};
 
 /// Returns current UNIX timestamp in milliseconds.
@@ -61,6 +62,8 @@ pub enum HistoryEntryKind {
     SkillChange {
         name: String,
         active: bool,
+        #[serde(default)]
+        scope: Option<SkillScope>,
     },
     Compaction {
         summary: String,
@@ -509,17 +512,55 @@ impl ConversationHistory {
         provider: &str,
         model: &str,
     ) -> Result<(), String> {
+        self.record_skill_change_with_scope(name, active, None, provider, model)
+    }
+
+    pub fn record_skill_change_with_scope(
+        &mut self,
+        name: &str,
+        active: bool,
+        scope: Option<SkillScope>,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
         let entry = self.make_entry(
             provider,
             model,
             HistoryEntryKind::SkillChange {
                 name: name.to_string(),
                 active,
+                scope,
             },
         );
         self.store.append_entry(&self.session_id, &entry)?;
         self.entries.push(entry);
         Ok(())
+    }
+
+    /// Reconstructs pinned skill scopes from active `SkillChange` entries so workspace skills
+    /// cannot hijack previously pinned global skills across restarts.
+    pub fn active_skill_scopes(&self) -> BTreeMap<String, SkillScope> {
+        let mut scopes = BTreeMap::new();
+        for entry in self.active_entries() {
+            if let HistoryEntryKind::SkillChange {
+                name,
+                active,
+                scope,
+            } = &entry.kind
+            {
+                let key = name.trim().to_ascii_lowercase();
+                if *active {
+                    if let Some(sc) = scope {
+                        scopes.insert(key, *sc);
+                    }
+                } else if key == "*" || key == "all" {
+                    scopes.clear();
+                } else {
+                    scopes.remove(&key);
+                }
+            }
+        }
+        scopes
     }
 
     #[allow(clippy::too_many_arguments)]

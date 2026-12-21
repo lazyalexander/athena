@@ -842,3 +842,105 @@ fn cjk_head_tail_truncation_respects_token_budget() {
         estimate_tokens(&truncated)
     );
 }
+
+#[test]
+fn mid_turn_step2_overflow_shrinks_tool_output_without_rerunning_tool_and_pairs_compaction_cancel()
+{
+    use athena::FnTool;
+
+    struct MidTurnOverflowModel {
+        step_calls: Arc<AtomicUsize>,
+    }
+
+    impl Model for MidTurnOverflowModel {
+        fn generate(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolSpec],
+        ) -> Result<ModelOutput, String> {
+            self.step_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(last_tool) = messages.iter().rev().find(|m| m.role == Role::Tool) {
+                if estimate_tokens(&last_tool.content) > 400 {
+                    return Err("context_length_exceeded: tool output too large".to_string());
+                }
+                return Ok(ModelOutput::text("recovered mid-turn"));
+            }
+            Ok(ModelOutput::with_tools(
+                "",
+                vec![ToolCall {
+                    id: "big_1".into(),
+                    name: "big_tool".into(),
+                    args: "{}".into(),
+                }],
+            ))
+        }
+    }
+
+    let tool_runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs_clone = Arc::clone(&tool_runs);
+    let mut tools = ToolRegistry::new();
+    tools.register(FnTool::new("big_tool", "returns huge output", move |_| {
+        tool_runs_clone.fetch_add(1, Ordering::SeqCst);
+        Ok("massive_log_line ".repeat(600))
+    }));
+
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let mut agent = Agent::new(
+        MidTurnOverflowModel {
+            step_calls: Arc::clone(&model_calls),
+        },
+        tools,
+        AgentConfig {
+            permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
+        },
+    );
+
+    let out = agent
+        .prompt("inspect big log")
+        .expect("mid-turn recovery succeeds");
+    assert_eq!(out.reply, "recovered mid-turn");
+    // Tool must execute strictly ONCE (no side-effect replay); model called 3 times (step1, step2 fail, step2 retry).
+    assert_eq!(tool_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(model_calls.load(Ordering::SeqCst), 3);
+
+    // Cancelled compaction still emits paired CompactionCompleted after CompactionStarted.
+    let cancel = Arc::new(AtomicBool::new(true));
+    let mut cancel_agent = Agent::new(
+        RecordingCompactor::new(8_000),
+        ToolRegistry::new(),
+        AgentConfig::default(),
+    )
+    .with_cancel_signal(cancel);
+    // Populate 3 turns via history helper by running with cancel=false first.
+    cancel_agent.cancel_signal().store(false, Ordering::SeqCst);
+    for i in 1..=3 {
+        let _ = cancel_agent.prompt(&format!("turn {i}"));
+    }
+    cancel_agent.cancel_signal().store(true, Ordering::SeqCst);
+
+    let mut comp_events = Vec::new();
+    let err = cancel_agent
+        .compact_with_events(
+            CompactionRequest {
+                keep_recent_turns: Some(1),
+                focus: None,
+                force: true,
+            },
+            true,
+            |ev| comp_events.push(ev),
+        )
+        .unwrap_err();
+    assert!(err.contains("cancelled"));
+    assert!(matches!(
+        comp_events.first(),
+        Some(AgentEvent::CompactionStarted { manual: true })
+    ));
+    assert!(matches!(
+        comp_events.last(),
+        Some(AgentEvent::CompactionCompleted {
+            skipped_reason: Some(_),
+            ..
+        })
+    ));
+}

@@ -407,3 +407,37 @@ fn workspace_blocks_symlink_escapes_and_case_insensitive_protected_paths() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_restricts_mach_lookup_allowlist() {
+    use athena::sandbox::CommandSpec;
+
+    let ws = temp_dir("athena_sb_mach");
+    let policy = SandboxPolicy::for_workspace(&ws);
+    let sbpl = build_seatbelt_profile(&policy, None);
+
+    assert!(!sbpl.contains("(allow mach-lookup)\n"));
+    assert!(sbpl.contains("(global-name \"com.apple.system.logger\")"));
+    assert!(!sbpl.contains("pasteboard"));
+    assert!(!sbpl.contains("com.apple.SecurityServer"));
+
+    // Standard CLI tools still run cleanly under restricted Mach allowlist.
+    let runner = SandboxRunner::new();
+    let cancel = AtomicBool::new(false);
+    let res = runner
+        .run(
+            &CommandSpec::shell(
+                "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --version",
+                &ws,
+                Some(5000),
+            ),
+            &policy,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+    assert!(res.stdout.contains("git version"));
+
+    let _ = fs::remove_dir_all(&ws);
+}

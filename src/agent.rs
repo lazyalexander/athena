@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -9,7 +10,7 @@ use crate::compaction::{
 use crate::history::{ConversationHistory, HistoryEntry, SessionMeta, now_millis};
 use crate::model::Model;
 use crate::sandbox::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy};
-use crate::skills::{SkillRegistry, SkillSpec};
+use crate::skills::{SkillRegistry, SkillScope, SkillSpec};
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, Message, PermissionMode, ToolSpec, TurnOutcome,
@@ -27,6 +28,7 @@ pub struct Agent<M: Model> {
     meta: Option<SessionMeta>,
     skills: Option<SkillRegistry>,
     active_skills: Vec<String>,
+    active_skill_scopes: BTreeMap<String, SkillScope>,
     sandbox_policy: SharedSandboxPolicy,
     cancel_flag: Arc<AtomicBool>,
     compaction_config: CompactionConfig,
@@ -45,6 +47,7 @@ impl<M: Model> Agent<M> {
             meta: None,
             skills: None,
             active_skills: Vec::new(),
+            active_skill_scopes: BTreeMap::new(),
             sandbox_policy: SandboxPolicy::default().shared(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
@@ -78,6 +81,7 @@ impl<M: Model> Agent<M> {
                 let _ = model.switch_model(&m.provider, target_model);
             }
         }
+        let active_skill_scopes = history.active_skill_scopes();
         Self {
             model,
             tools,
@@ -86,6 +90,7 @@ impl<M: Model> Agent<M> {
             meta,
             skills: None,
             active_skills,
+            active_skill_scopes,
             sandbox_policy,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
@@ -229,10 +234,16 @@ impl<M: Model> Agent<M> {
             .any(|s| s.eq_ignore_ascii_case(&doc.spec.name))
         {
             self.active_skills.push(doc.spec.name.clone());
+            self.active_skill_scopes
+                .insert(doc.spec.name.to_ascii_lowercase(), doc.spec.scope);
             let (provider, model) = self.model_label();
-            let _ = self
-                .history
-                .record_skill_change(&doc.spec.name, true, &provider, &model);
+            let _ = self.history.record_skill_change_with_scope(
+                &doc.spec.name,
+                true,
+                Some(doc.spec.scope),
+                &provider,
+                &model,
+            );
             if let Some(meta) = &mut self.meta {
                 meta.active_skills = self.active_skills.clone();
             }
@@ -246,9 +257,12 @@ impl<M: Model> Agent<M> {
         let before = self.active_skills.len();
         if target == "*" || target.eq_ignore_ascii_case("all") {
             self.active_skills.clear();
+            self.active_skill_scopes.clear();
         } else {
             self.active_skills
                 .retain(|s| !s.eq_ignore_ascii_case(target));
+            self.active_skill_scopes
+                .remove(&target.to_ascii_lowercase());
         }
         let changed = self.active_skills.len() != before;
         if changed {
@@ -375,7 +389,7 @@ impl<M: Model> Agent<M> {
         on_event(AgentEvent::CompactionStarted { manual });
 
         let (chat_provider, chat_model) = self.model_label();
-        let (comp_provider, comp_model, outcome) = {
+        let run_res = (|| -> Result<(String, String, CompactionOutcome), String> {
             let (prev_summary, turns) = self.history.compaction_window();
             if let Some((label, compactor)) = self.compactor_override.as_mut() {
                 let (cp, cm) = label
@@ -391,7 +405,7 @@ impl<M: Model> Agent<M> {
                     &self.compaction_config,
                     &self.cancel_flag,
                 )?;
-                (cp, cm, out)
+                Ok((cp, cm, out))
             } else {
                 let out = run_compaction(
                     &mut self.model,
@@ -402,12 +416,27 @@ impl<M: Model> Agent<M> {
                     &self.compaction_config,
                     &self.cancel_flag,
                 )?;
-                (chat_provider, chat_model, out)
+                Ok((chat_provider, chat_model, out))
+            }
+        })();
+
+        let (comp_provider, comp_model, outcome) = match run_res {
+            Ok(v) => v,
+            Err(err) => {
+                on_event(AgentEvent::CompactionCompleted {
+                    compacted_turns: 0,
+                    kept_turns: 0,
+                    tokens_before: 0,
+                    tokens_after: 0,
+                    used_fallback: false,
+                    skipped_reason: Some(format!("failed: {err}")),
+                });
+                return Err(err);
             }
         };
 
         if outcome.skipped_reason.is_none() {
-            self.history.record_compaction(
+            if let Err(err) = self.history.record_compaction(
                 outcome.summary.clone(),
                 outcome.compacted_up_to_seq,
                 outcome.first_kept_seq,
@@ -416,7 +445,17 @@ impl<M: Model> Agent<M> {
                 &comp_provider,
                 &comp_model,
                 outcome.used_fallback,
-            )?;
+            ) {
+                on_event(AgentEvent::CompactionCompleted {
+                    compacted_turns: 0,
+                    kept_turns: 0,
+                    tokens_before: outcome.tokens_before,
+                    tokens_after: outcome.tokens_before,
+                    used_fallback: outcome.used_fallback,
+                    skipped_reason: Some(format!("failed: {err}")),
+                });
+                return Err(err);
+            }
             self.touch_meta();
         }
 
@@ -491,9 +530,9 @@ impl<M: Model> Agent<M> {
     }
 
     fn rendered_skill_section(&self) -> Option<String> {
-        self.skills
-            .as_ref()
-            .and_then(|reg| reg.render_system_section(&self.active_skills))
+        self.skills.as_ref().and_then(|reg| {
+            reg.render_system_section_with_scopes(&self.active_skills, &self.active_skill_scopes)
+        })
     }
 
     fn prepare_turn_context(&self) -> (String, String, Vec<Message>) {
