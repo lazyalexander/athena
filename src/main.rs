@@ -1,8 +1,32 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    unsafe {
+        let _ = signal(SIGINT, handle_shutdown_signal);
+        let _ = signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() {}
 
 use athena::wire::event_to_json;
 use athena::{
@@ -290,6 +314,7 @@ fn main() {
     let registry = Arc::new(ProviderRegistry::from_env());
 
     if let Some(addr) = parse_web_addr(&args) {
+        install_shutdown_signal_handlers();
         match WebServer::bind_workspace(
             &workspace_dir,
             runtime_factory(Arc::clone(&registry)),
@@ -304,9 +329,28 @@ fn main() {
                     p,
                     m.as_deref().unwrap_or("default")
                 );
-                if let Err(err) = server.serve() {
+                let shutdown_handle = server.shutdown_handle();
+                let watcher_done = Arc::new(AtomicBool::new(false));
+                let watcher_done_bg = Arc::clone(&watcher_done);
+                let _watcher = thread::Builder::new()
+                    .name("athena-signal-watcher".to_string())
+                    .spawn(move || {
+                        while !watcher_done_bg.load(Ordering::Relaxed) {
+                            if SHUTDOWN_SIGNALED.load(Ordering::SeqCst) {
+                                shutdown_handle.shutdown();
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    });
+                let serve_res = server.serve();
+                watcher_done.store(true, Ordering::Relaxed);
+                if let Err(err) = serve_res {
                     eprintln!("Web server error: {err}");
                     std::process::exit(1);
+                }
+                if SHUTDOWN_SIGNALED.load(Ordering::SeqCst) {
+                    println!("Athena Web UI shut down cleanly.");
                 }
             }
             Err(err) => {

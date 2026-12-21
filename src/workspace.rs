@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::fs_atomic::{FileFingerprint, atomic_write_file, atomic_write_file_checked};
 use crate::sandbox::{SandboxMode, SharedSandboxPolicy};
 use crate::tool::{FnTool, ToolRegistry};
 
@@ -292,7 +293,8 @@ impl Workspace {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create parent directory: {e}"))?;
         }
-        fs::write(&target, content).map_err(|e| format!("failed to write {trimmed}: {e}"))?;
+        atomic_write_file(&target, content.as_bytes())
+            .map_err(|e| format!("failed to write {trimmed}: {e}"))?;
         Ok(format!("wrote {} bytes to {trimmed}", content.len()))
     }
 
@@ -321,6 +323,8 @@ impl Workspace {
             return Err(format!("not a file: {trimmed}"));
         }
 
+        let fingerprint = FileFingerprint::capture(&target)
+            .map_err(|e| format!("failed to inspect {trimmed}: {e}"))?;
         let file = fs::File::open(&target).map_err(|e| format!("failed to read {trimmed}: {e}"))?;
         let mut raw = Vec::new();
         file.take((MAX_EDIT_BYTES + 1) as u64)
@@ -353,7 +357,8 @@ impl Workspace {
         };
         let replaced = if replace_all { match_count } else { 1 };
 
-        fs::write(&target, &updated).map_err(|e| format!("failed to write {trimmed}: {e}"))?;
+        atomic_write_file_checked(&target, updated.as_bytes(), Some(&fingerprint))
+            .map_err(|e| format!("failed to write {trimmed}: {e}"))?;
         Ok(format!(
             "edited {trimmed}: replaced {replaced} occurrence(s) ({} -> {} bytes)",
             content.len(),

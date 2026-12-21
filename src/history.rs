@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::compaction::{
     CompactionConfig, TurnGroup, estimate_message_tokens, group_turn_entries, prune_tool_outputs,
 };
+use crate::fs_atomic::atomic_write_file;
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::SkillScope;
 use crate::types::{Message, PermissionMode, Role, ToolResult};
@@ -197,14 +198,38 @@ impl JsonlSessionStore {
 impl SessionStore for JsonlSessionStore {
     fn load_meta(&self, session_id: &str) -> Result<Option<SessionMeta>, String> {
         let path = self.meta_path(session_id);
-        if !path.exists() {
-            return Ok(None);
+        let (base_meta, parse_err) = if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            match serde_json::from_str::<SessionMeta>(&raw) {
+                Ok(meta) => (Some(meta), None),
+                Err(err) => (
+                    None,
+                    Some(format!("invalid meta JSON {}: {err}", path.display())),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+
+        let log_path = self.log_path(session_id);
+        if log_path.exists()
+            && let Ok(entries) = self.load_entries(session_id)
+            && let Some(reconciled) =
+                reconcile_meta_from_entries(base_meta.clone(), session_id, &entries)
+        {
+            if base_meta.as_ref() != Some(&reconciled)
+                && let Ok(json) = serde_json::to_string_pretty(&reconciled)
+            {
+                let _ = atomic_write_file(&path, json.as_bytes());
+            }
+            return Ok(Some(reconciled));
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let meta = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid meta JSON {}: {e}", path.display()))?;
-        Ok(Some(meta))
+
+        if let Some(err) = parse_err {
+            return Err(err);
+        }
+        Ok(base_meta)
     }
 
     fn save_meta(&mut self, meta: &SessionMeta) -> Result<(), String> {
@@ -212,28 +237,9 @@ impl SessionStore for JsonlSessionStore {
         fs::create_dir_all(&self.dir)
             .map_err(|e| format!("failed to create sessions dir {}: {e}", self.dir.display()))?;
         let path = self.meta_path(&meta.id);
-        let tmp_path = self.dir.join(format!(
-            ".{}.{}.{}.meta.json.tmp",
-            meta.id,
-            std::process::id(),
-            now_millis()
-        ));
         let json = serde_json::to_string_pretty(meta)
             .map_err(|e| format!("failed to encode meta JSON: {e}"))?;
-        let mut tmp_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
-        tmp_file
-            .write_all(json.as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-        tmp_file
-            .sync_all()
-            .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
-        drop(tmp_file);
-        fs::rename(&tmp_path, &path)
+        atomic_write_file(&path, json.as_bytes())
             .map_err(|e| format!("failed to persist {}: {e}", path.display()))?;
         Ok(())
     }
@@ -244,18 +250,28 @@ impl SessionStore for JsonlSessionStore {
         }
         let entries = fs::read_dir(&self.dir)
             .map_err(|e| format!("failed to read {}: {e}", self.dir.display()))?;
-        let mut out = Vec::new();
+        let mut session_ids = BTreeSet::new();
         for item in entries.flatten() {
             let path = item.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.ends_with(".meta.json") || name.starts_with('.') {
+            if name.starts_with('.') {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw)
+            if let Some(id) = name.strip_suffix(".meta.json")
+                && !id.is_empty()
             {
+                session_ids.insert(id.to_string());
+            } else if let Some(id) = name.strip_suffix(".jsonl")
+                && !id.is_empty()
+            {
+                session_ids.insert(id.to_string());
+            }
+        }
+        let mut out = Vec::new();
+        for id in session_ids {
+            if let Ok(Some(meta)) = self.load_meta(&id) {
                 out.push(meta);
             }
         }
@@ -336,6 +352,109 @@ impl SessionStore for JsonlSessionStore {
         }
         Ok(())
     }
+}
+
+/// Reconciles `SessionMeta` using the append-only `.jsonl` log as the single source of truth.
+/// Rebuilds missing/corrupt metadata from scratch and advances stale metadata fields when
+/// persisted log entries are ahead of `.meta.json`.
+fn reconcile_meta_from_entries(
+    base: Option<SessionMeta>,
+    session_id: &str,
+    entries: &[HistoryEntry],
+) -> Option<SessionMeta> {
+    if base.is_none() && entries.is_empty() {
+        return None;
+    }
+
+    let synthesized = base.is_none();
+    let first_ts = entries
+        .first()
+        .map(|e| e.timestamp_ms)
+        .unwrap_or_else(now_millis);
+    let last_ts = entries.last().map(|e| e.timestamp_ms).unwrap_or(first_ts);
+
+    let mut meta = base.unwrap_or_else(|| {
+        let (provider, model) = entries
+            .last()
+            .map(|e| (e.provider.clone(), e.model.clone()))
+            .unwrap_or_else(|| ("demo".to_string(), "demo".to_string()));
+        SessionMeta {
+            id: session_id.to_string(),
+            title: format!("Recovered {session_id}"),
+            created_at_ms: first_ts,
+            updated_at_ms: last_ts,
+            permission_mode: PermissionMode::WhenNecessary,
+            provider,
+            model,
+            active_skills: Vec::new(),
+            sandbox_mode: SandboxMode::default(),
+            network_access: NetworkAccess::default(),
+        }
+    });
+
+    if !entries.is_empty() {
+        meta.updated_at_ms = meta.updated_at_ms.max(last_ts);
+    }
+
+    let mut saw_skill_change = false;
+    let mut replayed_skills: Vec<String> = Vec::new();
+    let mut saw_model_switch = false;
+
+    for entry in entries {
+        match &entry.kind {
+            HistoryEntryKind::ModelSwitch {
+                to_provider,
+                to_model,
+                ..
+            } => {
+                saw_model_switch = true;
+                meta.provider = to_provider.clone();
+                meta.model = to_model.clone();
+            }
+            HistoryEntryKind::PermissionChange { mode } => {
+                meta.permission_mode = *mode;
+            }
+            HistoryEntryKind::SandboxChange { mode, network } => {
+                meta.sandbox_mode = *mode;
+                meta.network_access = *network;
+            }
+            HistoryEntryKind::SkillChange { name, active, .. } => {
+                saw_skill_change = true;
+                let trimmed = name.trim();
+                if *active {
+                    if !trimmed.is_empty()
+                        && !replayed_skills
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(trimmed))
+                    {
+                        replayed_skills.push(trimmed.to_string());
+                    }
+                } else if trimmed == "*" || trimmed.eq_ignore_ascii_case("all") {
+                    replayed_skills.clear();
+                } else {
+                    replayed_skills.retain(|s| !s.eq_ignore_ascii_case(trimmed));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if saw_skill_change {
+        meta.active_skills = replayed_skills;
+    }
+    if synthesized
+        && !saw_model_switch
+        && let Some(last) = entries.last()
+    {
+        if !last.provider.is_empty() {
+            meta.provider = last.provider.clone();
+        }
+        if !last.model.is_empty() {
+            meta.model = last.model.clone();
+        }
+    }
+
+    Some(meta)
 }
 
 /// High-level conversation history manager separating persisted entries from model prompt context.
@@ -874,11 +993,12 @@ pub fn normalize_messages_for_model(messages: &[Message]) -> Vec<Message> {
                     if let Some(tool_msg) = matched_tools[idx].take() {
                         out.push(tool_msg);
                     } else {
-                        // Close unanswered tool call cleanly so strict Chat Completions APIs do not fail.
+                        // Close unanswered tool call cleanly so strict Chat Completions APIs do not fail
+                        // and the model knows disk/workspace state must be inspected before retrying.
                         out.push(Message::tool_result(&ToolResult {
                             call_id: call.id.clone(),
                             name: call.name.clone(),
-                            output: "tool execution did not complete before interruption"
+                            output: "tool execution did not complete before interruption (crash or cancel); inspect files on disk before retrying any side-effecting action"
                                 .to_string(),
                             is_error: true,
                         }));

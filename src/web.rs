@@ -81,6 +81,7 @@ trait SessionBackend: Send {
     fn sync_model_info(&mut self, session_id: &str, provider: String, model: String);
     fn snapshot(&self) -> StateSnapshot;
     fn session_info(&self, session_id: &str) -> Option<SessionInfo>;
+    fn shutdown_all(&mut self);
 }
 
 impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
@@ -190,6 +191,10 @@ impl<M: Model + Send + 'static> SessionBackend for SessionManager<M> {
 
     fn session_info(&self, session_id: &str) -> Option<SessionInfo> {
         SessionManager::session_info(self, session_id)
+    }
+
+    fn shutdown_all(&mut self) {
+        SessionManager::shutdown_all(self);
     }
 }
 
@@ -452,6 +457,13 @@ impl WebServer {
             thread::spawn(move || {
                 let _ = handle_connection(stream, &state);
             });
+        }
+        // Graceful teardown: close SSE subscribers and drain active session workers before exit.
+        if let Ok(mut subs) = self.state.subscribers.lock() {
+            subs.clear();
+        }
+        if let Ok(mut mgr) = self.state.manager.lock() {
+            mgr.shutdown_all();
         }
         Ok(())
     }

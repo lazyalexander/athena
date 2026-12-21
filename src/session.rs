@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use crate::agent::Agent;
+use crate::fs_atomic::cleanup_stale_tmp_files;
 use crate::history::{
     ConversationHistory, JsonlSessionStore, SessionMeta, SessionStore, now_millis,
 };
@@ -211,8 +212,10 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         };
         self.workspaces.insert(id, ws.clone());
 
-        // Restore persisted session metadata lazily (0 threads spawned until attached/dispatched).
+        // Clean up stale orphaned temp files from prior hard crashes, then restore persisted
+        // session metadata lazily (0 threads spawned until attached/dispatched).
         let store = JsonlSessionStore::for_workspace(&ws.root);
+        let _ = cleanup_stale_tmp_files(store.dir(), Duration::from_secs(60));
         if let Ok(metas) = store.list_sessions()
             && !metas.is_empty()
         {
@@ -946,6 +949,17 @@ impl<M: Model + Send + 'static> SessionManager<M> {
 
     pub fn session_info(&self, session_id: &str) -> Option<SessionInfo> {
         self.sessions.get(session_id).map(|s| s.info.clone())
+    }
+
+    /// Gracefully stops all active session worker threads (cancelling in-flight turns and waiting
+    /// boundedly for active disk writes to finish) and releases all OS session file locks.
+    pub fn shutdown_all(&mut self) {
+        self.thread_manager.shutdown_all();
+        for entry in self.sessions.values_mut() {
+            entry.info.locked_by = None;
+            entry.writer_conn_id = None;
+            entry.file_lock.take();
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod agent_loop;
 pub mod compaction;
+pub mod fs_atomic;
 pub mod history;
 pub mod model;
 pub mod protocol;
@@ -16,12 +17,17 @@ pub mod wire;
 pub mod workspace;
 
 pub use agent::Agent;
-pub use agent_loop::{AllowAllGate, ApprovalGate, run_turn, run_turn_with_gate};
+pub use agent_loop::{
+    AllowAllGate, ApprovalGate, run_turn, run_turn_with_gate, run_turn_with_hooks,
+};
 pub use compaction::{
     CompactionConfig, CompactionOutcome, CompactionRequest, TurnGroup,
     compute_target_summary_tokens, estimate_message_tokens, estimate_messages_tokens,
     estimate_tokens, extractive_fallback_summary, group_turn_entries, head_tail_truncate,
     is_context_overflow_error, partition_turns, prune_tool_outputs, run_compaction,
+};
+pub use fs_atomic::{
+    FileFingerprint, atomic_write_file, atomic_write_file_checked, cleanup_stale_tmp_files,
 };
 pub use history::{
     ConversationHistory, HistoryEntry, HistoryEntryKind, InMemoryStore, JsonlSessionStore,

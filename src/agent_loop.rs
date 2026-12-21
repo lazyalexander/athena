@@ -86,13 +86,37 @@ pub fn run_turn_with_gate<M, F, G>(
     config: &AgentConfig,
     history: &mut Vec<Message>,
     input: &str,
-    mut on_event: F,
+    on_event: F,
     gate: &mut G,
 ) -> Result<TurnOutcome, AgentError>
 where
     M: Model + ?Sized,
     F: FnMut(AgentEvent),
     G: ApprovalGate + ?Sized,
+{
+    run_turn_with_hooks(model, tools, config, history, input, on_event, gate, |_| {})
+}
+
+/// Runs a single user turn with both an `ApprovalGate` and a write-ahead `on_message` hook.
+/// `on_message` is invoked synchronously as each message is produced (flushing `User` + `Assistant`
+/// BEFORE any tool executes, and each `Tool` result immediately after execution) so mid-turn
+/// crashes or cancellations never lose persisted history.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_with_hooks<M, F, G, H>(
+    model: &mut M,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
+    history: &mut Vec<Message>,
+    input: &str,
+    mut on_event: F,
+    gate: &mut G,
+    mut on_message: H,
+) -> Result<TurnOutcome, AgentError>
+where
+    M: Model + ?Sized,
+    F: FnMut(AgentEvent),
+    G: ApprovalGate + ?Sized,
+    H: FnMut(&Message),
 {
     if config.max_steps == 0 {
         return Err(AgentError::InvalidConfig(
@@ -103,7 +127,9 @@ where
         return Err(AgentError::EmptyInput);
     }
 
-    history.push(Message::user(input));
+    let user_msg = Message::user(input);
+    let mut pending_user = Some(user_msg.clone());
+    history.push(user_msg);
     on_event(AgentEvent::TurnStart);
 
     let tool_specs = tools.specs();
@@ -148,10 +174,14 @@ where
             tool_call_count: output.tool_calls.len(),
         });
 
-        history.push(Message::assistant(
-            output.text.clone(),
-            output.tool_calls.clone(),
-        ));
+        let assistant_msg = Message::assistant(output.text.clone(), output.tool_calls.clone());
+        history.push(assistant_msg.clone());
+        // Write-ahead flush: persist User (once) + Assistant BEFORE executing any tools so an
+        // abrupt crash inside a tool leaves a traceable unanswered tool_call on disk.
+        if let Some(u) = pending_user.take() {
+            on_message(&u);
+        }
+        on_message(&assistant_msg);
 
         if output.tool_calls.is_empty() {
             on_event(AgentEvent::TurnEnd {
@@ -209,7 +239,9 @@ where
                         step,
                         result: result.clone(),
                     });
-                    history.push(Message::tool_result(&result));
+                    let tool_msg = Message::tool_result(&result);
+                    history.push(tool_msg.clone());
+                    on_message(&tool_msg);
                     continue;
                 }
             }
@@ -226,7 +258,9 @@ where
                 result: result.clone(),
             });
 
-            history.push(Message::tool_result(&result));
+            let tool_msg = Message::tool_result(&result);
+            history.push(tool_msg.clone());
+            on_message(&tool_msg);
         }
     }
 

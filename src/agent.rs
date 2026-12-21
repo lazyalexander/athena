@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::agent_loop::{AllowAllGate, ApprovalGate, run_turn_with_gate};
+use crate::agent_loop::{AllowAllGate, ApprovalGate, run_turn_with_hooks};
 use crate::compaction::{
     CompactionConfig, CompactionOutcome, CompactionRequest, estimate_tokens,
     is_context_overflow_error, partition_turns, run_compaction,
@@ -307,45 +307,64 @@ impl<M: Model> Agent<M> {
         self.maybe_auto_compact(input, &mut on_event);
 
         let (provider, model, mut turn_ctx) = self.prepare_turn_context();
-        let base_len = turn_ctx.len();
-        let res = run_turn_with_gate(
-            &mut self.model,
-            &self.tools,
-            &self.config,
-            &mut turn_ctx,
-            input,
-            &mut on_event,
-            gate,
-        );
+        let mut flushed_any = false;
+        let res = {
+            let hist = &mut self.history;
+            run_turn_with_hooks(
+                &mut self.model,
+                &self.tools,
+                &self.config,
+                &mut turn_ctx,
+                input,
+                &mut on_event,
+                gate,
+                |msg| {
+                    flushed_any = true;
+                    if let Err(err) = hist.append_message(msg.clone(), &provider, &model) {
+                        eprintln!("Athena persistence warning (wal): {err}");
+                    }
+                },
+            )
+        };
 
-        // If the initial model request fails with a context overflow before any tool execution,
-        // run an emergency forced compaction and retry cleanly once.
+        // If the initial model request fails with a context overflow before any message was
+        // flushed or tool executed, run an emergency forced compaction and retry cleanly once.
         if let Err(AgentError::ModelFailure(ref err_msg)) = res
-            && turn_ctx[base_len..].len() <= 1
+            && !flushed_any
             && is_context_overflow_error(err_msg)
             && self.try_emergency_compact(&mut on_event)
         {
             let (retry_provider, retry_model, mut retry_ctx) = self.prepare_turn_context();
-            let retry_base = retry_ctx.len();
-            let retry_res = run_turn_with_gate(
-                &mut self.model,
-                &self.tools,
-                &self.config,
-                &mut retry_ctx,
-                input,
-                &mut on_event,
-                gate,
-            );
-            self.commit_turn(
-                &retry_ctx[retry_base..],
-                retry_res.is_ok(),
-                &retry_provider,
-                &retry_model,
-            );
+            let mut retry_flushed = false;
+            let retry_res = {
+                let hist = &mut self.history;
+                run_turn_with_hooks(
+                    &mut self.model,
+                    &self.tools,
+                    &self.config,
+                    &mut retry_ctx,
+                    input,
+                    &mut on_event,
+                    gate,
+                    |msg| {
+                        retry_flushed = true;
+                        if let Err(err) =
+                            hist.append_message(msg.clone(), &retry_provider, &retry_model)
+                        {
+                            eprintln!("Athena persistence warning (wal): {err}");
+                        }
+                    },
+                )
+            };
+            if retry_flushed {
+                self.touch_meta();
+            }
             return retry_res;
         }
 
-        self.commit_turn(&turn_ctx[base_len..], res.is_ok(), &provider, &model);
+        if flushed_any {
+            self.touch_meta();
+        }
         res
     }
 
@@ -545,18 +564,6 @@ impl<M: Model> Agent<M> {
             Some(&self.compaction_config),
         );
         (provider, model, ctx)
-    }
-
-    fn commit_turn(&mut self, produced: &[Message], succeeded: bool, provider: &str, model: &str) {
-        if !succeeded && produced.len() <= 1 {
-            return;
-        }
-        for msg in produced {
-            if let Err(err) = self.history.append_message(msg.clone(), provider, model) {
-                eprintln!("Athena persistence warning (commit_turn): {err}");
-            }
-        }
-        self.touch_meta();
     }
 
     pub fn model_label(&self) -> (String, String) {
