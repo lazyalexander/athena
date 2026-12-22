@@ -571,6 +571,7 @@ fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
             step,
             text,
             tool_call_count,
+            ..
         } => Some(Event::ModelOutput {
             op_id,
             step,

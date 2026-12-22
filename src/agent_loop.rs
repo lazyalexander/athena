@@ -7,7 +7,7 @@ use crate::model::Model;
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, Role,
-    StopReason, ToolCall, ToolResult, TurnOutcome, needs_approval,
+    StopReason, TokenUsage, ToolCall, ToolResult, TurnOutcome, needs_approval,
 };
 
 static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -133,6 +133,7 @@ where
     on_event(AgentEvent::TurnStart);
 
     let tool_specs = tools.specs();
+    let mut turn_usage = TokenUsage::default();
 
     for step in 1..=config.max_steps {
         if gate.is_cancelled() {
@@ -168,10 +169,15 @@ where
             return Err(AgentError::Interrupted);
         }
 
+        if let Some(u) = output.usage {
+            turn_usage.accumulate(u);
+        }
+
         on_event(AgentEvent::ModelResponse {
             step,
             text: output.text.clone(),
             tool_call_count: output.tool_calls.len(),
+            usage: output.usage,
         });
 
         let assistant_msg = Message::assistant(output.text.clone(), output.tool_calls.clone());
@@ -192,6 +198,7 @@ where
                 reply: output.text,
                 steps: step,
                 stop_reason: StopReason::FinalAnswer,
+                usage: turn_usage,
             });
         }
 
@@ -273,6 +280,7 @@ where
         reply: String::new(),
         steps: config.max_steps,
         stop_reason: StopReason::MaxStepsReached,
+        usage: turn_usage,
     })
 }
 

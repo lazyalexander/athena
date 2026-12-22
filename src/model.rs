@@ -39,6 +39,10 @@ pub trait Model {
     ) -> Result<(String, String), String> {
         Err("model switching is not supported by this backend".to_string())
     }
+
+    /// Optional stable session/thread routing key for provider-side KV prompt caching
+    /// (e.g. OpenAI `prompt_cache_key`).
+    fn set_cache_key(&mut self, _key: &str) {}
 }
 
 impl Model for Box<dyn Model + Send> {
@@ -77,5 +81,9 @@ impl Model for Box<dyn Model + Send> {
         model: Option<&str>,
     ) -> Result<(String, String), String> {
         (**self).switch_model(provider, model)
+    }
+
+    fn set_cache_key(&mut self, key: &str) {
+        (**self).set_cache_key(key);
     }
 }

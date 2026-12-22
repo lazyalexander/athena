@@ -175,11 +175,43 @@ pub struct ToolSpec {
     pub parameters: String,
 }
 
+/// Token accounting reported by a model provider for a single call or cumulative window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn cache_miss_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens)
+    }
+
+    /// Returns prompt cache hit rate in `[0.0, 1.0]` (`cached_tokens / prompt_tokens`).
+    pub fn cache_hit_rate(&self) -> f64 {
+        if self.prompt_tokens == 0 {
+            0.0
+        } else {
+            (self.cached_tokens as f64) / (self.prompt_tokens as f64)
+        }
+    }
+
+    pub fn accumulate(&mut self, other: TokenUsage) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+    }
+}
+
 /// Normalized response returned from a single model call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelOutput {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    pub usage: Option<TokenUsage>,
 }
 
 impl ModelOutput {
@@ -187,6 +219,7 @@ impl ModelOutput {
         Self {
             text: content.into(),
             tool_calls: Vec::new(),
+            usage: None,
         }
     }
 
@@ -194,7 +227,13 @@ impl ModelOutput {
         Self {
             text: text.into(),
             tool_calls,
+            usage: None,
         }
+    }
+
+    pub fn with_usage(mut self, usage: TokenUsage) -> Self {
+        self.usage = Some(usage);
+        self
     }
 }
 
@@ -216,6 +255,7 @@ pub enum AgentEvent {
         step: usize,
         text: String,
         tool_call_count: usize,
+        usage: Option<TokenUsage>,
     },
     ApprovalRequired {
         step: usize,
@@ -259,6 +299,7 @@ pub struct TurnOutcome {
     pub reply: String,
     pub steps: usize,
     pub stop_reason: StopReason,
+    pub usage: TokenUsage,
 }
 
 /// Configuration for the agent loop.

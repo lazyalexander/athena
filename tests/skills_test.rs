@@ -43,9 +43,12 @@ impl Model for SkillTestModel {
         messages: &[Message],
         _tools: &[ToolSpec],
     ) -> Result<ModelOutput, String> {
-        if let Some(sys) = messages.first().map(|m| m.content.clone()) {
-            self.seen_system_prompts.lock().unwrap().push(sys);
-        }
+        let joined = messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        self.seen_system_prompts.lock().unwrap().push(joined);
         self.responses
             .pop_front()
             .unwrap_or_else(|| Err("no scripted response left".into()))

@@ -7,11 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::compaction::{
-    CompactionConfig, TurnGroup, estimate_message_tokens, group_turn_entries, prune_tool_outputs,
+    CompactionConfig, TurnGroup, estimate_message_tokens, estimate_messages_tokens,
+    group_turn_entries, prune_tool_outputs,
 };
 use crate::fs_atomic::atomic_write_file;
 use crate::sandbox::{NetworkAccess, SandboxMode};
-use crate::skills::SkillScope;
+use crate::skills::{SkillRegistry, SkillScope};
 use crate::types::{Message, PermissionMode, Role, ToolResult};
 
 /// Returns current UNIX timestamp in milliseconds.
@@ -776,6 +777,36 @@ impl ConversationHistory {
         skill_section: Option<&str>,
         prune_cfg: Option<&CompactionConfig>,
     ) -> Vec<Message> {
+        self.project_for_model_cached(
+            target_provider,
+            target_model,
+            skill_section,
+            None,
+            &[],
+            &BTreeMap::new(),
+            prune_cfg,
+            None,
+        )
+    }
+
+    /// Cache-aware projection for real agent turns:
+    /// 1. Keeps `Message::system` byte-for-byte invariant when skills are pinned/unpinned mid-session
+    ///    by placing only the static skill catalog in `Message::system` and emitting `SkillChange`
+    ///    activations/deactivations chronologically as append-only message pairs.
+    /// 2. Avoids per-turn sliding-window `prune_tool_outputs` mutations while projected tokens are
+    ///    below `context_window * micro_prune_trigger_ratio`, preserving KV cache prefixes across turns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_for_model_cached(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        skill_section_override: Option<&str>,
+        skills: Option<&SkillRegistry>,
+        active_skills: &[String],
+        pinned_scopes: &BTreeMap<String, SkillScope>,
+        prune_cfg: Option<&CompactionConfig>,
+        context_window: Option<usize>,
+    ) -> Vec<Message> {
         let active = self.active_entries();
         let latest_comp = active.iter().rev().find_map(|e| match &e.kind {
             HistoryEntryKind::Compaction {
@@ -787,16 +818,15 @@ impl ConversationHistory {
             _ => None,
         });
 
-        let msg_slice = match latest_comp {
-            Some((_, first_kept_seq, _)) => {
-                let start = active
-                    .iter()
-                    .position(|e| e.seq >= first_kept_seq)
-                    .unwrap_or(active.len());
-                &active[start..]
-            }
-            None => active,
+        let slice_start = match latest_comp {
+            Some((_, first_kept_seq, _)) => active
+                .iter()
+                .position(|e| e.seq >= first_kept_seq)
+                .unwrap_or(active.len()),
+            None => 0,
         };
+        let pre_slice = &active[..slice_start];
+        let msg_slice = &active[slice_start..];
 
         let has_model_switch = active.iter().any(|entry| match &entry.kind {
             HistoryEntryKind::ModelSwitch { .. } => true,
@@ -813,7 +843,56 @@ impl ConversationHistory {
         if !self.system_prompt.trim().is_empty() {
             sys_parts.push(self.system_prompt.clone());
         }
-        if let Some(skills_txt) = skill_section.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(reg) = skills {
+            if let Some(catalog) = reg.render_static_catalog() {
+                sys_parts.push(catalog);
+            }
+            // Carry forward skills that were already pinned BEFORE a compaction cut-point (or
+            // present in legacy metadata without SkillChange log entries).
+            let mut carry_skills: Vec<(String, Option<SkillScope>)> = Vec::new();
+            for entry in pre_slice {
+                if let HistoryEntryKind::SkillChange {
+                    name,
+                    active: is_active,
+                    scope,
+                } = &entry.kind
+                {
+                    let trimmed = name.trim();
+                    if *is_active {
+                        if !trimmed.is_empty()
+                            && !carry_skills
+                                .iter()
+                                .any(|(n, _)| n.eq_ignore_ascii_case(trimmed))
+                        {
+                            carry_skills.push((trimmed.to_string(), *scope));
+                        }
+                    } else if trimmed == "*" || trimmed.eq_ignore_ascii_case("all") {
+                        carry_skills.clear();
+                    } else {
+                        carry_skills.retain(|(n, _)| !n.eq_ignore_ascii_case(trimmed));
+                    }
+                }
+            }
+            let has_any_skill_log = active
+                .iter()
+                .any(|e| matches!(e.kind, HistoryEntryKind::SkillChange { .. }));
+            if !has_any_skill_log {
+                for name in active_skills {
+                    let key = name.to_ascii_lowercase();
+                    carry_skills.push((name.clone(), pinned_scopes.get(&key).copied()));
+                }
+            }
+            for (name, scope) in carry_skills {
+                let effective_scope =
+                    scope.or_else(|| pinned_scopes.get(&name.to_ascii_lowercase()).copied());
+                if let Some(block) = reg.render_pinned_skill(&name, effective_scope) {
+                    sys_parts.push(block);
+                }
+            }
+        } else if let Some(skills_txt) = skill_section_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sys_parts.push(skills_txt.to_string());
         }
         if let Some((summary, _, up_to_seq)) = latest_comp {
@@ -830,26 +909,67 @@ impl ConversationHistory {
             projected.push(Message::system(sys_parts.join("\n\n")));
         }
 
-        let raw_msgs: Vec<Message> = msg_slice
-            .iter()
-            .filter_map(|e| match &e.kind {
+        let mut raw_msgs: Vec<Message> = Vec::new();
+        for entry in msg_slice {
+            match &entry.kind {
                 HistoryEntryKind::Message { message } if message.role != Role::System => {
-                    Some(message.clone())
+                    raw_msgs.push(message.clone());
                 }
-                _ => None,
-            })
-            .collect();
+                HistoryEntryKind::SkillChange {
+                    name,
+                    active: is_active,
+                    scope,
+                } => {
+                    if let Some(reg) = skills {
+                        if *is_active {
+                            let effective_scope = (*scope)
+                                .or_else(|| pinned_scopes.get(&name.to_ascii_lowercase()).copied());
+                            if let Some(block) = reg.render_pinned_skill(name, effective_scope) {
+                                raw_msgs.push(Message::user(format!(
+                                    "[Skill activated: {name}]\n{block}"
+                                )));
+                                raw_msgs.push(Message::assistant(
+                                    format!("Acknowledged skill '{name}'."),
+                                    Vec::new(),
+                                ));
+                            }
+                        } else {
+                            raw_msgs.push(Message::user(format!(
+                                "[Skill deactivated: {name}. Stop following its pinned instructions for subsequent turns.]"
+                            )));
+                            raw_msgs.push(Message::assistant(
+                                format!("Acknowledged deactivation of skill '{name}'."),
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
-        let pruned = match prune_cfg {
-            Some(cfg) => prune_tool_outputs(
+        let should_micro_prune = match (prune_cfg, context_window) {
+            (Some(cfg), Some(window)) => {
+                let threshold = ((window as f64) * cfg.micro_prune_trigger_ratio).floor() as usize;
+                let total_est =
+                    estimate_messages_tokens(&projected) + estimate_messages_tokens(&raw_msgs);
+                total_est >= threshold
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+
+        let final_msgs = if should_micro_prune && let Some(cfg) = prune_cfg {
+            prune_tool_outputs(
                 &raw_msgs,
                 cfg.micro_prune_keep_turns,
                 cfg.micro_prune_tool_chars,
-            ),
-            None => raw_msgs,
+            )
+        } else {
+            raw_msgs
         };
 
-        projected.extend(normalize_messages_for_model(&pruned));
+        projected.extend(normalize_messages_for_model(&final_msgs));
         projected
     }
 
@@ -864,6 +984,32 @@ impl ConversationHistory {
             .iter()
             .map(estimate_message_tokens)
             .sum()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_projected_tokens_cached(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        skills: Option<&SkillRegistry>,
+        active_skills: &[String],
+        pinned_scopes: &BTreeMap<String, SkillScope>,
+        prune_cfg: Option<&CompactionConfig>,
+        context_window: Option<usize>,
+    ) -> usize {
+        self.project_for_model_cached(
+            target_provider,
+            target_model,
+            None,
+            skills,
+            active_skills,
+            pinned_scopes,
+            prune_cfg,
+            context_window,
+        )
+        .iter()
+        .map(estimate_message_tokens)
+        .sum()
     }
 
     pub fn save_meta(&mut self, meta: &SessionMeta) -> Result<(), String> {

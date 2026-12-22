@@ -235,6 +235,7 @@ pub struct SwitchableModel {
     registry: Arc<ProviderRegistry>,
     provider_id: String,
     model_name: String,
+    cache_key: Option<String>,
     inner: Box<dyn Model + Send>,
 }
 
@@ -254,6 +255,7 @@ impl SwitchableModel {
             registry,
             provider_id,
             model_name,
+            cache_key: None,
             inner,
         }
     }
@@ -301,10 +303,23 @@ impl Model for SwitchableModel {
         provider: &str,
         model: Option<&str>,
     ) -> Result<(String, String), String> {
-        let (next_pid, next_model, next_inner) = self.registry.build_model(provider, model)?;
+        let (next_pid, next_model, mut next_inner) = self.registry.build_model(provider, model)?;
+        if let Some(key) = &self.cache_key {
+            next_inner.set_cache_key(key);
+        }
         self.provider_id = next_pid.clone();
         self.model_name = next_model.clone();
         self.inner = next_inner;
         Ok((next_pid, next_model))
+    }
+
+    fn set_cache_key(&mut self, key: &str) {
+        let trimmed = key.trim();
+        self.cache_key = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.inner.set_cache_key(trimmed);
     }
 }

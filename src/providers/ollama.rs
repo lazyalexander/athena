@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::model::Model;
-use crate::types::{Message, ModelOutput, Role, ToolCall, ToolSpec};
+use crate::types::{Message, ModelOutput, Role, TokenUsage, ToolCall, ToolSpec};
 
 /// Local Ollama provider using `/api/chat` and `/api/tags`.
 pub struct OllamaModel {
@@ -260,5 +260,18 @@ pub fn parse_ollama_response(raw: &str, next_call_id: &mut usize) -> Result<Mode
         }
     }
 
-    Ok(ModelOutput { text, tool_calls })
+    let usage = val
+        .get("prompt_eval_count")
+        .and_then(Value::as_u64)
+        .map(|pt| TokenUsage {
+            prompt_tokens: pt,
+            cached_tokens: 0,
+            completion_tokens: val.get("eval_count").and_then(Value::as_u64).unwrap_or(0),
+        });
+
+    Ok(ModelOutput {
+        text,
+        tool_calls,
+        usage,
+    })
 }

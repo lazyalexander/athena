@@ -129,6 +129,44 @@ impl SkillRegistry {
         by_key.remove(&needle)
     }
 
+    /// Renders ONLY the stable progressive-disclosure skill catalog (no mutable `[pinned]` tags)
+    /// so `Message::system` remains byte-for-byte invariant across mid-session skill activations
+    /// for maximum provider KV prompt-cache hit rate.
+    pub fn render_static_catalog(&self) -> Option<String> {
+        let docs = self.discover();
+        if docs.is_empty() {
+            return None;
+        }
+        let mut lines = vec![
+            "Available skills (call `read_skill` with the exact skill name when a task matches its description):".to_string(),
+        ];
+        for doc in &docs {
+            lines.push(format!(
+                "- {} ({}): {} [{}]",
+                doc.spec.name,
+                doc.spec.scope.as_str(),
+                doc.spec.description,
+                doc.spec.path
+            ));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Renders a single pinned skill body honoring its bound `SkillScope` (preventing workspace
+    /// skills from hijacking previously pinned global skills).
+    pub fn render_pinned_skill(
+        &self,
+        name: &str,
+        pinned_scope: Option<SkillScope>,
+    ) -> Option<String> {
+        let doc = if let Some(scope) = pinned_scope {
+            self.find_in_scope(name, scope)
+        } else {
+            self.find(name)
+        }?;
+        Some(format_skill_block(&doc))
+    }
+
     /// Renders compact progressive-disclosure catalog + pinned full skill bodies for system prompts.
     pub fn render_system_section(&self, active_skills: &[String]) -> Option<String> {
         self.render_system_section_with_scopes(active_skills, &BTreeMap::new())

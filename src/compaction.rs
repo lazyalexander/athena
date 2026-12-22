@@ -21,6 +21,10 @@ pub struct CompactionConfig {
     pub micro_prune_tool_chars: usize,
     /// Number of recent turns whose tool outputs stay unpruned during Stage 1 micro-pruning.
     pub micro_prune_keep_turns: usize,
+    /// Minimum fraction of the active context window before Stage 1 sliding-window micro-pruning
+    /// engages. Below this ratio, historical tool outputs stay byte-for-byte untouched so provider
+    /// KV prompt caches remain warm across turns.
+    pub micro_prune_trigger_ratio: f64,
     /// Minimum required compression gain (`tokens_after < tokens_before * min_reduction_ratio`)
     /// for non-forced compactions.
     pub min_reduction_ratio: f64,
@@ -36,6 +40,7 @@ impl Default for CompactionConfig {
             min_summary_tokens: 400,
             micro_prune_tool_chars: 1_200,
             micro_prune_keep_turns: 2,
+            micro_prune_trigger_ratio: 0.65,
             min_reduction_ratio: 0.90,
         }
     }

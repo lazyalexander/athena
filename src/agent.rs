@@ -13,7 +13,7 @@ use crate::sandbox::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPol
 use crate::skills::{SkillRegistry, SkillScope, SkillSpec};
 use crate::tool::ToolRegistry;
 use crate::types::{
-    AgentConfig, AgentError, AgentEvent, Message, PermissionMode, ToolSpec, TurnOutcome,
+    AgentConfig, AgentError, AgentEvent, Message, PermissionMode, TokenUsage, ToolSpec, TurnOutcome,
 };
 
 /// Optional labeled compactor backend override stored inside `Agent`.
@@ -34,6 +34,7 @@ pub struct Agent<M: Model> {
     compaction_config: CompactionConfig,
     compactor_override: Option<BoxedCompactor>,
     last_auto_compact_seq: u64,
+    session_usage: TokenUsage,
 }
 
 impl<M: Model> Agent<M> {
@@ -53,6 +54,7 @@ impl<M: Model> Agent<M> {
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
             last_auto_compact_seq: 0,
+            session_usage: TokenUsage::default(),
         }
     }
 
@@ -81,6 +83,7 @@ impl<M: Model> Agent<M> {
                 let _ = model.switch_model(&m.provider, target_model);
             }
         }
+        model.set_cache_key(history.session_id());
         let active_skill_scopes = history.active_skill_scopes();
         Self {
             model,
@@ -96,6 +99,7 @@ impl<M: Model> Agent<M> {
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
             last_auto_compact_seq: 0,
+            session_usage: TokenUsage::default(),
         }
     }
 
@@ -359,11 +363,17 @@ impl<M: Model> Agent<M> {
             if retry_flushed {
                 self.touch_meta();
             }
+            if let Ok(out) = &retry_res {
+                self.session_usage.accumulate(out.usage);
+            }
             return retry_res;
         }
 
         if flushed_any {
             self.touch_meta();
+        }
+        if let Ok(out) = &res {
+            self.session_usage.accumulate(out.usage);
         }
         res
     }
@@ -502,12 +512,14 @@ impl<M: Model> Agent<M> {
             return;
         }
         let (provider, model) = self.model_label();
-        let skill_section = self.rendered_skill_section();
-        let projected_tokens = self.history.estimate_projected_tokens(
+        let projected_tokens = self.history.estimate_projected_tokens_cached(
             &provider,
             &model,
-            skill_section.as_deref(),
+            self.skills.as_ref(),
+            &self.active_skills,
+            &self.active_skill_scopes,
             Some(&self.compaction_config),
+            Some(window),
         ) + estimate_tokens(pending_input)
             + 16;
         let threshold =
@@ -548,20 +560,17 @@ impl<M: Model> Agent<M> {
         false
     }
 
-    fn rendered_skill_section(&self) -> Option<String> {
-        self.skills.as_ref().and_then(|reg| {
-            reg.render_system_section_with_scopes(&self.active_skills, &self.active_skill_scopes)
-        })
-    }
-
     fn prepare_turn_context(&self) -> (String, String, Vec<Message>) {
         let (provider, model) = self.model_label();
-        let skill_section = self.rendered_skill_section();
-        let ctx = self.history.project_for_model_with_options(
+        let ctx = self.history.project_for_model_cached(
             &provider,
             &model,
-            skill_section.as_deref(),
+            None,
+            self.skills.as_ref(),
+            &self.active_skills,
+            &self.active_skill_scopes,
             Some(&self.compaction_config),
+            self.model.context_window(),
         );
         (provider, model, ctx)
     }
@@ -636,6 +645,10 @@ impl<M: Model> Agent<M> {
 
     pub fn tools(&self) -> &ToolRegistry {
         &self.tools
+    }
+
+    pub fn session_usage(&self) -> TokenUsage {
+        self.session_usage
     }
 
     pub fn config(&self) -> &AgentConfig {

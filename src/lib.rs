@@ -61,7 +61,8 @@ pub use thread_manager::{
 pub use tool::{FnTool, Tool, ToolRegistry};
 pub use types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, ModelOutput, PermissionMode,
-    Role, StopReason, ToolCall, ToolResult, ToolRisk, ToolSpec, TurnOutcome, needs_approval,
+    Role, StopReason, TokenUsage, ToolCall, ToolResult, ToolRisk, ToolSpec, TurnOutcome,
+    needs_approval,
 };
 pub use web::{WebServer, WebShutdownHandle};
 pub use workspace::{

@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::model::Model;
-use crate::types::{Message, ModelOutput, Role, ToolCall, ToolSpec};
+use crate::types::{Message, ModelOutput, Role, TokenUsage, ToolCall, ToolSpec};
 
 /// Client for OpenAI Chat Completions (`/chat/completions`) and compatible APIs (e.g. DeepSeek).
 pub struct OpenAICompatModel {
@@ -11,6 +11,7 @@ pub struct OpenAICompatModel {
     base_url: String,
     api_key: String,
     model: String,
+    prompt_cache_key: Option<String>,
     http: ureq::Agent,
     next_call_id: usize,
 }
@@ -40,9 +41,15 @@ impl OpenAICompatModel {
             base_url,
             api_key,
             model,
+            prompt_cache_key: None,
             http: config.into(),
             next_call_id: 1,
         })
+    }
+
+    pub fn with_cache_key(mut self, key: impl Into<String>) -> Self {
+        self.set_cache_key(&key.into());
+        self
     }
 }
 
@@ -62,8 +69,18 @@ impl Model for OpenAICompatModel {
         max_output_tokens: Option<usize>,
     ) -> Result<ModelOutput, String> {
         let url = format!("{}/chat/completions", self.base_url);
-        let payload =
-            build_openai_request_with_limit(&self.model, messages, tools, max_output_tokens);
+        let cache_key = if self.provider_id == "openai" {
+            self.prompt_cache_key.as_deref()
+        } else {
+            None
+        };
+        let payload = build_openai_request_with_options(
+            &self.model,
+            messages,
+            tools,
+            max_output_tokens,
+            cache_key,
+        );
         let body = serde_json::to_string(&payload)
             .map_err(|e| format!("failed to encode request: {e}"))?;
 
@@ -94,6 +111,15 @@ impl Model for OpenAICompatModel {
             &self.model,
         ))
     }
+
+    fn set_cache_key(&mut self, key: &str) {
+        let trimmed = key.trim();
+        self.prompt_cache_key = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
 }
 
 fn infer_openai_compat_context_window(_provider_id: &str, model: &str) -> usize {
@@ -114,6 +140,16 @@ pub fn build_openai_request_with_limit(
     messages: &[Message],
     tools: &[ToolSpec],
     max_output_tokens: Option<usize>,
+) -> Value {
+    build_openai_request_with_options(model, messages, tools, max_output_tokens, None)
+}
+
+pub fn build_openai_request_with_options(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    max_output_tokens: Option<usize>,
+    prompt_cache_key: Option<&str>,
 ) -> Value {
     let encoded_msgs: Vec<Value> = messages
         .iter()
@@ -164,6 +200,9 @@ pub fn build_openai_request_with_limit(
     });
     if let Some(limit) = max_output_tokens {
         req["max_tokens"] = json!(limit);
+    }
+    if let Some(key) = prompt_cache_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req["prompt_cache_key"] = json!(key);
     }
 
     if !tools.is_empty() {
@@ -247,7 +286,40 @@ pub fn parse_openai_response_with_counter(
         }
     }
 
-    Ok(ModelOutput { text, tool_calls })
+    let usage = parse_openai_usage(&val);
+
+    Ok(ModelOutput {
+        text,
+        tool_calls,
+        usage,
+    })
+}
+
+fn parse_openai_usage(val: &Value) -> Option<TokenUsage> {
+    let usage = val.get("usage")?;
+    let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64)?;
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // DeepSeek exposes both `prompt_cache_hit_tokens` and `prompt_tokens_details.cached_tokens`;
+    // OpenAI Chat Completions exposes `prompt_tokens_details.cached_tokens`.
+    let cached_tokens = usage
+        .get("prompt_cache_hit_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0)
+        .min(prompt_tokens);
+    Some(TokenUsage {
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+    })
 }
 
 fn normalize_json_args(args: &str) -> String {
