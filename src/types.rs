@@ -388,6 +388,7 @@ pub struct AgentConfig {
     pub system_prompt: String,
     pub max_steps: usize,
     pub permission_mode: PermissionMode,
+    pub max_parallel_tools: usize,
 }
 
 impl Default for AgentConfig {
@@ -395,8 +396,9 @@ impl Default for AgentConfig {
         Self {
             system_prompt: "You are Athena, a minimalist personal assistant. Use tools when needed and answer concisely."
                 .to_string(),
-            max_steps: 12,
+            max_steps: 32,
             permission_mode: PermissionMode::WhenNecessary,
+            max_parallel_tools: 4,
         }
     }
 }

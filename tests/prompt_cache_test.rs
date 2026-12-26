@@ -135,6 +135,7 @@ fn deepseek_live_cache_benchmark() {
             system_prompt: sys_prompt,
             max_steps: 2,
             permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
         },
         history,
         None,
@@ -361,6 +362,7 @@ fn prompt_prefix_stays_byte_identical_across_turns_and_skill_pinning() {
             system_prompt: "You are Athena.".into(),
             max_steps: 4,
             permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
         },
         history,
         None,

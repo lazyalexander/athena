@@ -1093,13 +1093,9 @@ pub fn register_workspace_tools_with_sandbox(
     register_workspace_tools_with_options(tools, workspace, sandbox_policy, None);
 }
 
-/// Registers workspace tools with optional dynamic sandbox policy and turn-level file checkpoints.
-pub fn register_workspace_tools_with_options(
-    tools: &mut ToolRegistry,
-    workspace: Workspace,
-    sandbox_policy: Option<SharedSandboxPolicy>,
-    checkpoints: Option<SharedCheckpoints>,
-) {
+/// Registers ONLY read-only workspace tools (`list_files`, `find_files`, `grep_files`, `read_file`),
+/// all marked parallel-safe so concurrent read batches can execute together.
+pub fn register_readonly_workspace_tools(tools: &mut ToolRegistry, workspace: Workspace) {
     let ws_list = workspace.clone();
     tools.register(
         FnTool::new(
@@ -1115,6 +1111,7 @@ pub fn register_workspace_tools_with_options(
                 }
             },
         )
+        .parallel_safe()
         .with_parameters(
             r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative directory path inside workspace (empty or '.' for root)"}}}"#,
         ),
@@ -1136,6 +1133,7 @@ pub fn register_workspace_tools_with_options(
                 }
             },
         )
+        .parallel_safe()
         .with_parameters(
             r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Optional glob (e.g. '*.rs') or substring to match file paths"},"path":{"type":"string","description":"Optional relative starting directory (default: workspace root)"},"respect_gitignore":{"type":"boolean","description":"Skip entries matched by .gitignore (default: true)"}}}"#,
         ),
@@ -1160,12 +1158,13 @@ pub fn register_workspace_tools_with_options(
                 )
             },
         )
+        .parallel_safe()
         .with_parameters(
             r#"{"type":"object","properties":{"query":{"type":"string","description":"Text or pattern to search for"},"path":{"type":"string","description":"Optional relative directory or file to search within"},"file_pattern":{"type":"string","description":"Optional glob or substring filter on file paths (e.g. '*.rs')"},"case_sensitive":{"type":"boolean","description":"Whether matching is case-sensitive (default: true)"},"context_lines":{"type":"integer","description":"Number of surrounding context lines to include (0-5, default: 0)"},"use_pattern":{"type":"boolean","description":"Enable ^, $, |, *, ? pattern matching (default: false)"},"respect_gitignore":{"type":"boolean","description":"Skip entries matched by .gitignore (default: true)"}},"required":["query"]}"#,
         ),
     );
 
-    let ws_read = workspace.clone();
+    let ws_read = workspace;
     tools.register(
         FnTool::new(
             "read_file",
@@ -1179,10 +1178,21 @@ pub fn register_workspace_tools_with_options(
                 }
             },
         )
+        .parallel_safe()
         .with_parameters(
             r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative file path inside workspace"},"start_line":{"type":"integer","description":"Optional 1-based start line (inclusive)"},"end_line":{"type":"integer","description":"Optional 1-based end line (inclusive)"}},"required":["path"]}"#,
         ),
     );
+}
+
+/// Registers workspace tools with optional dynamic sandbox policy and turn-level file checkpoints.
+pub fn register_workspace_tools_with_options(
+    tools: &mut ToolRegistry,
+    workspace: Workspace,
+    sandbox_policy: Option<SharedSandboxPolicy>,
+    checkpoints: Option<SharedCheckpoints>,
+) {
+    register_readonly_workspace_tools(tools, workspace.clone());
 
     let ws_write = workspace.clone();
     let sb_write = sandbox_policy.clone();

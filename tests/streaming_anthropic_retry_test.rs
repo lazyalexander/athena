@@ -274,6 +274,7 @@ fn openai_deepseek_streams_reasoning_echoes_active_turn_and_strips_prior_turn() 
             system_prompt: "Sys".into(),
             max_steps: 4,
             permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
         },
         history,
         None,
@@ -430,6 +431,7 @@ fn anthropic_native_streams_thinking_coalesces_tool_results_and_caches() {
             system_prompt: "You are Athena.".into(),
             max_steps: 4,
             permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
         },
     );
 

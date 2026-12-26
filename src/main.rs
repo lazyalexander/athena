@@ -6,10 +6,16 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+static CLI_INTERRUPT_SIGNALED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: i32) {
     SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+extern "C" fn handle_cli_sigint(_sig: i32) {
+    CLI_INTERRUPT_SIGNALED.store(true, Ordering::SeqCst);
 }
 
 #[cfg(unix)]
@@ -25,18 +31,34 @@ fn install_shutdown_signal_handlers() {
     }
 }
 
+#[cfg(unix)]
+fn install_cli_interrupt_handler() {
+    const SIGINT: i32 = 2;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        fn siginterrupt(sig: i32, flag: i32) -> i32;
+    }
+    unsafe {
+        let _ = signal(SIGINT, handle_cli_sigint);
+        let _ = siginterrupt(SIGINT, 1);
+    }
+}
+
 #[cfg(not(unix))]
 fn install_shutdown_signal_handlers() {}
+
+#[cfg(not(unix))]
+fn install_cli_interrupt_handler() {}
 
 use athena::wire::event_to_json;
 use athena::{
     Agent, AgentConfig, AgentFactory, ApprovalDecision, EnvironmentContext, Event, FnTool,
     McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot, MemoryStore, NetworkAccess, Op,
     PermissionMode, PermissionPolicy, ProjectDocBundle, ProviderRegistry, SandboxMode,
-    SandboxPolicy, SessionManager, SkillRegistry, StopReason, StreamDeltaKind, SwitchableModel,
-    ToolRegistry, TurnCheckpointManager, WebServer, Workspace, register_mcp_tools,
-    register_memory_tools, register_sandbox_tools, register_skill_tool,
-    register_workspace_tools_with_options,
+    SandboxPolicy, SessionManager, SkillRegistry, StopReason, StreamDeltaKind, SubagentConfig,
+    SubagentModelFactory, SwitchableModel, ToolRegistry, TurnCheckpointManager, WebServer,
+    Workspace, register_mcp_tools, register_memory_tools, register_sandbox_tools,
+    register_skill_tool, register_subagent_tool, register_workspace_tools_with_options,
 };
 
 fn build_workspace_agent(
@@ -47,7 +69,13 @@ fn build_workspace_agent(
     let skills = SkillRegistry::for_workspace(&ws.root);
     let memory_store = MemoryStore::for_workspace(&ws.root);
     let memory_snapshot = MemorySnapshot::load(&memory_store);
-    let default_config = AgentConfig::default();
+    let mut default_config = AgentConfig::default();
+    if let Ok(raw_steps) = std::env::var("ATHENA_MAX_STEPS")
+        && let Ok(parsed) = raw_steps.trim().parse::<usize>()
+        && parsed > 0
+    {
+        default_config.max_steps = parsed;
+    }
     let sandbox_policy_raw = SandboxPolicy::for_workspace(&ws.root);
     let env_ctx = EnvironmentContext::for_workspace(
         &ws.root,
@@ -67,7 +95,40 @@ fn build_workspace_agent(
         Some(Arc::clone(&checkpoints)),
     );
     register_skill_tool(&mut tools, skills.clone());
-    register_memory_tools(&mut tools, memory_store);
+    register_memory_tools(&mut tools, memory_store.clone());
+    let subagent_registry = Arc::clone(&registry);
+    let subagent_model_factory: SubagentModelFactory = Arc::new(move |provider, model| {
+        let env_provider = std::env::var("ATHENA_SUBAGENT_PROVIDER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let env_model = std::env::var("ATHENA_SUBAGENT_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (default_p, default_m) = subagent_registry.default_selection();
+        let chosen_p = provider
+            .map(ToString::to_string)
+            .or(env_provider)
+            .unwrap_or(default_p);
+        let chosen_m = model
+            .map(ToString::to_string)
+            .or(env_model)
+            .or(default_m);
+        subagent_registry
+            .build_model(&chosen_p, chosen_m.as_deref())
+            .map(|(_, _, m)| m)
+    });
+    register_subagent_tool(
+        &mut tools,
+        ws.clone(),
+        subagent_model_factory,
+        Some(memory_store),
+        Some(skills.clone()),
+        Some(project_docs.clone()),
+        Arc::clone(&cancel_flag),
+        SubagentConfig::default(),
+    );
     let mcp_cfg = McpConfig::for_workspace(&ws.root);
     if !mcp_cfg.servers.is_empty() {
         let mcp_mgr = McpManager::connect(&mcp_cfg);
@@ -95,6 +156,7 @@ fn build_workspace_agent(
                 Ok(format_utc_and_unix(secs))
             },
         )
+        .parallel_safe()
         .with_parameters(r#"{"type":"object","properties":{}}"#),
     );
     let mut agent = Agent::new(
@@ -419,6 +481,7 @@ fn prompt_cli_approval(
     let mut answer = String::new();
     match stdin.lock().read_line(&mut answer) {
         Ok(0) | Err(_) => ApprovalDecision::Deny,
+        Ok(_) if CLI_INTERRUPT_SIGNALED.load(Ordering::SeqCst) => ApprovalDecision::Deny,
         Ok(_) => ApprovalDecision::parse(&answer).unwrap_or(ApprovalDecision::Deny),
     }
 }
@@ -498,6 +561,7 @@ fn main() {
     }
 
     let json_mode = args.iter().any(|arg| arg == "--json");
+    install_cli_interrupt_handler();
 
     let (ev_tx, ev_rx) = mpsc::channel();
     let mut manager = SessionManager::new(runtime_factory(Arc::clone(&registry)), ev_tx);
@@ -547,6 +611,7 @@ fn main() {
             }
         }
 
+        CLI_INTERRUPT_SIGNALED.store(false, Ordering::SeqCst);
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
             Ok(0) => {
@@ -569,7 +634,21 @@ fn main() {
                 }
                 break;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if CLI_INTERRUPT_SIGNALED.swap(false, Ordering::SeqCst) {
+                    if !json_mode {
+                        println!();
+                    }
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                CLI_INTERRUPT_SIGNALED.store(false, Ordering::SeqCst);
+                if !json_mode {
+                    println!();
+                }
+                continue;
+            }
             Err(err) => {
                 eprintln!("stdin error: {err}");
                 break;
@@ -860,6 +939,8 @@ fn main() {
             }
         };
 
+        CLI_INTERRUPT_SIGNALED.store(false, Ordering::SeqCst);
+        let mut interrupt_sent = false;
         let dispatched_op_id = op.id().to_string();
         let expects_compaction_terminal = matches!(op, Op::Compact { .. });
         let is_shutdown = matches!(op, Op::Shutdown { .. });
@@ -868,7 +949,21 @@ fn main() {
             break;
         }
 
-        while let Ok((_, ev)) = ev_rx.recv() {
+        loop {
+            if !interrupt_sent && CLI_INTERRUPT_SIGNALED.swap(false, Ordering::SeqCst) {
+                interrupt_sent = true;
+                let _ = manager.interrupt_session(&session.id, &client_id);
+                if !json_mode {
+                    println!("\n  [interrupt] cancelling current turn...");
+                }
+            }
+
+            let ev = match ev_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((_, ev)) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+
             match &ev {
                 Event::ModelChanged {
                     provider, model, ..
@@ -893,7 +988,15 @@ fn main() {
             {
                 let decision =
                     prompt_cli_approval(&stdin, &mut stdout, json_mode, *step, call, reason);
-                let _ = manager.resolve_approval(&session.id, &client_id, approval_id, decision);
+                if CLI_INTERRUPT_SIGNALED.swap(false, Ordering::SeqCst) {
+                    interrupt_sent = true;
+                    let _ = manager.interrupt_session(&session.id, &client_id);
+                    if !json_mode {
+                        println!("\n  [interrupt] cancelling current turn...");
+                    }
+                } else {
+                    let _ = manager.resolve_approval(&session.id, &client_id, approval_id, decision);
+                }
             }
             if is_terminal_event(&ev, &dispatched_op_id, expects_compaction_terminal) {
                 break;

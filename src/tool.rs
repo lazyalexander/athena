@@ -6,11 +6,15 @@ pub const DEFAULT_TOOL_PARAMETERS: &str =
     r#"{"type":"object","properties":{"input":{"type":"string","description":"Tool input"}}}"#;
 
 /// Minimal synchronous tool contract.
-pub trait Tool: Send {
+pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
+    }
+    /// Returns `true` if this tool is safe to run concurrently with other parallel-safe read-only tools.
+    fn is_parallel_safe(&self) -> bool {
+        false
     }
     fn parameters(&self) -> &str {
         DEFAULT_TOOL_PARAMETERS
@@ -21,24 +25,26 @@ pub trait Tool: Send {
 /// Convenience wrapper to build a tool from a closure or function pointer.
 pub struct FnTool<F>
 where
-    F: Fn(&str) -> Result<String, String> + Send,
+    F: Fn(&str) -> Result<String, String> + Send + Sync,
 {
     name: String,
     description: String,
     risk: ToolRisk,
+    parallel_safe: bool,
     parameters: String,
     handler: F,
 }
 
 impl<F> FnTool<F>
 where
-    F: Fn(&str) -> Result<String, String> + Send,
+    F: Fn(&str) -> Result<String, String> + Send + Sync,
 {
     pub fn new(name: impl Into<String>, description: impl Into<String>, handler: F) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
             risk: ToolRisk::ReadOnly,
+            parallel_safe: false,
             parameters: DEFAULT_TOOL_PARAMETERS.to_string(),
             handler,
         }
@@ -49,9 +55,15 @@ where
             name: name.into(),
             description: description.into(),
             risk: ToolRisk::Sensitive,
+            parallel_safe: false,
             parameters: DEFAULT_TOOL_PARAMETERS.to_string(),
             handler,
         }
+    }
+
+    pub fn parallel_safe(mut self) -> Self {
+        self.parallel_safe = true;
+        self
     }
 
     pub fn with_parameters(mut self, schema_json: impl Into<String>) -> Self {
@@ -62,7 +74,7 @@ where
 
 impl<F> Tool for FnTool<F>
 where
-    F: Fn(&str) -> Result<String, String> + Send,
+    F: Fn(&str) -> Result<String, String> + Send + Sync,
 {
     fn name(&self) -> &str {
         &self.name
@@ -74,6 +86,10 @@ where
 
     fn risk(&self) -> ToolRisk {
         self.risk
+    }
+
+    fn is_parallel_safe(&self) -> bool {
+        self.parallel_safe
     }
 
     fn parameters(&self) -> &str {
@@ -118,6 +134,13 @@ impl ToolRegistry {
             .get(name)
             .map(|tool| tool.risk())
             .unwrap_or(ToolRisk::ReadOnly)
+    }
+
+    /// Returns `true` if `name` is registered as both `ToolRisk::ReadOnly` and parallel-safe.
+    pub fn is_parallel_safe(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.risk() == ToolRisk::ReadOnly && tool.is_parallel_safe())
     }
 
     /// Executes a tool call. Unknown tools and execution failures are returned as

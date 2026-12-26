@@ -15,6 +15,7 @@ pub mod providers;
 pub mod sandbox;
 pub mod session;
 pub mod skills;
+pub mod subagent;
 pub mod thread_manager;
 pub mod tool;
 pub mod types;
@@ -81,6 +82,10 @@ pub use skills::{
     SkillDocument, SkillRegistry, SkillScope, SkillSpec, format_skill_block, parse_skill_markdown,
     register_skill_tool,
 };
+pub use subagent::{
+    SubagentConfig, SubagentModelFactory, SubagentOutcome, register_subagent_tool,
+    run_readonly_subagent,
+};
 pub use thread_manager::{
     TaskContext, ThreadKind, ThreadManager, ThreadManagerConfig, ThreadSnapshot, ThreadState,
     Threader,
@@ -93,7 +98,7 @@ pub use types::{
 };
 pub use web::{WebServer, WebShutdownHandle};
 pub use workspace::{
-    EditHunk, Workspace, extract_string_arg, register_workspace_tools,
-    register_workspace_tools_with_options, register_workspace_tools_with_sandbox,
-    unified_diff_preview,
+    EditHunk, Workspace, extract_string_arg, register_readonly_workspace_tools,
+    register_workspace_tools, register_workspace_tools_with_options,
+    register_workspace_tools_with_sandbox, unified_diff_preview,
 };

@@ -261,6 +261,7 @@ pub fn register_skill_tool(registry: &mut ToolRegistry, skills: SkillRegistry) {
                 Ok(format_skill_block(&doc))
             },
         )
+        .parallel_safe()
         .with_parameters(
             r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact skill name to read"}},"required":["name"]}"#,
         ),

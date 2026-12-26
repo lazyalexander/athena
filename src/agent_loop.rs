@@ -269,12 +269,9 @@ where
             });
         }
 
-        for (idx, call) in output.tool_calls.iter().enumerate() {
-            if gate.is_cancelled() {
-                return Err(AgentError::Interrupted);
-            }
+        let eval_approval = |call: &ToolCall| -> (bool, String) {
             let risk = tools.risk_of(&call.name);
-            let (must_ask, mut reason) = if let Some(shared_policy) = policy
+            if let Some(shared_policy) = policy
                 && let Ok(guard) = shared_policy.lock()
             {
                 guard.needs_approval(config.permission_mode, risk, call)
@@ -288,7 +285,73 @@ where
                     crate::types::PermissionMode::Never => "",
                 };
                 (ask, msg.to_string())
-            };
+            }
+        };
+
+        let mut idx = 0;
+        while idx < output.tool_calls.len() {
+            if gate.is_cancelled() {
+                return Err(AgentError::Interrupted);
+            }
+            let call = &output.tool_calls[idx];
+            let (must_ask, mut reason) = eval_approval(call);
+
+            if config.max_parallel_tools > 1 && !must_ask && tools.is_parallel_safe(&call.name) {
+                let mut end = idx + 1;
+                while end < output.tool_calls.len() {
+                    let next_call = &output.tool_calls[end];
+                    let (next_ask, _) = eval_approval(next_call);
+                    if !next_ask && tools.is_parallel_safe(&next_call.name) {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if end - idx >= 2 {
+                    for chunk in output.tool_calls[idx..end].chunks(config.max_parallel_tools) {
+                        if gate.is_cancelled() {
+                            return Err(AgentError::Interrupted);
+                        }
+                        for c in chunk {
+                            on_event(AgentEvent::ToolStart {
+                                step,
+                                call: c.clone(),
+                            });
+                        }
+                        let results: Vec<ToolResult> = std::thread::scope(|scope| {
+                            let handles: Vec<_> = chunk
+                                .iter()
+                                .map(|c| scope.spawn(move || tools.execute(c)))
+                                .collect();
+                            handles
+                                .into_iter()
+                                .zip(chunk.iter())
+                                .map(|(h, c)| {
+                                    h.join().unwrap_or_else(|_| ToolResult {
+                                        call_id: c.id.clone(),
+                                        name: c.name.clone(),
+                                        output: "tool panicked during parallel execution"
+                                            .to_string(),
+                                        is_error: true,
+                                    })
+                                })
+                                .collect()
+                        });
+                        for result in results {
+                            on_event(AgentEvent::ToolEnd {
+                                step,
+                                result: result.clone(),
+                            });
+                            let tool_msg = Message::tool_result(&result);
+                            history.push(tool_msg.clone());
+                            on_message(&tool_msg);
+                        }
+                    }
+                    idx = end;
+                    continue;
+                }
+            }
 
             if must_ask {
                 let seq = NEXT_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -341,6 +404,7 @@ where
                     let tool_msg = Message::tool_result(&result);
                     history.push(tool_msg.clone());
                     on_message(&tool_msg);
+                    idx += 1;
                     continue;
                 }
             }
@@ -360,6 +424,7 @@ where
             let tool_msg = Message::tool_result(&result);
             history.push(tool_msg.clone());
             on_message(&tool_msg);
+            idx += 1;
         }
     }
 

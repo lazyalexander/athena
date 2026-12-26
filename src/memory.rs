@@ -634,6 +634,7 @@ pub fn register_memory_tools(registry: &mut ToolRegistry, store: MemoryStore) {
                 }
             },
         )
+        .parallel_safe()
         .with_parameters(
             r#"{"type":"object","properties":{"query":{"type":"string","description":"Search keywords"},"scope":{"type":"string","enum":["global","project"],"description":"Optional scope filter"}},"required":["query"]}"#,
         ),
@@ -661,6 +662,7 @@ pub fn register_memory_tools(registry: &mut ToolRegistry, store: MemoryStore) {
                 ))
             },
         )
+        .parallel_safe()
         .with_parameters(
             r#"{"type":"object","properties":{"slug":{"type":"string","description":"Topic slug (with or without .md)"},"scope":{"type":"string","enum":["global","project"],"description":"Optional scope filter"}},"required":["slug"]}"#,
         ),
