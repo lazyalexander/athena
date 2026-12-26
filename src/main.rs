@@ -30,26 +30,54 @@ fn install_shutdown_signal_handlers() {}
 
 use athena::wire::event_to_json;
 use athena::{
-    Agent, AgentConfig, AgentFactory, ApprovalDecision, Event, FnTool, NetworkAccess, Op,
-    PermissionMode, ProviderRegistry, SandboxMode, SandboxPolicy, SessionManager, SkillRegistry,
-    StopReason, SwitchableModel, ToolRegistry, WebServer, Workspace, register_sandbox_tools,
-    register_skill_tool, register_workspace_tools_with_sandbox,
+    Agent, AgentConfig, AgentFactory, ApprovalDecision, EnvironmentContext, Event, FnTool,
+    McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot, MemoryStore, NetworkAccess, Op,
+    PermissionMode, PermissionPolicy, ProjectDocBundle, ProviderRegistry, SandboxMode,
+    SandboxPolicy, SessionManager, SkillRegistry, StopReason, StreamDeltaKind, SwitchableModel,
+    ToolRegistry, TurnCheckpointManager, WebServer, Workspace, register_mcp_tools,
+    register_memory_tools, register_sandbox_tools, register_skill_tool,
+    register_workspace_tools_with_options,
 };
 
 fn build_workspace_agent(
     ws: &Workspace,
     registry: Arc<ProviderRegistry>,
 ) -> Agent<SwitchableModel> {
+    let project_docs = ProjectDocBundle::for_workspace(&ws.root);
     let skills = SkillRegistry::for_workspace(&ws.root);
-    let sandbox_policy = SandboxPolicy::for_workspace(&ws.root).shared();
+    let memory_store = MemoryStore::for_workspace(&ws.root);
+    let memory_snapshot = MemorySnapshot::load(&memory_store);
+    let default_config = AgentConfig::default();
+    let sandbox_policy_raw = SandboxPolicy::for_workspace(&ws.root);
+    let env_ctx = EnvironmentContext::for_workspace(
+        &ws.root,
+        sandbox_policy_raw.mode,
+        sandbox_policy_raw.network,
+        default_config.permission_mode,
+    );
+    let sandbox_policy = sandbox_policy_raw.shared();
+    let permission_policy = PermissionPolicy::default().shared();
+    let checkpoints = TurnCheckpointManager::new(&ws.root).shared();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut tools = ToolRegistry::new();
-    register_workspace_tools_with_sandbox(
+    register_workspace_tools_with_options(
         &mut tools,
         ws.clone(),
         Some(Arc::clone(&sandbox_policy)),
+        Some(Arc::clone(&checkpoints)),
     );
     register_skill_tool(&mut tools, skills.clone());
+    register_memory_tools(&mut tools, memory_store);
+    let mcp_cfg = McpConfig::for_workspace(&ws.root);
+    if !mcp_cfg.servers.is_empty() {
+        let mcp_mgr = McpManager::connect(&mcp_cfg);
+        let _ = register_mcp_tools(&mut tools, &mcp_mgr);
+        for st in mcp_mgr.statuses() {
+            if let Some(err) = &st.error {
+                eprintln!("MCP server '{}' warning: {err}", st.name);
+            }
+        }
+    }
     register_sandbox_tools(
         &mut tools,
         Arc::clone(&sandbox_policy),
@@ -72,10 +100,16 @@ fn build_workspace_agent(
     let mut agent = Agent::new(
         SwitchableModel::from_registry(Arc::clone(&registry)),
         tools,
-        AgentConfig::default(),
+        default_config,
     )
+    .with_project_docs(project_docs)
+    .with_env_context(env_ctx)
+    .with_memory_snapshot(memory_snapshot)
     .with_skills(skills)
     .with_sandbox_policy(sandbox_policy)
+    .with_permission_policy(permission_policy)
+    .with_workspace(ws.clone())
+    .with_checkpoints(checkpoints)
     .with_cancel_signal(cancel_flag);
     if let Some((cp, cm, comp_model)) = registry.build_compactor_model() {
         agent = agent.with_labeled_compactor(cp, cm, comp_model);
@@ -101,6 +135,7 @@ fn is_terminal_event(
         | Event::ModelChanged { .. }
         | Event::SandboxChanged { .. }
         | Event::SessionReset { .. }
+        | Event::UndoCompleted { .. }
         | Event::ToolsList { .. }
         | Event::SkillsList { .. }
         | Event::SkillActivated { .. }
@@ -109,6 +144,95 @@ fn is_terminal_event(
         | Event::Error { .. }
         | Event::ShutdownAck { .. } => true,
         _ => false,
+    }
+}
+
+#[derive(Default)]
+struct CliStreamRenderer {
+    active_kind: Option<StreamDeltaKind>,
+    streamed_text_in_step: bool,
+}
+
+impl CliStreamRenderer {
+    fn end_stream_line(&mut self) {
+        if self.active_kind.take().is_some() {
+            println!();
+            let _ = io::stdout().flush();
+        }
+    }
+
+    fn render(&mut self, event: &Event) {
+        match event {
+            Event::StepStarted { .. } => {
+                self.end_stream_line();
+                self.streamed_text_in_step = false;
+            }
+            Event::ModelDelta { kind, delta, .. } => {
+                if delta.is_empty() {
+                    return;
+                }
+                match (self.active_kind, *kind) {
+                    (None, StreamDeltaKind::Reasoning) => {
+                        print!("  [thinking] {delta}");
+                    }
+                    (Some(StreamDeltaKind::Reasoning), StreamDeltaKind::Reasoning) => {
+                        print!("{delta}");
+                    }
+                    (Some(StreamDeltaKind::Reasoning), StreamDeltaKind::Text) => {
+                        println!();
+                        print!("{delta}");
+                        self.streamed_text_in_step = true;
+                    }
+                    (_, StreamDeltaKind::Text) => {
+                        print!("{delta}");
+                        self.streamed_text_in_step = true;
+                    }
+                    (Some(StreamDeltaKind::Text), StreamDeltaKind::Reasoning) => {
+                        println!();
+                        print!("  [thinking] {delta}");
+                    }
+                }
+                self.active_kind = Some(*kind);
+                let _ = io::stdout().flush();
+            }
+            Event::ModelOutput {
+                tool_call_count,
+                reasoning,
+                ..
+            } => {
+                let had_reasoning_stream = self.active_kind == Some(StreamDeltaKind::Reasoning);
+                self.end_stream_line();
+                if !had_reasoning_stream
+                    && let Some(r) = reasoning
+                    && !r.trim().is_empty()
+                {
+                    println!("  [thinking] {}", r.trim());
+                }
+                if *tool_call_count > 0 {
+                    self.streamed_text_in_step = false;
+                }
+            }
+            Event::TurnCompleted {
+                reply,
+                steps,
+                stop_reason,
+                ..
+            } => {
+                self.end_stream_line();
+                if *stop_reason == StopReason::FinalAnswer {
+                    if !self.streamed_text_in_step {
+                        println!("{reply}");
+                    }
+                } else {
+                    println!("Stopped after {steps} steps: {stop_reason:?}");
+                }
+                self.streamed_text_in_step = false;
+            }
+            _ => {
+                self.end_stream_line();
+                render_tui_event(event);
+            }
+        }
     }
 }
 
@@ -236,6 +360,18 @@ fn render_tui_event(event: &Event) {
         Event::SessionReset { .. } => {
             println!("Conversation reset.");
         }
+        Event::UndoCompleted {
+            checkpoint_id,
+            restored_files,
+            removed_files,
+            ..
+        } => {
+            println!(
+                "Undid checkpoint #{checkpoint_id}: restored [{}], removed [{}]",
+                restored_files.join(", "),
+                removed_files.join(", ")
+            );
+        }
         Event::Error { code, message, .. } => {
             eprintln!("Error [{}]: {message}", code.as_str());
         }
@@ -275,7 +411,7 @@ fn prompt_cli_approval(
 ) -> ApprovalDecision {
     if !json_mode {
         print!(
-            "  [step {step}] ? permission required for {}({})\n    reason: {reason}\n    Allow? [y/N]: ",
+            "  [step {step}] ? permission required for {}({})\n    reason: {reason}\n    Allow? [y/s(ession)/N]: ",
             call.name, call.args
         );
         let _ = stdout.flush();
@@ -305,7 +441,7 @@ fn print_providers(registry: &ProviderRegistry, current: Option<(String, String)
         };
         println!("  - {} ({}) [{}]: {}", desc.id, desc.name, status, models);
     }
-    println!("Usage: /model <ollama|openai|deepseek|demo> [model_name]");
+    println!("Usage: /model <ollama|anthropic|openai|deepseek|demo> [model_name]");
 }
 
 fn main() {
@@ -386,11 +522,12 @@ fn main() {
         std::process::exit(1);
     }
 
-    let emit_event = |event: &Event| {
+    let mut cli_renderer = CliStreamRenderer::default();
+    let mut emit_event = |event: &Event| {
         if json_mode {
             println!("{}", event_to_json(event));
         } else {
-            render_tui_event(event);
+            cli_renderer.render(event);
         }
     };
 
@@ -446,8 +583,145 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
             );
+            continue;
+        }
+
+        if input == "/mcp" {
+            let cfg = McpConfig::for_workspace(&workspace_dir);
+            if cfg.servers.is_empty() {
+                println!(
+                    "No MCP servers configured. Add servers to <workspace>/.athena/mcp.json or ~/.athena/mcp.json under \"mcpServers\"."
+                );
+            } else {
+                let mgr = McpManager::connect(&cfg);
+                for st in mgr.statuses() {
+                    if st.connected {
+                        println!(
+                            "  - {} [{}] connected ({} tool(s))",
+                            st.name, st.transport, st.tool_count
+                        );
+                    } else {
+                        println!(
+                            "  - {} [{}] error: {}",
+                            st.name,
+                            st.transport,
+                            st.error.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        if input == "/memory" || input == "/memory distill" {
+            let store = MemoryStore::for_workspace(&workspace_dir);
+            if input == "/memory distill" {
+                let model: Box<dyn athena::Model + Send> =
+                    if let Some((_, _, comp)) = registry.build_compactor_model() {
+                        comp
+                    } else {
+                        let (dp, dm) = registry.default_selection();
+                        match registry.build_model(&dp, dm.as_deref()) {
+                            Ok((_, _, m)) => m,
+                            Err(err) => {
+                                eprintln!("Failed to build distillation model: {err}");
+                                continue;
+                            }
+                        }
+                    };
+                match manager.trigger_memory_distillation(&ws.id, model) {
+                    Ok(true) => println!("Background memory distillation started."),
+                    Ok(false) => println!("Background memory distillation is already running."),
+                    Err(err) => eprintln!("Failed to start distillation: {err}"),
+                }
+            } else {
+                let items = store.list_index(None);
+                if items.is_empty() {
+                    println!("No cross-session memories stored yet. Use /remember [global|project] <text>.");
+                } else {
+                    for entry in items {
+                        println!(
+                            "  - [{}] {}.md ({}): {}",
+                            entry.scope.as_str(),
+                            entry.slug,
+                            entry.kind.as_str(),
+                            entry.summary
+                        );
+                    }
+                }
+                let pending = manager.pending_memory_sessions(&ws.id);
+                if !pending.is_empty() {
+                    println!(
+                        "Pending undistilled sessions: {} (run /memory distill)",
+                        pending.len()
+                    );
+                }
+            }
+            continue;
+        }
+
+        if let Some(raw_rem) = input.strip_prefix("/remember ") {
+            let (scope, text) = parse_memory_scope_prefix(raw_rem, MemoryScope::Project);
+            if text.is_empty() {
+                println!("Usage: /remember [global|project] <text>");
+                continue;
+            }
+            let kind = if scope == MemoryScope::Global {
+                MemoryKind::User
+            } else {
+                MemoryKind::Project
+            };
+            let store = MemoryStore::for_workspace(&workspace_dir);
+            match store.remember(scope, kind, None, text, text, &[], "user:/remember") {
+                Ok(entry) => println!(
+                    "Remembered [{}] {}.md: {} (applies on next new session; current prompt prefix kept frozen for cache)",
+                    entry.scope.as_str(),
+                    entry.slug,
+                    entry.summary
+                ),
+                Err(err) => eprintln!("Failed to save memory: {err}"),
+            }
+            continue;
+        }
+
+        if let Some(raw_forget) = input.strip_prefix("/forget ") {
+            let trimmed = raw_forget.trim();
+            let (scope_opt, slug) = match trimmed.split_once(char::is_whitespace) {
+                Some((first, rest)) => match MemoryScope::parse(first) {
+                    Some(sc) => (Some(sc), rest.trim()),
+                    None => (None, trimmed),
+                },
+                None => (None, trimmed),
+            };
+            let store = MemoryStore::for_workspace(&workspace_dir);
+            match store.forget(scope_opt, slug) {
+                Ok(true) => println!("Forgot memory '{slug}'."),
+                Ok(false) => println!("Memory '{slug}' not found."),
+                Err(err) => eprintln!("Failed to forget memory: {err}"),
+            }
+            continue;
+        }
+
+        if input == "/rules" || input == "/instructions" {
+            let docs = manager.list_project_docs(Some(&session.id));
+            if docs.is_empty() {
+                println!(
+                    "No instruction files found (checked ~/.athena/AGENTS[.override].md and project AGENTS[.override].md / CLAUDE.md)."
+                );
+            } else {
+                for doc in docs {
+                    let trunc = if doc.truncated { " [truncated]" } else { "" };
+                    println!(
+                        "  - {} [{}] ({} bytes){}",
+                        doc.display_path,
+                        doc.scope.as_str(),
+                        doc.bytes,
+                        trunc
+                    );
+                }
+            }
             continue;
         }
 
@@ -576,6 +850,7 @@ fn main() {
             match input {
                 "/exit" => Op::Shutdown { id: op_id },
                 "/reset" => Op::Reset { id: op_id },
+                "/undo" => Op::Undo { id: op_id },
                 "/tools" => Op::ListTools { id: op_id },
                 "/skills" => Op::ListSkills { id: op_id },
                 _ => Op::Prompt {
@@ -631,6 +906,16 @@ fn main() {
     }
 
     manager.release_lock(&session.id, &client_id);
+}
+
+fn parse_memory_scope_prefix(raw: &str, default_scope: MemoryScope) -> (MemoryScope, &str) {
+    let trimmed = raw.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace)
+        && let Some(sc) = MemoryScope::parse(first)
+    {
+        return (sc, rest.trim());
+    }
+    (default_scope, trimmed)
 }
 
 fn parse_compact_args(rest: &str) -> (Option<usize>, Option<String>) {

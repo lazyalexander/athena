@@ -4,10 +4,11 @@ use crate::compaction::{
     estimate_messages_tokens, head_tail_truncate, is_context_overflow_error, prune_tool_outputs,
 };
 use crate::model::Model;
+use crate::permissions::SharedPermissionPolicy;
 use crate::tool::ToolRegistry;
 use crate::types::{
-    AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, Role,
-    StopReason, TokenUsage, ToolCall, ToolResult, TurnOutcome, needs_approval,
+    AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, Role, StopReason,
+    StreamDeltaKind, TokenUsage, ToolCall, ToolResult, TurnOutcome, needs_approval,
 };
 
 static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -108,9 +109,47 @@ pub fn run_turn_with_hooks<M, F, G, H>(
     config: &AgentConfig,
     history: &mut Vec<Message>,
     input: &str,
+    on_event: F,
+    gate: &mut G,
+    on_message: H,
+) -> Result<TurnOutcome, AgentError>
+where
+    M: Model + ?Sized,
+    F: FnMut(AgentEvent),
+    G: ApprovalGate + ?Sized,
+    H: FnMut(&Message),
+{
+    run_turn_with_policy(
+        model,
+        tools,
+        config,
+        history,
+        input,
+        on_event,
+        gate,
+        on_message,
+        None,
+        None,
+    )
+}
+
+/// Optional hook returning a diff preview attached to an approval prompt reason.
+pub type DiffPreviewFn<'a> = &'a dyn Fn(&ToolCall) -> Option<String>;
+
+/// Runs a turn with session-scoped `PermissionPolicy` (prefix allowlists, `AllowSession` learning,
+/// high-risk command guards) and optional diff preview generation for approval prompts.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_with_policy<M, F, G, H>(
+    model: &mut M,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
+    history: &mut Vec<Message>,
+    input: &str,
     mut on_event: F,
     gate: &mut G,
     mut on_message: H,
+    policy: Option<&SharedPermissionPolicy>,
+    preview_fn: Option<DiffPreviewFn<'_>>,
 ) -> Result<TurnOutcome, AgentError>
 where
     M: Model + ?Sized,
@@ -150,15 +189,41 @@ where
             }
         }
 
-        let output = match model.generate(history, &tool_specs) {
+        let mut emit_delta = |kind: StreamDeltaKind, delta: &str| {
+            if !delta.is_empty() {
+                on_event(AgentEvent::ModelDelta {
+                    step,
+                    kind,
+                    delta: delta.to_string(),
+                });
+            }
+        };
+        let is_cancelled = || gate.is_cancelled();
+
+        let output = match model.generate_stream(
+            history,
+            &tool_specs,
+            None,
+            &is_cancelled,
+            &mut emit_delta,
+        ) {
             Ok(out) => out,
+            Err(_) if gate.is_cancelled() => return Err(AgentError::Interrupted),
             Err(err_msg) if step >= 2 && is_context_overflow_error(&err_msg) => {
                 // Mid-turn overflow recovery: shrink oversized tool outputs inside the working
                 // turn context and retry the pure model call once without re-running tools.
                 if shrink_tool_outputs_in_place(history, 250) {
-                    model
-                        .generate(history, &tool_specs)
-                        .map_err(AgentError::ModelFailure)?
+                    match model.generate_stream(
+                        history,
+                        &tool_specs,
+                        None,
+                        &is_cancelled,
+                        &mut emit_delta,
+                    ) {
+                        Ok(out) => out,
+                        Err(_) if gate.is_cancelled() => return Err(AgentError::Interrupted),
+                        Err(retry_err) => return Err(AgentError::ModelFailure(retry_err)),
+                    }
                 } else {
                     return Err(AgentError::ModelFailure(err_msg));
                 }
@@ -178,9 +243,11 @@ where
             text: output.text.clone(),
             tool_call_count: output.tool_calls.len(),
             usage: output.usage,
+            reasoning: output.reasoning.clone(),
         });
 
-        let assistant_msg = Message::assistant(output.text.clone(), output.tool_calls.clone());
+        let assistant_msg = Message::assistant(output.text.clone(), output.tool_calls.clone())
+            .with_reasoning(output.reasoning.clone(), output.reasoning_signature.clone());
         history.push(assistant_msg.clone());
         // Write-ahead flush: persist User (once) + Assistant BEFORE executing any tools so an
         // abrupt crash inside a tool leaves a traceable unanswered tool_call on disk.
@@ -207,26 +274,51 @@ where
                 return Err(AgentError::Interrupted);
             }
             let risk = tools.risk_of(&call.name);
-            if needs_approval(config.permission_mode, risk) {
+            let (must_ask, mut reason) = if let Some(shared_policy) = policy
+                && let Ok(guard) = shared_policy.lock()
+            {
+                guard.needs_approval(config.permission_mode, risk, call)
+            } else {
+                let ask = needs_approval(config.permission_mode, risk);
+                let msg = match config.permission_mode {
+                    crate::types::PermissionMode::Always => "always-ask policy requires approval",
+                    crate::types::PermissionMode::WhenNecessary => {
+                        "sensitive tool requires approval"
+                    }
+                    crate::types::PermissionMode::Never => "",
+                };
+                (ask, msg.to_string())
+            };
+
+            if must_ask {
                 let seq = NEXT_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
                 let approval_id = format!("appr_{seq}_{step}_{}", idx + 1);
-                let reason = match config.permission_mode {
-                    PermissionMode::Always => "always-ask policy requires approval",
-                    PermissionMode::WhenNecessary => "sensitive tool requires approval",
-                    PermissionMode::Never => unreachable!(),
-                };
+                if let Some(preview) = preview_fn
+                    && let Some(diff) = preview(call)
+                    && !diff.is_empty()
+                {
+                    reason.push('\n');
+                    reason.push_str(&diff);
+                }
 
                 gate.prepare(&approval_id);
                 on_event(AgentEvent::ApprovalRequired {
                     step,
                     approval_id: approval_id.clone(),
                     call: call.clone(),
-                    reason: reason.to_string(),
+                    reason: reason.clone(),
                 });
 
-                let decision = gate.request(step, &approval_id, call, reason);
+                let decision = gate.request(step, &approval_id, call, &reason);
                 if gate.is_cancelled() {
                     return Err(AgentError::Interrupted);
+                }
+
+                if decision == ApprovalDecision::AllowSession
+                    && let Some(shared_policy) = policy
+                    && let Ok(mut guard) = shared_policy.lock()
+                {
+                    let _ = guard.record_session_allow(call);
                 }
 
                 on_event(AgentEvent::ApprovalResolved {

@@ -1,9 +1,15 @@
 pub mod agent;
 pub mod agent_loop;
+pub mod checkpoint;
 pub mod compaction;
+pub mod context;
 pub mod fs_atomic;
 pub mod history;
+pub mod mcp;
+pub mod memory;
 pub mod model;
+pub mod permissions;
+pub mod project_doc;
 pub mod protocol;
 pub mod providers;
 pub mod sandbox;
@@ -19,6 +25,10 @@ pub mod workspace;
 pub use agent::Agent;
 pub use agent_loop::{
     AllowAllGate, ApprovalGate, run_turn, run_turn_with_gate, run_turn_with_hooks,
+    run_turn_with_policy,
+};
+pub use checkpoint::{
+    CheckpointSummary, SharedCheckpoints, TurnCheckpointManager, UndoSummary,
 };
 pub use compaction::{
     CompactionConfig, CompactionOutcome, CompactionRequest, TurnGroup,
@@ -26,21 +36,38 @@ pub use compaction::{
     estimate_tokens, extractive_fallback_summary, group_turn_entries, head_tail_truncate,
     is_context_overflow_error, partition_turns, prune_tool_outputs, run_compaction,
 };
+pub use context::{EnvironmentContext, render_environment_update};
 pub use fs_atomic::{
     FileFingerprint, atomic_write_file, atomic_write_file_checked, cleanup_stale_tmp_files,
 };
 pub use history::{
     ConversationHistory, HistoryEntry, HistoryEntryKind, InMemoryStore, JsonlSessionStore,
-    SessionMeta, SessionStore, normalize_messages_for_model, now_millis,
+    ProjectionContext, SessionMeta, SessionStore, normalize_messages_for_model, now_millis,
+};
+pub use mcp::{
+    McpConfig, McpManager, McpServerConfig, McpServerStatus, McpToolSpec, register_mcp_tools,
+};
+pub use memory::{
+    DEFAULT_MEMORY_INDEX_MAX_BYTES, DEFAULT_MEMORY_INDEX_MAX_LINES, DistillReport,
+    MemoryDistillState, MemoryIndexEntry, MemoryKind, MemoryScope, MemorySnapshot, MemoryStore,
+    MemoryTopic, SessionWatermark, distill_workspace_memories, register_memory_tools,
 };
 pub use model::Model;
+pub use permissions::{
+    PermissionPolicy, SharedPermissionPolicy, detect_dangerous_command, extract_command_prefix,
+    has_shell_chaining_or_redirect,
+};
+pub use project_doc::{
+    DEFAULT_PROJECT_DOC_MAX_BYTES, ProjectDocBundle, ProjectDocConfig, ProjectDocEntry,
+    ProjectDocScope,
+};
 pub use protocol::{
     AgentSession, ErrorCode, Event, EventSink, Op, PendingApprovals, SessionStatus,
     deny_all_pending, new_pending_approvals, run_channel_session,
 };
 pub use providers::{
-    DemoModel, OllamaModel, OpenAICompatModel, ProviderDescriptor, ProviderRegistry,
-    SwitchableModel,
+    AnthropicModel, DemoModel, OllamaModel, OpenAICompatModel, ProviderDescriptor,
+    ProviderRegistry, RetryPolicy, SwitchableModel,
 };
 pub use sandbox::{
     CommandResult, CommandSpec, NetworkAccess, SandboxBackend, SandboxMode, SandboxPolicy,
@@ -61,10 +88,12 @@ pub use thread_manager::{
 pub use tool::{FnTool, Tool, ToolRegistry};
 pub use types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, ModelOutput, PermissionMode,
-    Role, StopReason, TokenUsage, ToolCall, ToolResult, ToolRisk, ToolSpec, TurnOutcome,
-    needs_approval,
+    Role, StopReason, StreamDeltaKind, TokenUsage, ToolCall, ToolResult, ToolRisk, ToolSpec,
+    TurnOutcome, needs_approval,
 };
 pub use web::{WebServer, WebShutdownHandle};
 pub use workspace::{
-    Workspace, extract_string_arg, register_workspace_tools, register_workspace_tools_with_sandbox,
+    EditHunk, Workspace, extract_string_arg, register_workspace_tools,
+    register_workspace_tools_with_options, register_workspace_tools_with_sandbox,
+    unified_diff_preview,
 };

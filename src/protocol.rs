@@ -10,8 +10,8 @@ use crate::model::Model;
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::SkillSpec;
 use crate::types::{
-    AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason, ToolCall,
-    ToolResult, ToolSpec,
+    AgentError, AgentEvent, ApprovalDecision, Message, PermissionMode, StopReason,
+    StreamDeltaKind, ToolCall, ToolResult, ToolSpec,
 };
 
 /// Shared out-of-band approval registry so frontends can unblock a paused session thread.
@@ -76,6 +76,9 @@ pub enum Op {
         keep_recent_turns: Option<usize>,
         focus: Option<String>,
     },
+    Undo {
+        id: String,
+    },
     Shutdown {
         id: String,
     },
@@ -95,6 +98,7 @@ impl Op {
             | Self::UseSkill { id, .. }
             | Self::DropSkill { id, .. }
             | Self::Compact { id, .. }
+            | Self::Undo { id }
             | Self::Shutdown { id } => id,
         }
     }
@@ -152,11 +156,18 @@ pub enum Event {
         op_id: String,
         step: usize,
     },
+    ModelDelta {
+        op_id: String,
+        step: usize,
+        kind: StreamDeltaKind,
+        delta: String,
+    },
     ModelOutput {
         op_id: String,
         step: usize,
         text: String,
         tool_call_count: usize,
+        reasoning: Option<String>,
     },
     ApprovalRequired {
         op_id: String,
@@ -225,6 +236,12 @@ pub enum Event {
     },
     SessionReset {
         op_id: String,
+    },
+    UndoCompleted {
+        op_id: String,
+        checkpoint_id: usize,
+        restored_files: Vec<String>,
+        removed_files: Vec<String>,
     },
     Error {
         op_id: Option<String>,
@@ -539,6 +556,22 @@ impl<M: Model> AgentSession<M> {
                 }
                 SessionStatus::Active
             }
+            Op::Undo { id } => {
+                match self.agent.undo_last_turn() {
+                    Ok(summary) => sink.emit(Event::UndoCompleted {
+                        op_id: id,
+                        checkpoint_id: summary.checkpoint_id,
+                        restored_files: summary.restored_files,
+                        removed_files: summary.removed_files,
+                    }),
+                    Err(message) => sink.emit(Event::Error {
+                        op_id: Some(id),
+                        code: ErrorCode::InvalidConfig,
+                        message,
+                    }),
+                }
+                SessionStatus::Active
+            }
             Op::Shutdown { id } => {
                 deny_all_pending(&self.pending_approvals);
                 sink.emit(Event::ShutdownAck { op_id: id });
@@ -567,16 +600,24 @@ fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
     match event {
         AgentEvent::TurnStart => Some(Event::TurnStarted { op_id }),
         AgentEvent::StepStart { step } => Some(Event::StepStarted { op_id, step }),
+        AgentEvent::ModelDelta { step, kind, delta } => Some(Event::ModelDelta {
+            op_id,
+            step,
+            kind,
+            delta,
+        }),
         AgentEvent::ModelResponse {
             step,
             text,
             tool_call_count,
+            reasoning,
             ..
         } => Some(Event::ModelOutput {
             op_id,
             step,
             text,
             tool_call_count,
+            reasoning,
         }),
         AgentEvent::ApprovalRequired {
             step,

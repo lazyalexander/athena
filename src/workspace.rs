@@ -5,9 +5,19 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::checkpoint::SharedCheckpoints;
 use crate::fs_atomic::{FileFingerprint, atomic_write_file, atomic_write_file_checked};
 use crate::sandbox::{SandboxMode, SharedSandboxPolicy};
 use crate::tool::{FnTool, ToolRegistry};
+use crate::types::ToolCall;
+
+/// A single search-and-replace hunk applied inside `Workspace::edit_file_hunks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditHunk {
+    pub old_text: String,
+    pub new_text: String,
+    pub replace_all: bool,
+}
 
 const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_EDIT_BYTES: usize = 2 * 1024 * 1024;
@@ -306,12 +316,30 @@ impl Workspace {
         new_text: &str,
         replace_all: bool,
     ) -> Result<String, String> {
+        self.edit_file_hunks(
+            rel,
+            &[EditHunk {
+                old_text: old_text.to_string(),
+                new_text: new_text.to_string(),
+                replace_all,
+            }],
+        )
+    }
+
+    /// Applies one or more search-and-replace hunks atomically against a single file fingerprint.
+    /// If any hunk fails to match (or is ambiguous), nothing is written to disk.
+    pub fn edit_file_hunks(&self, rel: &str, hunks: &[EditHunk]) -> Result<String, String> {
         let trimmed = rel.trim();
         if trimmed.is_empty() || trimmed == "." {
             return Err("file path is required".into());
         }
-        if old_text.is_empty() {
-            return Err("old_text must not be empty".into());
+        if hunks.is_empty() {
+            return Err("at least one edit hunk is required".into());
+        }
+        for (idx, h) in hunks.iter().enumerate() {
+            if h.old_text.is_empty() {
+                return Err(format!("hunk #{} old_text must not be empty", idx + 1));
+            }
         }
         let target = self.resolve_inside(trimmed)?;
         if is_protected_write_target(&self.root, &target) {
@@ -338,32 +366,63 @@ impl Workspace {
         let content =
             String::from_utf8(raw).map_err(|_| format!("file '{trimmed}' is not valid UTF-8"))?;
 
-        let match_count = content.matches(old_text).count();
-        if match_count == 0 {
-            return Err(format!(
-                "old_text not found in '{trimmed}'; inspect the file with read_file and provide exact matching text"
-            ));
-        }
-        if match_count > 1 && !replace_all {
-            return Err(format!(
-                "old_text matched {match_count} locations in '{trimmed}'; include more surrounding context or set replace_all=true"
-            ));
-        }
-
-        let updated = if replace_all {
-            content.replace(old_text, new_text)
-        } else {
-            content.replacen(old_text, new_text, 1)
-        };
-        let replaced = if replace_all { match_count } else { 1 };
+        let (updated, total_replaced) = apply_edit_hunks(trimmed, &content, hunks)?;
 
         atomic_write_file_checked(&target, updated.as_bytes(), Some(&fingerprint))
             .map_err(|e| format!("failed to write {trimmed}: {e}"))?;
-        Ok(format!(
-            "edited {trimmed}: replaced {replaced} occurrence(s) ({} -> {} bytes)",
-            content.len(),
-            updated.len()
-        ))
+        let diff = unified_diff_preview(trimmed, &content, &updated, 40);
+        if diff.is_empty() {
+            Ok(format!(
+                "edited {trimmed}: replaced {total_replaced} occurrence(s) ({} -> {} bytes)",
+                content.len(),
+                updated.len()
+            ))
+        } else {
+            Ok(format!(
+                "edited {trimmed}: replaced {total_replaced} occurrence(s) ({} -> {} bytes)\n{diff}",
+                content.len(),
+                updated.len()
+            ))
+        }
+    }
+
+    /// Generates a compact unified diff preview for mutating file tool calls prior to approval.
+    pub fn preview_tool_call_diff(&self, call: &ToolCall) -> Option<String> {
+        match call.name.as_str() {
+            "edit_file" => {
+                let (path, hunks) = extract_edit_hunks_args(&call.args).ok()?;
+                let target = self.resolve_inside(&path).ok()?;
+                if !target.is_file() {
+                    return None;
+                }
+                let before = fs::read_to_string(&target).ok()?;
+                let (after, _) = apply_edit_hunks(&path, &before, &hunks).ok()?;
+                let diff = unified_diff_preview(&path, &before, &after, 40);
+                if diff.is_empty() { None } else { Some(diff) }
+            }
+            "write_file" => {
+                let (path, content) = extract_write_args(&call.args).ok()?;
+                let target = self.resolve_inside(&path).ok()?;
+                let before = if target.is_file() {
+                    fs::read_to_string(&target).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let diff = unified_diff_preview(&path, &before, &content, 40);
+                if diff.is_empty() { None } else { Some(diff) }
+            }
+            "delete_file" => {
+                let path = extract_string_arg(&call.args, &["path", "file", "filename", "input"]);
+                let target = self.resolve_inside(&path).ok()?;
+                if !target.is_file() {
+                    return None;
+                }
+                let before = fs::read_to_string(&target).unwrap_or_default();
+                let diff = unified_diff_preview(&path, &before, "", 24);
+                if diff.is_empty() { None } else { Some(diff) }
+            }
+            _ => None,
+        }
     }
 
     /// Deletes a single regular file inside the workspace (refuses directories, symlinks, and protected paths).
@@ -401,10 +460,24 @@ impl Workspace {
     }
 
     /// Recursively searches for files matching an optional pattern (glob `*`/`?` or substring),
-    /// skipping symlinks and build/VCS directories.
+    /// respecting `.gitignore` and skipping symlinks and build/VCS directories.
     pub fn find_files(&self, rel_dir: &str, pattern: Option<&str>) -> Result<Vec<String>, String> {
+        self.find_files_with_options(rel_dir, pattern, true)
+    }
+
+    pub fn find_files_with_options(
+        &self,
+        rel_dir: &str,
+        pattern: Option<&str>,
+        respect_gitignore: bool,
+    ) -> Result<Vec<String>, String> {
         let start = self.resolve_inside(rel_dir)?;
         let pat = pattern.map(str::trim).filter(|s| !s.is_empty());
+        let ignore = if respect_gitignore {
+            Some(GitIgnoreMatcher::for_workspace(&self.root))
+        } else {
+            None
+        };
         let mut results = Vec::new();
         let mut truncated = false;
 
@@ -427,6 +500,7 @@ impl Workspace {
             0,
             &mut results,
             pat,
+            ignore.as_ref(),
             &mut truncated,
             MAX_FIND_RESULTS,
         );
@@ -445,11 +519,31 @@ impl Workspace {
         file_pattern: Option<&str>,
         case_sensitive: bool,
     ) -> Result<String, String> {
+        self.grep_files_with_options(query, rel_dir, file_pattern, case_sensitive, 0, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grep_files_with_options(
+        &self,
+        query: &str,
+        rel_dir: &str,
+        file_pattern: Option<&str>,
+        case_sensitive: bool,
+        context_lines: usize,
+        use_pattern: bool,
+        respect_gitignore: bool,
+    ) -> Result<String, String> {
         if query.is_empty() {
             return Err("query must not be empty".into());
         }
+        let ctx_lines = context_lines.min(5);
         let start = self.resolve_inside(rel_dir)?;
         let pat = file_pattern.map(str::trim).filter(|s| !s.is_empty());
+        let ignore = if respect_gitignore {
+            Some(GitIgnoreMatcher::for_workspace(&self.root))
+        } else {
+            None
+        };
         let needle = if case_sensitive {
             query.to_string()
         } else {
@@ -472,6 +566,7 @@ impl Workspace {
                 0,
                 &mut files,
                 pat,
+                ignore.as_ref(),
                 &mut walk_truncated,
                 MAX_GREP_FILES_SCANNED,
             );
@@ -481,6 +576,7 @@ impl Workspace {
         }
 
         let mut hits = Vec::new();
+        let mut match_count = 0usize;
         let mut capped = false;
         'outer: for rel_str in files {
             let abs = self.root.join(&rel_str);
@@ -510,23 +606,60 @@ impl Workspace {
                 continue; // skip binary file
             }
 
-            let Ok(full_file) = fs::File::open(&abs) else {
+            let Ok(content) = fs::read_to_string(&abs) else {
                 continue;
             };
-            let reader = BufReader::new(full_file);
-            for (idx, line_res) in reader.lines().enumerate() {
-                let Ok(line) = line_res else {
-                    break;
-                };
-                let matched = if case_sensitive {
-                    line.contains(&needle)
-                } else {
-                    line.to_lowercase().contains(&needle)
-                };
-                if matched {
-                    let snippet = truncate_snippet(line.trim(), 200);
+            let lines: Vec<&str> = content.lines().collect();
+            let matched_indices: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, line)| {
+                    if line_matches_query(line, &needle, case_sensitive, use_pattern) {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if matched_indices.is_empty() {
+                continue;
+            }
+
+            if ctx_lines == 0 {
+                for idx in matched_indices {
+                    let snippet = truncate_snippet(lines[idx].trim(), 200);
                     hits.push(format!("{rel_str}:{}: {snippet}", idx + 1));
-                    if hits.len() >= MAX_GREP_MATCHES {
+                    match_count += 1;
+                    if match_count >= MAX_GREP_MATCHES {
+                        capped = true;
+                        break 'outer;
+                    }
+                }
+            } else {
+                let mut last_emitted: Option<usize> = None;
+                let match_set: std::collections::HashSet<usize> =
+                    matched_indices.iter().copied().collect();
+                for idx in &matched_indices {
+                    let start_idx = idx.saturating_sub(ctx_lines);
+                    let end_idx = (*idx + ctx_lines).min(lines.len().saturating_sub(1));
+                    if let Some(prev) = last_emitted
+                        && start_idx > prev + 1
+                    {
+                        hits.push("--".to_string());
+                    }
+                    let begin = last_emitted.map(|p| start_idx.max(p + 1)).unwrap_or(start_idx);
+                    for (ln, text) in lines.iter().enumerate().take(end_idx + 1).skip(begin) {
+                        let snippet = truncate_snippet(text.trim(), 200);
+                        if match_set.contains(&ln) {
+                            hits.push(format!("{rel_str}:{}: {snippet}", ln + 1));
+                            match_count += 1;
+                        } else {
+                            hits.push(format!("{rel_str}-{}- {snippet}", ln + 1));
+                        }
+                        last_emitted = Some(ln);
+                    }
+                    if match_count >= MAX_GREP_MATCHES {
                         capped = true;
                         break 'outer;
                     }
@@ -548,12 +681,233 @@ impl Workspace {
     }
 }
 
+fn apply_edit_hunks(
+    rel: &str,
+    original: &str,
+    hunks: &[EditHunk],
+) -> Result<(String, usize), String> {
+    let mut updated = original.to_string();
+    let mut total_replaced = 0usize;
+    for (idx, h) in hunks.iter().enumerate() {
+        let match_count = updated.matches(&h.old_text).count();
+        if match_count == 0 {
+            return Err(format!(
+                "hunk #{} old_text not found in '{rel}'; inspect the file with read_file and provide exact matching text",
+                idx + 1
+            ));
+        }
+        if match_count > 1 && !h.replace_all {
+            return Err(format!(
+                "hunk #{} old_text matched {match_count} locations in '{rel}'; include more surrounding context or set replace_all=true",
+                idx + 1
+            ));
+        }
+        if h.replace_all {
+            updated = updated.replace(&h.old_text, &h.new_text);
+            total_replaced += match_count;
+        } else {
+            updated = updated.replacen(&h.old_text, &h.new_text, 1);
+            total_replaced += 1;
+        }
+    }
+    Ok((updated, total_replaced))
+}
+
+/// Pure-Rust compact unified diff preview with 2 lines of surrounding context.
+pub fn unified_diff_preview(path: &str, before: &str, after: &str, max_lines: usize) -> String {
+    if before == after {
+        return String::new();
+    }
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let ctx = 2usize;
+    let old_change_end = old_lines.len().saturating_sub(suffix);
+    let new_change_end = new_lines.len().saturating_sub(suffix);
+    let start_ctx = prefix.saturating_sub(ctx);
+    let end_ctx_old = (old_change_end + ctx).min(old_lines.len());
+    let end_ctx_new = (new_change_end + ctx).min(new_lines.len());
+
+    let mut out = vec![
+        format!("--- a/{path}"),
+        format!("+++ b/{path}"),
+        format!(
+            "@@ -{},{} +{},{} @@",
+            start_ctx + 1,
+            end_ctx_old.saturating_sub(start_ctx),
+            start_ctx + 1,
+            end_ctx_new.saturating_sub(start_ctx)
+        ),
+    ];
+
+    for line in &old_lines[start_ctx..prefix] {
+        out.push(format!(" {line}"));
+    }
+    for line in &old_lines[prefix..old_change_end] {
+        out.push(format!("-{line}"));
+    }
+    for line in &new_lines[prefix..new_change_end] {
+        out.push(format!("+{line}"));
+    }
+    for line in &old_lines[old_change_end..end_ctx_old] {
+        out.push(format!(" {line}"));
+    }
+
+    let limit = max_lines.max(6);
+    if out.len() > limit {
+        let omitted = out.len() - limit;
+        out.truncate(limit);
+        out.push(format!("... ({omitted} more diff line(s) omitted)"));
+    }
+    out.join("\n")
+}
+
+fn line_matches_query(line: &str, needle: &str, case_sensitive: bool, use_pattern: bool) -> bool {
+    let hay = if case_sensitive {
+        std::borrow::Cow::Borrowed(line)
+    } else {
+        std::borrow::Cow::Owned(line.to_lowercase())
+    };
+    if !use_pattern {
+        return hay.contains(needle);
+    }
+    for branch in needle.split('|') {
+        let b = branch.trim();
+        if b.is_empty() {
+            continue;
+        }
+        let anchored_start = b.starts_with('^');
+        let anchored_end = b.ends_with('$') && b.len() > usize::from(anchored_start);
+        let core = b
+            .strip_prefix('^')
+            .unwrap_or(b)
+            .strip_suffix('$')
+            .unwrap_or_else(|| b.strip_prefix('^').unwrap_or(b));
+        let mut pat = String::new();
+        if !anchored_start {
+            pat.push('*');
+        }
+        pat.push_str(core);
+        if !anchored_end {
+            pat.push('*');
+        }
+        if wildcard_match_ignore_ascii_case(&pat, &hay) {
+            return true;
+        }
+    }
+    false
+}
+
+struct GitIgnoreRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    pattern: String,
+}
+
+struct GitIgnoreMatcher {
+    rules: Vec<GitIgnoreRule>,
+}
+
+impl GitIgnoreMatcher {
+    fn for_workspace(root: &Path) -> Self {
+        let mut rules = Vec::new();
+        for rel in [".gitignore", ".git/info/exclude"] {
+            if let Ok(raw) = fs::read_to_string(root.join(rel)) {
+                for line in raw.lines() {
+                    if let Some(rule) = parse_gitignore_line(line) {
+                        rules.push(rule);
+                    }
+                }
+            }
+        }
+        Self { rules }
+    }
+
+    fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        let rel_norm = rel_path.replace('\\', "/");
+        let basename = Path::new(&rel_norm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&rel_norm);
+
+        let mut ignored = false;
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let matched = if rule.anchored || rule.pattern.contains('/') {
+                let pat = rule.pattern.trim_start_matches('/');
+                if let Some(stripped) = pat.strip_prefix("**/") {
+                    wildcard_match_ignore_ascii_case(stripped, &rel_norm)
+                        || wildcard_match_ignore_ascii_case(stripped, basename)
+                } else {
+                    wildcard_match_ignore_ascii_case(pat, &rel_norm)
+                }
+            } else {
+                wildcard_match_ignore_ascii_case(&rule.pattern, basename)
+                    || wildcard_match_ignore_ascii_case(&rule.pattern, &rel_norm)
+            };
+            if matched {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+fn parse_gitignore_line(raw: &str) -> Option<GitIgnoreRule> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (negated, rest) = if let Some(r) = trimmed.strip_prefix('!') {
+        (true, r)
+    } else {
+        (false, trimmed)
+    };
+    let (dir_only, rest) = if let Some(r) = rest.strip_suffix('/') {
+        (true, r)
+    } else {
+        (false, rest)
+    };
+    let anchored = rest.starts_with('/');
+    let pattern = rest.trim_start_matches('/').to_string();
+    if pattern.is_empty() {
+        return None;
+    }
+    Some(GitIgnoreRule {
+        negated,
+        dir_only,
+        anchored,
+        pattern,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_workspace_files(
     root: &Path,
     current: &Path,
     depth: usize,
     out: &mut Vec<String>,
     pattern: Option<&str>,
+    ignore: Option<&GitIgnoreMatcher>,
     truncated: &mut bool,
     limit: usize,
 ) {
@@ -582,15 +936,20 @@ fn walk_workspace_files(
             continue;
         }
         let path = entry.path();
-        if ft.is_dir() {
-            walk_workspace_files(root, &path, depth + 1, out, pattern, truncated, limit);
-        } else if ft.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.display().to_string();
+        let is_dir = ft.is_dir();
+        if let Some(ig) = ignore
+            && ig.is_ignored(&rel_str, is_dir)
         {
-            let rel_str = rel.display().to_string();
-            if matches_file_pattern(&rel_str, pattern) {
-                out.push(rel_str);
-            }
+            continue;
+        }
+        if is_dir {
+            walk_workspace_files(root, &path, depth + 1, out, pattern, ignore, truncated, limit);
+        } else if ft.is_file() && matches_file_pattern(&rel_str, pattern) {
+            out.push(rel_str);
         }
     }
 }
@@ -656,6 +1015,8 @@ fn is_protected_write_target(ws_root: &Path, target: &Path) -> bool {
     };
     let protected_prefixes = [
         Path::new(".athena/sessions"),
+        Path::new(".athena/memory"),
+        Path::new(".athena/mcp.json"),
         Path::new(".git/hooks"),
         Path::new(".git/config"),
     ];
@@ -718,7 +1079,7 @@ fn extract_write_args(raw: &str) -> Result<(String, String), String> {
 
 /// Registers workspace-scoped file inspection, search, and edit tools on a `ToolRegistry`.
 pub fn register_workspace_tools(tools: &mut ToolRegistry, workspace: Workspace) {
-    register_workspace_tools_with_sandbox(tools, workspace, None);
+    register_workspace_tools_with_options(tools, workspace, None, None);
 }
 
 /// Registers workspace tools with optional `SharedSandboxPolicy` enforcement so mutating
@@ -728,6 +1089,16 @@ pub fn register_workspace_tools_with_sandbox(
     tools: &mut ToolRegistry,
     workspace: Workspace,
     sandbox_policy: Option<SharedSandboxPolicy>,
+) {
+    register_workspace_tools_with_options(tools, workspace, sandbox_policy, None);
+}
+
+/// Registers workspace tools with optional dynamic sandbox policy and turn-level file checkpoints.
+pub fn register_workspace_tools_with_options(
+    tools: &mut ToolRegistry,
+    workspace: Workspace,
+    sandbox_policy: Option<SharedSandboxPolicy>,
+    checkpoints: Option<SharedCheckpoints>,
 ) {
     let ws_list = workspace.clone();
     tools.register(
@@ -753,10 +1124,11 @@ pub fn register_workspace_tools_with_sandbox(
     tools.register(
         FnTool::new(
             "find_files",
-            "Recursively finds files inside the workspace matching an optional glob/substring pattern.",
+            "Recursively finds files inside the workspace matching an optional glob/substring pattern (respects .gitignore by default).",
             move |args| {
-                let (path, pattern) = extract_find_args(args);
-                let entries = ws_find.find_files(&path, pattern.as_deref())?;
+                let (path, pattern, respect_gitignore) = extract_find_args(args);
+                let entries =
+                    ws_find.find_files_with_options(&path, pattern.as_deref(), respect_gitignore)?;
                 if entries.is_empty() {
                     Ok("(no matching files)".to_string())
                 } else {
@@ -765,7 +1137,7 @@ pub fn register_workspace_tools_with_sandbox(
             },
         )
         .with_parameters(
-            r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Optional glob (e.g. '*.rs') or substring to match file paths"},"path":{"type":"string","description":"Optional relative starting directory (default: workspace root)"}}}"#,
+            r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Optional glob (e.g. '*.rs') or substring to match file paths"},"path":{"type":"string","description":"Optional relative starting directory (default: workspace root)"},"respect_gitignore":{"type":"boolean","description":"Skip entries matched by .gitignore (default: true)"}}}"#,
         ),
     );
 
@@ -773,14 +1145,23 @@ pub fn register_workspace_tools_with_sandbox(
     tools.register(
         FnTool::new(
             "grep_files",
-            "Searches UTF-8 files inside the workspace for a text query and returns path:line: snippet matches.",
+            "Searches UTF-8 files inside the workspace (respecting .gitignore) with optional context_lines and simple pattern matching (^, $, |, *, ?).",
             move |args| {
-                let (query, path, file_pattern, case_sensitive) = extract_grep_args(args)?;
-                ws_grep.grep_files(&query, &path, file_pattern.as_deref(), case_sensitive)
+                let (query, path, file_pattern, case_sensitive, context_lines, use_pattern, respect_gitignore) =
+                    extract_grep_args(args)?;
+                ws_grep.grep_files_with_options(
+                    &query,
+                    &path,
+                    file_pattern.as_deref(),
+                    case_sensitive,
+                    context_lines,
+                    use_pattern,
+                    respect_gitignore,
+                )
             },
         )
         .with_parameters(
-            r#"{"type":"object","properties":{"query":{"type":"string","description":"Text to search for"},"path":{"type":"string","description":"Optional relative directory or file to search within"},"file_pattern":{"type":"string","description":"Optional glob or substring filter on file paths (e.g. '*.rs')"},"case_sensitive":{"type":"boolean","description":"Whether matching is case-sensitive (default: true)"}},"required":["query"]}"#,
+            r#"{"type":"object","properties":{"query":{"type":"string","description":"Text or pattern to search for"},"path":{"type":"string","description":"Optional relative directory or file to search within"},"file_pattern":{"type":"string","description":"Optional glob or substring filter on file paths (e.g. '*.rs')"},"case_sensitive":{"type":"boolean","description":"Whether matching is case-sensitive (default: true)"},"context_lines":{"type":"integer","description":"Number of surrounding context lines to include (0-5, default: 0)"},"use_pattern":{"type":"boolean","description":"Enable ^, $, |, *, ? pattern matching (default: false)"},"respect_gitignore":{"type":"boolean","description":"Skip entries matched by .gitignore (default: true)"}},"required":["query"]}"#,
         ),
     );
 
@@ -805,6 +1186,7 @@ pub fn register_workspace_tools_with_sandbox(
 
     let ws_write = workspace.clone();
     let sb_write = sandbox_policy.clone();
+    let cp_write = checkpoints.clone();
     tools.register(
         FnTool::sensitive(
             "write_file",
@@ -812,6 +1194,12 @@ pub fn register_workspace_tools_with_sandbox(
             move |args| {
                 let (path, content) = extract_write_args(args)?;
                 check_sandbox_write_policy(sb_write.as_ref(), &ws_write, &path)?;
+                if let Some(cp) = &cp_write
+                    && let Ok(resolved) = ws_write.resolve_inside(&path)
+                    && let Ok(mut guard) = cp.lock()
+                {
+                    guard.record_before_write(&resolved);
+                }
                 ws_write.write_file(&path, &content)
             },
         )
@@ -822,23 +1210,31 @@ pub fn register_workspace_tools_with_sandbox(
 
     let ws_edit = workspace.clone();
     let sb_edit = sandbox_policy.clone();
+    let cp_edit = checkpoints.clone();
     tools.register(
         FnTool::sensitive(
             "edit_file",
-            "Replaces an exact text snippet inside an existing workspace file (unique match by default).",
+            "Replaces exact text snippet(s) inside an existing workspace file atomically (single edit or multi-hunk 'edits' array) and returns a unified diff preview.",
             move |args| {
-                let (path, old_text, new_text, replace_all) = extract_edit_args(args)?;
+                let (path, hunks) = extract_edit_hunks_args(args)?;
                 check_sandbox_write_policy(sb_edit.as_ref(), &ws_edit, &path)?;
-                ws_edit.edit_file(&path, &old_text, &new_text, replace_all)
+                if let Some(cp) = &cp_edit
+                    && let Ok(resolved) = ws_edit.resolve_inside(&path)
+                    && let Ok(mut guard) = cp.lock()
+                {
+                    guard.record_before_write(&resolved);
+                }
+                ws_edit.edit_file_hunks(&path, &hunks)
             },
         )
         .with_parameters(
-            r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative file path inside workspace"},"old_text":{"type":"string","description":"Exact text to find and replace"},"new_text":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace all occurrences instead of requiring a unique match (default: false)"}},"required":["path","old_text","new_text"]}"#,
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative file path inside workspace"},"old_text":{"type":"string","description":"Exact text to find and replace (single-hunk mode)"},"new_text":{"type":"string","description":"Replacement text (single-hunk mode)"},"replace_all":{"type":"boolean","description":"Replace all occurrences instead of requiring a unique match (default: false)"},"edits":{"type":"array","description":"Optional list of atomic hunks to apply together","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old_text","new_text"]}}},"required":["path"]}"#,
         ),
     );
 
     let ws_delete = workspace;
     let sb_delete = sandbox_policy;
+    let cp_delete = checkpoints;
     tools.register(
         FnTool::sensitive(
             "delete_file",
@@ -846,6 +1242,12 @@ pub fn register_workspace_tools_with_sandbox(
             move |args| {
                 let path = extract_string_arg(args, &["path", "file", "filename", "input"]);
                 check_sandbox_write_policy(sb_delete.as_ref(), &ws_delete, &path)?;
+                if let Some(cp) = &cp_delete
+                    && let Ok(resolved) = ws_delete.resolve_inside(&path)
+                    && let Ok(mut guard) = cp.lock()
+                {
+                    guard.record_before_write(&resolved);
+                }
                 ws_delete.delete_file(&path)
             },
         )
@@ -906,7 +1308,7 @@ fn extract_read_args(raw: &str) -> (String, Option<usize>, Option<usize>) {
     (raw.to_string(), None, None)
 }
 
-fn extract_find_args(raw: &str) -> (String, Option<String>) {
+fn extract_find_args(raw: &str) -> (String, Option<String>, bool) {
     let trimmed = raw.trim();
     if trimmed.starts_with('{')
         && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
@@ -920,16 +1322,23 @@ fn extract_find_args(raw: &str) -> (String, Option<String>) {
             .iter()
             .find_map(|k| map.get(*k).and_then(Value::as_str))
             .map(ToString::to_string);
-        return (path, pattern);
+        let respect_gitignore = map
+            .get("respect_gitignore")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        return (path, pattern, respect_gitignore);
     }
     if trimmed.is_empty() {
-        (String::new(), None)
+        (String::new(), None, true)
     } else {
-        (String::new(), Some(trimmed.to_string()))
+        (String::new(), Some(trimmed.to_string()), true)
     }
 }
 
-fn extract_grep_args(raw: &str) -> Result<(String, String, Option<String>, bool), String> {
+#[allow(clippy::type_complexity)]
+fn extract_grep_args(
+    raw: &str,
+) -> Result<(String, String, Option<String>, bool, usize, bool, bool), String> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{')
         && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
@@ -952,41 +1361,99 @@ fn extract_grep_args(raw: &str) -> Result<(String, String, Option<String>, bool)
             .get("case_sensitive")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        return Ok((query.to_string(), path, file_pattern, case_sensitive));
+        let context_lines = map
+            .get("context_lines")
+            .and_then(Value::as_u64)
+            .map(|v| (v as usize).min(5))
+            .unwrap_or(0);
+        let use_pattern = map
+            .get("use_pattern")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let respect_gitignore = map
+            .get("respect_gitignore")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        return Ok((
+            query.to_string(),
+            path,
+            file_pattern,
+            case_sensitive,
+            context_lines,
+            use_pattern,
+            respect_gitignore,
+        ));
     }
     if trimmed.is_empty() {
         return Err("query is required".to_string());
     }
-    Ok((trimmed.to_string(), String::new(), None, true))
+    Ok((trimmed.to_string(), String::new(), None, true, 0, false, true))
 }
 
-fn extract_edit_args(raw: &str) -> Result<(String, String, String, bool), String> {
+fn extract_edit_hunks_args(raw: &str) -> Result<(String, Vec<EditHunk>), String> {
     let trimmed = raw.trim();
-    let Value::Object(map) = serde_json::from_str::<Value>(trimmed)
-        .map_err(|_| "edit_file requires JSON {\"path\",\"old_text\",\"new_text\"}".to_string())?
+    let Value::Object(map) = serde_json::from_str::<Value>(trimmed).map_err(|_| {
+        "edit_file requires JSON {\"path\",\"old_text\",\"new_text\"} or {\"path\",\"edits\":[...]}"
+            .to_string()
+    })?
     else {
         return Err("edit_file requires a JSON object".to_string());
     };
     let path = ["path", "file", "filename"]
         .iter()
         .find_map(|k| map.get(*k).and_then(Value::as_str))
-        .ok_or_else(|| "missing 'path' field in JSON arguments".to_string())?;
+        .ok_or_else(|| "missing 'path' field in JSON arguments".to_string())?
+        .to_string();
+
+    if let Some(Value::Array(arr)) = map.get("edits") {
+        let mut hunks = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let Value::Object(hmap) = item else {
+                return Err(format!("edits[{idx}] must be an object"));
+            };
+            let old_text = ["old_text", "target", "old"]
+                .iter()
+                .find_map(|k| hmap.get(*k).and_then(Value::as_str))
+                .ok_or_else(|| format!("missing 'old_text' in edits[{idx}]"))?
+                .to_string();
+            let new_text = ["new_text", "replacement", "new"]
+                .iter()
+                .find_map(|k| hmap.get(*k).and_then(Value::as_str))
+                .ok_or_else(|| format!("missing 'new_text' in edits[{idx}]"))?
+                .to_string();
+            let replace_all = hmap
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            hunks.push(EditHunk {
+                old_text,
+                new_text,
+                replace_all,
+            });
+        }
+        return Ok((path, hunks));
+    }
+
     let old_text = ["old_text", "target", "old"]
         .iter()
         .find_map(|k| map.get(*k).and_then(Value::as_str))
-        .ok_or_else(|| "missing 'old_text' field in JSON arguments".to_string())?;
+        .ok_or_else(|| "missing 'old_text' field in JSON arguments".to_string())?
+        .to_string();
     let new_text = ["new_text", "replacement", "new"]
         .iter()
         .find_map(|k| map.get(*k).and_then(Value::as_str))
-        .ok_or_else(|| "missing 'new_text' field in JSON arguments".to_string())?;
+        .ok_or_else(|| "missing 'new_text' field in JSON arguments".to_string())?
+        .to_string();
     let replace_all = map
         .get("replace_all")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     Ok((
-        path.to_string(),
-        old_text.to_string(),
-        new_text.to_string(),
-        replace_all,
+        path,
+        vec![EditHunk {
+            old_text,
+            new_text,
+            replace_all,
+        }],
     ))
 }

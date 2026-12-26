@@ -101,6 +101,9 @@ fn registry_validates_missing_keys_and_switches_models() {
     let registry = Arc::new(ProviderRegistry {
         ollama_host: "http://127.0.0.1:1".into(),
         ollama_default_model: None,
+        anthropic_base_url: "https://api.anthropic.com".into(),
+        anthropic_api_key: None,
+        anthropic_default_model: "claude-sonnet-4-6".into(),
         openai_base_url: "https://api.openai.com/v1".into(),
         openai_api_key: None,
         openai_default_model: "gpt-4o-mini".into(),

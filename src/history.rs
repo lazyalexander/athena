@@ -10,10 +10,20 @@ use crate::compaction::{
     CompactionConfig, TurnGroup, estimate_message_tokens, estimate_messages_tokens,
     group_turn_entries, prune_tool_outputs,
 };
+use crate::context::{EnvironmentContext, render_environment_update};
 use crate::fs_atomic::atomic_write_file;
+use crate::memory::MemorySnapshot;
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::{SkillRegistry, SkillScope};
 use crate::types::{Message, PermissionMode, Role, ToolResult};
+
+/// Optional frozen session-start context layers injected into `Message::system` for cache-aware projection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectionContext<'a> {
+    pub project_docs_section: Option<&'a str>,
+    pub env_context: Option<&'a EnvironmentContext>,
+    pub memory_snapshot: Option<&'a MemorySnapshot>,
+}
 
 /// Returns current UNIX timestamp in milliseconds.
 pub fn now_millis() -> u64 {
@@ -807,6 +817,66 @@ impl ConversationHistory {
         prune_cfg: Option<&CompactionConfig>,
         context_window: Option<usize>,
     ) -> Vec<Message> {
+        self.project_for_model_with_docs(
+            target_provider,
+            target_model,
+            None,
+            skill_section_override,
+            skills,
+            active_skills,
+            pinned_scopes,
+            prune_cfg,
+            context_window,
+        )
+    }
+
+    /// Cache-aware projection including session-frozen `AGENTS.md` / `AGENTS.override.md` docs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_for_model_with_docs(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        project_docs_section: Option<&str>,
+        skill_section_override: Option<&str>,
+        skills: Option<&SkillRegistry>,
+        active_skills: &[String],
+        pinned_scopes: &BTreeMap<String, SkillScope>,
+        prune_cfg: Option<&CompactionConfig>,
+        context_window: Option<usize>,
+    ) -> Vec<Message> {
+        let ctx = ProjectionContext {
+            project_docs_section,
+            env_context: None,
+            memory_snapshot: None,
+        };
+        self.project_for_model_with_context(
+            target_provider,
+            target_model,
+            ctx,
+            skill_section_override,
+            skills,
+            active_skills,
+            pinned_scopes,
+            prune_cfg,
+            context_window,
+        )
+    }
+
+    /// Full cache-aware projection supporting frozen `AGENTS.md` docs, `<environment_context>`
+    /// (with append-only `<environment_update>` messages on runtime changes), and frozen `MEMORY.md` snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_for_model_with_context(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        proj_ctx: ProjectionContext<'_>,
+        skill_section_override: Option<&str>,
+        skills: Option<&SkillRegistry>,
+        active_skills: &[String],
+        pinned_scopes: &BTreeMap<String, SkillScope>,
+        prune_cfg: Option<&CompactionConfig>,
+        context_window: Option<usize>,
+    ) -> Vec<Message> {
         let active = self.active_entries();
         let latest_comp = active.iter().rev().find_map(|e| match &e.kind {
             HistoryEntryKind::Compaction {
@@ -842,6 +912,29 @@ impl ConversationHistory {
         let mut sys_parts: Vec<String> = Vec::new();
         if !self.system_prompt.trim().is_empty() {
             sys_parts.push(self.system_prompt.clone());
+        }
+        if let Some(docs_txt) = proj_ctx
+            .project_docs_section
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sys_parts.push(docs_txt.to_string());
+        }
+        if let Some(env_ctx) = proj_ctx.env_context {
+            let mut sb_override: Option<(SandboxMode, NetworkAccess)> = None;
+            let mut perm_override: Option<PermissionMode> = None;
+            for entry in pre_slice {
+                match entry.kind {
+                    HistoryEntryKind::SandboxChange { mode, network } => {
+                        sb_override = Some((mode, network));
+                    }
+                    HistoryEntryKind::PermissionChange { mode } => {
+                        perm_override = Some(mode);
+                    }
+                    _ => {}
+                }
+            }
+            sys_parts.push(env_ctx.render_with_overrides(sb_override, perm_override));
         }
         if let Some(reg) = skills {
             if let Some(catalog) = reg.render_static_catalog() {
@@ -895,6 +988,11 @@ impl ConversationHistory {
         {
             sys_parts.push(skills_txt.to_string());
         }
+        if let Some(mem_snap) = proj_ctx.memory_snapshot
+            && let Some(mem_txt) = mem_snap.render_system_section()
+        {
+            sys_parts.push(mem_txt.to_string());
+        }
         if let Some((summary, _, up_to_seq)) = latest_comp {
             sys_parts.push(format!(
                 "<compacted_history up_to_seq=\"{up_to_seq}\">\n{summary}\n</compacted_history>"
@@ -943,6 +1041,30 @@ impl ConversationHistory {
                             ));
                         }
                     }
+                }
+                HistoryEntryKind::SandboxChange { mode, network }
+                    if proj_ctx.env_context.is_some() =>
+                {
+                    raw_msgs.push(Message::user(render_environment_update(
+                        Some((*mode, *network)),
+                        None,
+                    )));
+                    raw_msgs.push(Message::assistant(
+                        "Acknowledged environment sandbox update.".to_string(),
+                        Vec::new(),
+                    ));
+                }
+                HistoryEntryKind::PermissionChange { mode }
+                    if proj_ctx.env_context.is_some() =>
+                {
+                    raw_msgs.push(Message::user(render_environment_update(
+                        None,
+                        Some(*mode),
+                    )));
+                    raw_msgs.push(Message::assistant(
+                        "Acknowledged permission mode update.".to_string(),
+                        Vec::new(),
+                    ));
                 }
                 _ => {}
             }
@@ -997,9 +1119,62 @@ impl ConversationHistory {
         prune_cfg: Option<&CompactionConfig>,
         context_window: Option<usize>,
     ) -> usize {
-        self.project_for_model_cached(
+        self.estimate_projected_tokens_with_docs(
             target_provider,
             target_model,
+            None,
+            skills,
+            active_skills,
+            pinned_scopes,
+            prune_cfg,
+            context_window,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_projected_tokens_with_docs(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        project_docs_section: Option<&str>,
+        skills: Option<&SkillRegistry>,
+        active_skills: &[String],
+        pinned_scopes: &BTreeMap<String, SkillScope>,
+        prune_cfg: Option<&CompactionConfig>,
+        context_window: Option<usize>,
+    ) -> usize {
+        self.estimate_projected_tokens_with_context(
+            target_provider,
+            target_model,
+            ProjectionContext {
+                project_docs_section,
+                env_context: None,
+                memory_snapshot: None,
+            },
+            skills,
+            active_skills,
+            pinned_scopes,
+            prune_cfg,
+            context_window,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_projected_tokens_with_context(
+        &self,
+        target_provider: &str,
+        target_model: &str,
+        proj_ctx: ProjectionContext<'_>,
+        skills: Option<&SkillRegistry>,
+        active_skills: &[String],
+        pinned_scopes: &BTreeMap<String, SkillScope>,
+        prune_cfg: Option<&CompactionConfig>,
+        context_window: Option<usize>,
+    ) -> usize {
+        self.project_for_model_with_context(
+            target_provider,
+            target_model,
+            proj_ctx,
             None,
             skills,
             active_skills,
@@ -1130,10 +1305,10 @@ pub fn normalize_messages_for_model(messages: &[Message]) -> Vec<Message> {
                     j += 1;
                 }
 
-                out.push(Message::assistant(
-                    msg.content.clone(),
-                    normalized_calls.clone(),
-                ));
+                out.push(
+                    Message::assistant(msg.content.clone(), normalized_calls.clone())
+                        .with_reasoning(msg.reasoning.clone(), msg.reasoning_signature.clone()),
+                );
 
                 for (idx, call) in normalized_calls.iter().enumerate() {
                     if let Some(tool_msg) = matched_tools[idx].take() {

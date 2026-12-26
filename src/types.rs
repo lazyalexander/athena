@@ -74,6 +74,7 @@ pub fn needs_approval(mode: PermissionMode, risk: ToolRisk) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Allow,
+    AllowSession,
     Deny,
 }
 
@@ -81,6 +82,7 @@ impl ApprovalDecision {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Allow => "allow",
+            Self::AllowSession => "allow_session",
             Self::Deny => "deny",
         }
     }
@@ -88,6 +90,7 @@ impl ApprovalDecision {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "allow" | "yes" | "y" | "approve" => Some(Self::Allow),
+            "allow_session" | "session" | "s" | "always" | "a" => Some(Self::AllowSession),
             "deny" | "no" | "n" | "reject" => Some(Self::Deny),
             _ => None,
         }
@@ -111,6 +114,23 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+/// Kind of incremental delta emitted during model streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDeltaKind {
+    Text,
+    Reasoning,
+}
+
+impl StreamDeltaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Reasoning => "reasoning",
+        }
+    }
+}
+
 /// A single conversation item passed to and produced by the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -122,6 +142,10 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_signature: Option<String>,
 }
 
 impl Message {
@@ -132,6 +156,8 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            reasoning: None,
+            reasoning_signature: None,
         }
     }
 
@@ -142,6 +168,8 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            reasoning: None,
+            reasoning_signature: None,
         }
     }
 
@@ -152,7 +180,24 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             tool_name: None,
+            reasoning: None,
+            reasoning_signature: None,
         }
+    }
+
+    pub fn with_reasoning(
+        mut self,
+        reasoning: Option<String>,
+        signature: Option<String>,
+    ) -> Self {
+        let sig = signature.filter(|s| !s.is_empty());
+        let text = match reasoning {
+            Some(r) if r.is_empty() && sig.is_none() => None,
+            other => other,
+        };
+        self.reasoning = text;
+        self.reasoning_signature = sig;
+        self
     }
 
     pub fn tool_result(result: &ToolResult) -> Self {
@@ -162,6 +207,8 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: Some(result.call_id.clone()),
             tool_name: Some(result.name.clone()),
+            reasoning: None,
+            reasoning_signature: None,
         }
     }
 }
@@ -212,6 +259,8 @@ pub struct ModelOutput {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
+    pub reasoning: Option<String>,
+    pub reasoning_signature: Option<String>,
 }
 
 impl ModelOutput {
@@ -220,6 +269,8 @@ impl ModelOutput {
             text: content.into(),
             tool_calls: Vec::new(),
             usage: None,
+            reasoning: None,
+            reasoning_signature: None,
         }
     }
 
@@ -228,11 +279,34 @@ impl ModelOutput {
             text: text.into(),
             tool_calls,
             usage: None,
+            reasoning: None,
+            reasoning_signature: None,
         }
     }
 
     pub fn with_usage(mut self, usage: TokenUsage) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        let r = reasoning.into();
+        self.reasoning = if r.is_empty() { None } else { Some(r) };
+        self
+    }
+
+    pub fn with_signed_reasoning(
+        mut self,
+        reasoning: Option<String>,
+        signature: Option<String>,
+    ) -> Self {
+        let sig = signature.filter(|s| !s.is_empty());
+        let text = match reasoning {
+            Some(r) if r.is_empty() && sig.is_none() => None,
+            other => other,
+        };
+        self.reasoning = text;
+        self.reasoning_signature = sig;
         self
     }
 }
@@ -251,11 +325,17 @@ pub enum AgentEvent {
     StepStart {
         step: usize,
     },
+    ModelDelta {
+        step: usize,
+        kind: StreamDeltaKind,
+        delta: String,
+    },
     ModelResponse {
         step: usize,
         text: String,
         tool_call_count: usize,
         usage: Option<TokenUsage>,
+        reasoning: Option<String>,
     },
     ApprovalRequired {
         step: usize,

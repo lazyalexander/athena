@@ -1,14 +1,18 @@
+pub mod anthropic;
 pub mod demo;
+pub mod http;
 pub mod ollama;
 pub mod openai_compat;
 
 use std::env;
 use std::sync::Arc;
 
-use crate::model::Model;
+use crate::model::{CancelCheck, Model, StreamSink};
 use crate::types::{Message, ModelOutput, ToolSpec};
 
+pub use anthropic::AnthropicModel;
 pub use demo::DemoModel;
+pub use http::RetryPolicy;
 pub use ollama::OllamaModel;
 pub use openai_compat::OpenAICompatModel;
 
@@ -22,12 +26,16 @@ pub struct ProviderDescriptor {
     pub models: Vec<String>,
 }
 
-/// Environment-driven registry for Step 1 built-in providers:
-/// `ollama` (local), `openai` (OpenAI / compatible), `deepseek`, and `demo`.
+/// Environment-driven registry for built-in providers:
+/// `ollama` (local), `anthropic` (Claude Messages API), `openai` (OpenAI / compatible),
+/// `deepseek`, and `demo`.
 #[derive(Debug, Clone)]
 pub struct ProviderRegistry {
     pub ollama_host: String,
     pub ollama_default_model: Option<String>,
+    pub anthropic_base_url: String,
+    pub anthropic_api_key: Option<String>,
+    pub anthropic_default_model: String,
     pub openai_base_url: String,
     pub openai_api_key: Option<String>,
     pub openai_default_model: String,
@@ -36,6 +44,26 @@ pub struct ProviderRegistry {
     pub deepseek_default_model: String,
     pub preferred_provider: Option<String>,
     pub preferred_model: Option<String>,
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self {
+            ollama_host: "http://127.0.0.1:11434".to_string(),
+            ollama_default_model: None,
+            anthropic_base_url: "https://api.anthropic.com".to_string(),
+            anthropic_api_key: None,
+            anthropic_default_model: "claude-sonnet-4-6".to_string(),
+            openai_base_url: "https://api.openai.com/v1".to_string(),
+            openai_api_key: None,
+            openai_default_model: "gpt-4o-mini".to_string(),
+            deepseek_base_url: "https://api.deepseek.com/v1".to_string(),
+            deepseek_api_key: None,
+            deepseek_default_model: "deepseek-chat".to_string(),
+            preferred_provider: None,
+            preferred_model: None,
+        }
+    }
 }
 
 impl ProviderRegistry {
@@ -51,6 +79,11 @@ impl ProviderRegistry {
             ollama_host: env_non_empty("OLLAMA_HOST")
                 .unwrap_or_else(|| "http://127.0.0.1:11434".to_string()),
             ollama_default_model: env_non_empty("OLLAMA_MODEL"),
+            anthropic_base_url: env_non_empty("ANTHROPIC_BASE_URL")
+                .unwrap_or_else(|| "https://api.anthropic.com".to_string()),
+            anthropic_api_key: env_non_empty("ANTHROPIC_API_KEY"),
+            anthropic_default_model: env_non_empty("ANTHROPIC_MODEL")
+                .unwrap_or_else(|| "claude-sonnet-4-6".to_string()),
             openai_base_url: env_non_empty("OPENAI_BASE_URL")
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
             openai_api_key: env_non_empty("OPENAI_API_KEY"),
@@ -75,6 +108,13 @@ impl ProviderRegistry {
             .or_else(|| pick_preferred_ollama_model(&ollama_models))
             .unwrap_or_else(|| "qwen3:8b".to_string());
 
+        let mut anthropic_models = vec![self.anthropic_default_model.clone()];
+        for candidate in ["claude-opus-4-6", "claude-haiku-4-5", "claude-sonnet-4-5"] {
+            if !anthropic_models.iter().any(|m| m == candidate) {
+                anthropic_models.push(candidate.to_string());
+            }
+        }
+
         vec![
             ProviderDescriptor {
                 id: "ollama".to_string(),
@@ -83,6 +123,14 @@ impl ProviderRegistry {
                 default_model: ollama_default,
                 configured: !ollama_models.is_empty() || self.ollama_default_model.is_some(),
                 models: ollama_models,
+            },
+            ProviderDescriptor {
+                id: "anthropic".to_string(),
+                name: "Anthropic Claude".to_string(),
+                protocol: "anthropic_messages".to_string(),
+                default_model: self.anthropic_default_model.clone(),
+                configured: self.anthropic_api_key.is_some(),
+                models: anthropic_models,
             },
             ProviderDescriptor {
                 id: "openai".to_string(),
@@ -128,6 +176,13 @@ impl ProviderRegistry {
             .or_else(|| pick_preferred_ollama_model(&ollama_models))
         {
             return ("ollama".to_string(), Some(m));
+        }
+
+        if self.anthropic_api_key.is_some() {
+            return (
+                "anthropic".to_string(),
+                Some(self.anthropic_default_model.clone()),
+            );
         }
 
         if self.deepseek_api_key.is_some() {
@@ -185,6 +240,15 @@ impl ProviderRegistry {
                     Box::new(OllamaModel::new(&self.ollama_host, model)),
                 ))
             }
+            "anthropic" | "claude" => {
+                let key = self
+                    .anthropic_api_key
+                    .clone()
+                    .ok_or_else(|| "ANTHROPIC_API_KEY is not set".to_string())?;
+                let model = chosen_model.unwrap_or_else(|| self.anthropic_default_model.clone());
+                let client = AnthropicModel::new(&self.anthropic_base_url, key, &model)?;
+                Ok(("anthropic".to_string(), model, Box::new(client)))
+            }
             "openai" => {
                 let key = self
                     .openai_api_key
@@ -210,7 +274,7 @@ impl ProviderRegistry {
                 Box::new(DemoModel::new()),
             )),
             other => Err(format!(
-                "unknown provider '{other}'. Available: ollama, openai, deepseek, demo"
+                "unknown provider '{other}'. Available: ollama, anthropic, openai, deepseek, demo"
             )),
         }
     }
@@ -278,6 +342,18 @@ impl Model for SwitchableModel {
     ) -> Result<ModelOutput, String> {
         self.inner
             .generate_with_limit(messages, tools, max_output_tokens)
+    }
+
+    fn generate_stream(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        max_output_tokens: Option<usize>,
+        is_cancelled: CancelCheck<'_>,
+        on_delta: StreamSink<'_>,
+    ) -> Result<ModelOutput, String> {
+        self.inner
+            .generate_stream(messages, tools, max_output_tokens, is_cancelled, on_delta)
     }
 
     fn context_window(&self) -> Option<usize> {

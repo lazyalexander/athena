@@ -2,19 +2,26 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::agent_loop::{AllowAllGate, ApprovalGate, run_turn_with_hooks};
+use crate::agent_loop::{AllowAllGate, ApprovalGate, DiffPreviewFn, run_turn_with_policy};
+use crate::checkpoint::{CheckpointSummary, SharedCheckpoints, UndoSummary};
 use crate::compaction::{
     CompactionConfig, CompactionOutcome, CompactionRequest, estimate_tokens,
     is_context_overflow_error, partition_turns, run_compaction,
 };
-use crate::history::{ConversationHistory, HistoryEntry, SessionMeta, now_millis};
+use crate::context::EnvironmentContext;
+use crate::history::{ConversationHistory, HistoryEntry, ProjectionContext, SessionMeta, now_millis};
+use crate::memory::MemorySnapshot;
 use crate::model::Model;
+use crate::permissions::{PermissionPolicy, SharedPermissionPolicy};
+use crate::project_doc::ProjectDocBundle;
 use crate::sandbox::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy};
 use crate::skills::{SkillRegistry, SkillScope, SkillSpec};
 use crate::tool::ToolRegistry;
 use crate::types::{
-    AgentConfig, AgentError, AgentEvent, Message, PermissionMode, TokenUsage, ToolSpec, TurnOutcome,
+    AgentConfig, AgentError, AgentEvent, Message, PermissionMode, TokenUsage, ToolCall, ToolSpec,
+    TurnOutcome,
 };
+use crate::workspace::Workspace;
 
 /// Optional labeled compactor backend override stored inside `Agent`.
 pub type BoxedCompactor = (Option<(String, String)>, Box<dyn Model + Send>);
@@ -26,10 +33,16 @@ pub struct Agent<M: Model> {
     config: AgentConfig,
     history: ConversationHistory,
     meta: Option<SessionMeta>,
+    project_docs: Option<ProjectDocBundle>,
+    env_context: Option<EnvironmentContext>,
+    memory_snapshot: Option<MemorySnapshot>,
     skills: Option<SkillRegistry>,
     active_skills: Vec<String>,
     active_skill_scopes: BTreeMap<String, SkillScope>,
     sandbox_policy: SharedSandboxPolicy,
+    permission_policy: SharedPermissionPolicy,
+    workspace: Option<Workspace>,
+    checkpoints: Option<SharedCheckpoints>,
     cancel_flag: Arc<AtomicBool>,
     compaction_config: CompactionConfig,
     compactor_override: Option<BoxedCompactor>,
@@ -46,10 +59,16 @@ impl<M: Model> Agent<M> {
             config,
             history,
             meta: None,
+            project_docs: None,
+            env_context: None,
+            memory_snapshot: None,
             skills: None,
             active_skills: Vec::new(),
             active_skill_scopes: BTreeMap::new(),
             sandbox_policy: SandboxPolicy::default().shared(),
+            permission_policy: PermissionPolicy::default().shared(),
+            workspace: None,
+            checkpoints: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
@@ -91,16 +110,49 @@ impl<M: Model> Agent<M> {
             config,
             history,
             meta,
+            project_docs: None,
+            env_context: None,
+            memory_snapshot: None,
             skills: None,
             active_skills,
             active_skill_scopes,
             sandbox_policy,
+            permission_policy: PermissionPolicy::default().shared(),
+            workspace: None,
+            checkpoints: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
             last_auto_compact_seq: 0,
             session_usage: TokenUsage::default(),
         }
+    }
+
+    pub fn with_project_docs(mut self, docs: ProjectDocBundle) -> Self {
+        self.project_docs = Some(docs);
+        self
+    }
+
+    pub fn project_docs(&self) -> Option<&ProjectDocBundle> {
+        self.project_docs.as_ref()
+    }
+
+    pub fn with_env_context(mut self, env_ctx: EnvironmentContext) -> Self {
+        self.env_context = Some(env_ctx);
+        self
+    }
+
+    pub fn env_context(&self) -> Option<&EnvironmentContext> {
+        self.env_context.as_ref()
+    }
+
+    pub fn with_memory_snapshot(mut self, snap: MemorySnapshot) -> Self {
+        self.memory_snapshot = Some(snap);
+        self
+    }
+
+    pub fn memory_snapshot(&self) -> Option<&MemorySnapshot> {
+        self.memory_snapshot.as_ref()
     }
 
     pub fn with_skills(mut self, skills: SkillRegistry) -> Self {
@@ -117,6 +169,51 @@ impl<M: Model> Agent<M> {
         }
         self.sandbox_policy = sandbox_policy;
         self
+    }
+
+    pub fn with_permission_policy(mut self, policy: SharedPermissionPolicy) -> Self {
+        self.permission_policy = policy;
+        self
+    }
+
+    pub fn permission_policy_shared(&self) -> SharedPermissionPolicy {
+        Arc::clone(&self.permission_policy)
+    }
+
+    pub fn with_workspace(mut self, workspace: Workspace) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    pub fn workspace(&self) -> Option<&Workspace> {
+        self.workspace.as_ref()
+    }
+
+    pub fn with_checkpoints(mut self, checkpoints: SharedCheckpoints) -> Self {
+        self.checkpoints = Some(checkpoints);
+        self
+    }
+
+    pub fn checkpoints_shared(&self) -> Option<SharedCheckpoints> {
+        self.checkpoints.clone()
+    }
+
+    pub fn undo_last_turn(&mut self) -> Result<UndoSummary, String> {
+        let Some(cp) = &self.checkpoints else {
+            return Err("checkpoints are not enabled for this agent".to_string());
+        };
+        let mut guard = cp
+            .lock()
+            .map_err(|_| "checkpoint lock poisoned".to_string())?;
+        guard.undo_last()
+    }
+
+    pub fn list_checkpoints(&self) -> Vec<CheckpointSummary> {
+        self.checkpoints
+            .as_ref()
+            .and_then(|cp| cp.lock().ok())
+            .map(|g| g.list())
+            .unwrap_or_default()
     }
 
     pub fn with_cancel_signal(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
@@ -310,11 +407,27 @@ impl<M: Model> Agent<M> {
     {
         self.maybe_auto_compact(input, &mut on_event);
 
+        if let Some(cp) = &self.checkpoints
+            && let Ok(mut guard) = cp.lock()
+        {
+            guard.begin_turn(input);
+        }
+
+        let ws_preview = self.workspace.clone();
+        let preview_closure = move |call: &ToolCall| -> Option<String> {
+            ws_preview.as_ref()?.preview_tool_call_diff(call)
+        };
+        let preview_opt: Option<DiffPreviewFn<'_>> = if self.workspace.is_some() {
+            Some(&preview_closure)
+        } else {
+            None
+        };
+
         let (provider, model, mut turn_ctx) = self.prepare_turn_context();
         let mut flushed_any = false;
         let res = {
             let hist = &mut self.history;
-            run_turn_with_hooks(
+            run_turn_with_policy(
                 &mut self.model,
                 &self.tools,
                 &self.config,
@@ -328,6 +441,8 @@ impl<M: Model> Agent<M> {
                         eprintln!("Athena persistence warning (wal): {err}");
                     }
                 },
+                Some(&self.permission_policy),
+                preview_opt,
             )
         };
 
@@ -342,7 +457,7 @@ impl<M: Model> Agent<M> {
             let mut retry_flushed = false;
             let retry_res = {
                 let hist = &mut self.history;
-                run_turn_with_hooks(
+                run_turn_with_policy(
                     &mut self.model,
                     &self.tools,
                     &self.config,
@@ -358,8 +473,15 @@ impl<M: Model> Agent<M> {
                             eprintln!("Athena persistence warning (wal): {err}");
                         }
                     },
+                    Some(&self.permission_policy),
+                    preview_opt,
                 )
             };
+            if let Some(cp) = &self.checkpoints
+                && let Ok(mut guard) = cp.lock()
+            {
+                guard.finish_turn();
+            }
             if retry_flushed {
                 self.touch_meta();
             }
@@ -369,6 +491,11 @@ impl<M: Model> Agent<M> {
             return retry_res;
         }
 
+        if let Some(cp) = &self.checkpoints
+            && let Ok(mut guard) = cp.lock()
+        {
+            guard.finish_turn();
+        }
         if flushed_any {
             self.touch_meta();
         }
@@ -512,9 +639,18 @@ impl<M: Model> Agent<M> {
             return;
         }
         let (provider, model) = self.model_label();
-        let projected_tokens = self.history.estimate_projected_tokens_cached(
+        let proj_ctx = ProjectionContext {
+            project_docs_section: self
+                .project_docs
+                .as_ref()
+                .and_then(ProjectDocBundle::render_system_section),
+            env_context: self.env_context.as_ref(),
+            memory_snapshot: self.memory_snapshot.as_ref(),
+        };
+        let projected_tokens = self.history.estimate_projected_tokens_with_context(
             &provider,
             &model,
+            proj_ctx,
             self.skills.as_ref(),
             &self.active_skills,
             &self.active_skill_scopes,
@@ -562,9 +698,18 @@ impl<M: Model> Agent<M> {
 
     fn prepare_turn_context(&self) -> (String, String, Vec<Message>) {
         let (provider, model) = self.model_label();
-        let ctx = self.history.project_for_model_cached(
+        let proj_ctx = ProjectionContext {
+            project_docs_section: self
+                .project_docs
+                .as_ref()
+                .and_then(ProjectDocBundle::render_system_section),
+            env_context: self.env_context.as_ref(),
+            memory_snapshot: self.memory_snapshot.as_ref(),
+        };
+        let ctx = self.history.project_for_model_with_context(
             &provider,
             &model,
+            proj_ctx,
             None,
             self.skills.as_ref(),
             &self.active_skills,

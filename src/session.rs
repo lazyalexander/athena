@@ -11,7 +11,9 @@ use crate::fs_atomic::cleanup_stale_tmp_files;
 use crate::history::{
     ConversationHistory, JsonlSessionStore, SessionMeta, SessionStore, now_millis,
 };
+use crate::memory::{MemoryStore, distill_workspace_memories};
 use crate::model::Model;
+use crate::project_doc::{ProjectDocBundle, ProjectDocEntry};
 use crate::protocol::{AgentSession, Event, Op, deny_all_pending, new_pending_approvals};
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::{SkillRegistry, SkillSpec};
@@ -930,6 +932,118 @@ impl<M: Model + Send + 'static> SessionManager<M> {
         (specs, active)
     }
 
+    /// Loads `AGENTS.override.md` / `AGENTS.md` instruction entries for the session's workspace.
+    pub fn list_project_docs(&self, session_id: Option<&str>) -> Vec<ProjectDocEntry> {
+        let session = session_id.and_then(|sid| self.sessions.get(sid));
+        let root = session
+            .map(|s| &s.workspace_root)
+            .or_else(|| self.workspaces.values().next().map(|w| &w.root));
+        let Some(ws_root) = root else {
+            return Vec::new();
+        };
+        ProjectDocBundle::for_workspace(ws_root).entries().to_vec()
+    }
+
+    /// Returns the canonical root directory for `workspace_id` (if registered).
+    pub fn workspace_root(&self, workspace_id: &str) -> Option<PathBuf> {
+        self.workspaces.get(workspace_id).map(|w| w.root.clone())
+    }
+
+    /// Returns unlocked sessions in `workspace_id` that have undistilled JSONL entries.
+    pub fn pending_memory_sessions(&self, workspace_id: &str) -> Vec<(String, u64, u64)> {
+        let Some(ws) = self.workspaces.get(workspace_id) else {
+            return Vec::new();
+        };
+        let locked_ids: std::collections::HashSet<String> = self
+            .sessions
+            .values()
+            .filter(|e| e.workspace_id == workspace_id && e.info.locked_by.is_some())
+            .map(|e| e.store_session_id.clone())
+            .collect();
+        let store = MemoryStore::for_workspace(&ws.root);
+        let sessions_dir = ws.root.join(".athena").join("sessions");
+        store.pending_sessions(&sessions_dir, &locked_ids)
+    }
+
+    /// Spawns a single-flight Codex-style background memory distillation task for `workspace_id`.
+    /// Returns `Ok(true)` if spawned, or `Ok(false)` if a distillation task is already running.
+    pub fn trigger_memory_distillation(
+        &mut self,
+        workspace_id: &str,
+        model: Box<dyn Model + Send>,
+    ) -> Result<bool, SessionError> {
+        let ws = self
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| SessionError::WorkspaceNotFound(workspace_id.to_string()))?;
+        let store = MemoryStore::for_workspace(&ws.root);
+        self.trigger_memory_distillation_with_store(workspace_id, store, model)
+    }
+
+    /// Spawns background memory distillation using an explicit `MemoryStore` (ideal for tests).
+    pub fn trigger_memory_distillation_with_store(
+        &mut self,
+        workspace_id: &str,
+        store: MemoryStore,
+        mut model: Box<dyn Model + Send>,
+    ) -> Result<bool, SessionError> {
+        let ws = self
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| SessionError::WorkspaceNotFound(workspace_id.to_string()))?;
+        let task_id = format!("memory-distill-{workspace_id}");
+        if let Some(snap) = self.thread_manager.snapshot(&task_id)
+            && snap.alive
+            && !snap.state.is_terminal()
+        {
+            return Ok(false);
+        }
+
+        let sessions_dir = ws.root.join(".athena").join("sessions");
+        let locked_ids: std::collections::HashSet<String> = self
+            .sessions
+            .values()
+            .filter(|e| e.workspace_id == workspace_id && e.info.locked_by.is_some())
+            .map(|e| e.store_session_id.clone())
+            .collect();
+
+        let thread_name = format!("athena-{task_id}");
+        self.thread_manager
+            .spawn_task(task_id.clone(), thread_name, move |ctx| {
+                ctx.set_step("distill", 1);
+                let res = distill_workspace_memories(
+                    &store,
+                    &sessions_dir,
+                    &locked_ids,
+                    &mut model,
+                    &|| ctx.is_cancelled(),
+                    4,
+                );
+                let summary = match res {
+                    Ok(report) => {
+                        if let Some(reason) = report.skipped_reason {
+                            format!("memory distillation skipped: {reason}")
+                        } else {
+                            format!(
+                                "distilled {} session(s), extracted {} memory item(s)",
+                                report.sessions_distilled, report.memories_extracted
+                            )
+                        }
+                    }
+                    Err(err) => format!("memory distillation error: {err}"),
+                };
+                ctx.emit(Event::TurnCompleted {
+                    op_id: "distill".to_string(),
+                    reply: summary,
+                    steps: 1,
+                    stop_reason: crate::types::StopReason::FinalAnswer,
+                });
+            })
+            .map_err(|_| SessionError::ChannelClosed(task_id))?;
+
+        Ok(true)
+    }
+
     pub fn snapshot(&self) -> StateSnapshot {
         let workspaces = self
             .workspaces
@@ -977,17 +1091,39 @@ fn rebuild_agent_with_history<M: Model>(
     history: ConversationHistory,
     meta: SessionMeta,
 ) -> Agent<M> {
+    let project_docs = base.project_docs().cloned();
+    let env_context = base.env_context().cloned();
+    let memory_snapshot = base.memory_snapshot().cloned();
     let skills = base.skills_registry().cloned();
     let sandbox_policy = base.sandbox_policy_shared();
+    let permission_policy = base.permission_policy_shared();
+    let workspace = base.workspace().cloned();
+    let checkpoints = base.checkpoints_shared();
     let cancel_signal = base.cancel_signal();
     let compactor = base.take_compactor();
     let compaction_config = base.compaction_config().clone();
     let (model_backend, tools, config) = base.into_parts();
     let mut agent = Agent::with_history(model_backend, tools, config, history, Some(meta))
         .with_sandbox_policy(sandbox_policy)
+        .with_permission_policy(permission_policy)
         .with_cancel_signal(cancel_signal)
         .with_compaction_config(compaction_config)
         .with_boxed_compactor(compactor);
+    if let Some(ws) = workspace {
+        agent = agent.with_workspace(ws);
+    }
+    if let Some(cp) = checkpoints {
+        agent = agent.with_checkpoints(cp);
+    }
+    if let Some(docs) = project_docs {
+        agent = agent.with_project_docs(docs);
+    }
+    if let Some(ctx) = env_context {
+        agent = agent.with_env_context(ctx);
+    }
+    if let Some(snap) = memory_snapshot {
+        agent = agent.with_memory_snapshot(snap);
+    }
     if let Some(sk) = skills {
         agent = agent.with_skills(sk);
     }

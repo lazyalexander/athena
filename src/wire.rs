@@ -16,6 +16,7 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::SandboxChanged { .. } => "sandbox_changed",
         Event::TurnStarted { .. } => "turn_started",
         Event::StepStarted { .. } => "step_started",
+        Event::ModelDelta { .. } => "model_delta",
         Event::ModelOutput { .. } => "model_output",
         Event::ApprovalRequired { .. } => "approval_required",
         Event::ApprovalResolved { .. } => "approval_resolved",
@@ -30,6 +31,7 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::SkillActivated { .. } => "skill_activated",
         Event::SkillDeactivated { .. } => "skill_deactivated",
         Event::SessionReset { .. } => "session_reset",
+        Event::UndoCompleted { .. } => "undo_completed",
         Event::Error { .. } => "error",
         Event::ShutdownAck { .. } => "shutdown_ack",
     }
@@ -160,11 +162,27 @@ pub fn event_to_json(event: &Event) -> String {
             out.push(',');
             push_kv_usize(&mut out, "step", *step);
         }
+        Event::ModelDelta {
+            op_id,
+            step,
+            kind,
+            delta,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+            out.push(',');
+            push_kv_str(&mut out, "kind", kind.as_str());
+            out.push(',');
+            push_kv_str(&mut out, "delta", delta);
+        }
         Event::ModelOutput {
             op_id,
             step,
             text,
             tool_call_count,
+            reasoning,
         } => {
             out.push(',');
             push_kv_str(&mut out, "op_id", op_id);
@@ -174,6 +192,10 @@ pub fn event_to_json(event: &Event) -> String {
             push_kv_str(&mut out, "text", text);
             out.push(',');
             push_kv_usize(&mut out, "tool_call_count", *tool_call_count);
+            if let Some(r) = reasoning {
+                out.push(',');
+                push_kv_str(&mut out, "reasoning", r);
+            }
         }
         Event::ApprovalRequired {
             op_id,
@@ -347,6 +369,23 @@ pub fn event_to_json(event: &Event) -> String {
             out.push(',');
             push_kv_str(&mut out, "op_id", op_id);
         }
+        Event::UndoCompleted {
+            op_id,
+            checkpoint_id,
+            restored_files,
+            removed_files,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "checkpoint_id", *checkpoint_id);
+            out.push(',');
+            push_key(&mut out, "restored_files");
+            push_array(&mut out, restored_files, |o, s| push_json_str(o, s));
+            out.push(',');
+            push_key(&mut out, "removed_files");
+            push_array(&mut out, removed_files, |o, s| push_json_str(o, s));
+        }
         Event::Error {
             op_id,
             code,
@@ -489,6 +528,10 @@ fn push_message(out: &mut String, msg: &Message) {
     if let Some(tool_name) = &msg.tool_name {
         out.push(',');
         push_kv_str(out, "tool_name", tool_name);
+    }
+    if let Some(reasoning) = &msg.reasoning {
+        out.push(',');
+        push_kv_str(out, "reasoning", reasoning);
     }
     out.push('}');
 }
