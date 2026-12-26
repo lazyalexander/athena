@@ -52,18 +52,28 @@ import {
   useSkill,
 } from "./protocol.ts";
 
+interface ReasoningBox {
+  details: HTMLDetailsElement;
+  summaryLabel: HTMLElement;
+  body: HTMLPreElement;
+}
+
 interface TurnCard {
   opId: string;
   root: HTMLElement;
   stepsEl: HTMLElement;
   replyEl: HTMLElement;
   statusEl: HTMLElement;
+  reasoningBoxes: Map<number, ReasoningBox>;
+  streamedText: string;
+  streamedReasoning: Map<number, string>;
 }
 
 interface ApprovalBox {
   root: HTMLElement;
   badgeEl: HTMLElement;
   allowBtn: HTMLButtonElement;
+  allowSessionBtn: HTMLButtonElement;
   denyBtn: HTMLButtonElement;
 }
 
@@ -425,10 +435,55 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   root.append(userRow, stepsEl, assistantRow);
   timeline.appendChild(root);
 
-  const card: TurnCard = { opId, root, stepsEl, replyEl, statusEl };
+  const card: TurnCard = {
+    opId,
+    root,
+    stepsEl,
+    replyEl,
+    statusEl,
+    reasoningBoxes: new Map(),
+    streamedText: "",
+    streamedReasoning: new Map(),
+  };
   turns.set(opId, card);
   scrollToBottom();
   return card;
+}
+
+function ensureReasoningBox(
+  card: TurnCard,
+  step: number,
+  openByDefault: boolean,
+  labelText?: string
+): ReasoningBox {
+  const existing = card.reasoningBoxes.get(step);
+  if (existing) {
+    if (labelText) {
+      existing.summaryLabel.textContent = labelText;
+    }
+    return existing;
+  }
+
+  const details = document.createElement("details");
+  details.className = "reasoning-box";
+  details.open = openByDefault;
+
+  const summary = document.createElement("summary");
+  summary.className = "reasoning-summary";
+  const summaryLabel = document.createElement("span");
+  summaryLabel.textContent = labelText ?? `STEP ${step} · THOUGHT PROCESS`;
+  summary.append(createPixelIcon("thread", 12), summaryLabel);
+
+  const body = document.createElement("pre");
+  body.className = "reasoning-body";
+
+  details.append(summary, body);
+  card.stepsEl.appendChild(details);
+
+  const box: ReasoningBox = { details, summaryLabel, body };
+  card.reasoningBoxes.set(step, box);
+  scrollToBottom();
+  return box;
 }
 
 function appendStepLine(
@@ -494,6 +549,11 @@ function appendApprovalCard(
   allowBtn.className = "btn-allow";
   allowBtn.append(createPixelIcon("check", 13), document.createTextNode("ALLOW"));
 
+  const allowSessionBtn = document.createElement("button");
+  allowSessionBtn.type = "button";
+  allowSessionBtn.className = "btn-allow";
+  allowSessionBtn.append(createPixelIcon("shield", 13), document.createTextNode("ALLOW SESSION"));
+
   const denyBtn = document.createElement("button");
   denyBtn.type = "button";
   denyBtn.className = "btn-deny";
@@ -501,6 +561,7 @@ function appendApprovalCard(
 
   const sendDecision = async (decision: ApprovalDecision) => {
     allowBtn.disabled = true;
+    allowSessionBtn.disabled = true;
     denyBtn.disabled = true;
     badgeEl.textContent = "SENDING...";
     try {
@@ -508,17 +569,19 @@ function appendApprovalCard(
     } catch (err) {
       badgeEl.textContent = err instanceof Error ? err.message : "FAILED";
       allowBtn.disabled = false;
+      allowSessionBtn.disabled = false;
       denyBtn.disabled = false;
     }
   };
 
   allowBtn.addEventListener("click", () => void sendDecision("allow"));
+  allowSessionBtn.addEventListener("click", () => void sendDecision("allow_session"));
   denyBtn.addEventListener("click", () => void sendDecision("deny"));
 
-  actions.append(allowBtn, denyBtn);
+  actions.append(allowBtn, allowSessionBtn, denyBtn);
   box.append(header, reasonEl, argsEl, actions);
   card.stepsEl.appendChild(box);
-  approvals.set(approvalId, { root: box, badgeEl, allowBtn, denyBtn });
+  approvals.set(approvalId, { root: box, badgeEl, allowBtn, allowSessionBtn, denyBtn });
   scrollToBottom();
 }
 
@@ -595,6 +658,15 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
           ? `${entry.provider}:${entry.model} · RESTORED`
           : "RESTORED";
     } else if (msg.role === "assistant" && currentCard) {
+      if (msg.reasoning && msg.reasoning.trim().length > 0) {
+        const box = ensureReasoningBox(
+          currentCard,
+          currentCard.reasoningBoxes.size + 1,
+          false,
+          "THOUGHT PROCESS"
+        );
+        box.body.textContent = msg.reasoning;
+      }
       for (const call of msg.tool_calls) {
         appendStepLine(
           currentCard,
@@ -1067,7 +1139,53 @@ function handleEvent(event: ProtocolEvent): void {
     }
     case "step_started": {
       const card = ensureTurnCard(event.op_id);
+      card.streamedText = "";
       card.statusEl.textContent = `STEP ${event.step}`;
+      break;
+    }
+    case "model_delta": {
+      const card = ensureTurnCard(event.op_id);
+      if (event.kind === "reasoning") {
+        const box = ensureReasoningBox(
+          card,
+          event.step,
+          true,
+          `STEP ${event.step} · THINKING...`
+        );
+        const next = (card.streamedReasoning.get(event.step) ?? "") + event.delta;
+        card.streamedReasoning.set(event.step, next);
+        box.body.textContent = next;
+        card.statusEl.textContent = `STEP ${event.step} · THINKING...`;
+      } else {
+        card.streamedText += event.delta;
+        card.replyEl.textContent = card.streamedText;
+        card.statusEl.textContent = `STEP ${event.step} · STREAMING`;
+      }
+      scrollToBottom();
+      break;
+    }
+    case "model_output": {
+      const card = ensureTurnCard(event.op_id);
+      if (event.reasoning && event.reasoning.trim().length > 0 && !card.reasoningBoxes.has(event.step)) {
+        const box = ensureReasoningBox(
+          card,
+          event.step,
+          false,
+          `STEP ${event.step} · THOUGHT PROCESS`
+        );
+        box.body.textContent = event.reasoning;
+      }
+      const existingBox = card.reasoningBoxes.get(event.step);
+      if (existingBox) {
+        existingBox.summaryLabel.textContent = `STEP ${event.step} · THOUGHT PROCESS`;
+        if (event.tool_call_count > 0) {
+          existingBox.details.open = false;
+        }
+      }
+      if (event.tool_call_count > 0) {
+        card.streamedText = "";
+        card.replyEl.textContent = "";
+      }
       break;
     }
     case "approval_required": {
@@ -1087,9 +1205,15 @@ function handleEvent(event: ProtocolEvent): void {
       const box = approvals.get(event.approval_id);
       if (box) {
         box.allowBtn.disabled = true;
+        box.allowSessionBtn.disabled = true;
         box.denyBtn.disabled = true;
-        box.badgeEl.className = `approval-badge approval-${event.decision}`;
-        box.badgeEl.textContent = event.decision === "allow" ? "ALLOWED" : "DENIED";
+        box.badgeEl.className = `approval-badge approval-${event.decision === "deny" ? "deny" : "allow"}`;
+        box.badgeEl.textContent =
+          event.decision === "allow"
+            ? "ALLOWED"
+            : event.decision === "allow_session"
+              ? "ALLOWED (SESSION)"
+              : "DENIED";
       }
       break;
     }

@@ -19,7 +19,7 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
   },
   {
     name: "model",
-    usage: "/model [ollama|openai|deepseek|demo] [model]",
+    usage: "/model [ollama|anthropic|openai|deepseek|demo] [model]",
     description: "Show or switch active LLM provider/model (alias: /m)",
     takesArgs: true,
     needsLock: true,

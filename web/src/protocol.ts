@@ -2,7 +2,7 @@ export type PermissionMode = "never" | "when_necessary" | "always";
 export type SandboxMode = "read_only" | "workspace_write" | "full_access";
 export type NetworkAccess = "denied" | "localhost" | "allowed";
 export type ToolRisk = "read_only" | "sensitive";
-export type ApprovalDecision = "allow" | "deny";
+export type ApprovalDecision = "allow" | "allow_session" | "deny";
 
 export interface ToolSpec {
   name: string;
@@ -38,6 +38,7 @@ export interface Message {
   tool_calls: ToolCall[];
   tool_call_id?: string;
   tool_name?: string;
+  reasoning?: string;
 }
 
 export interface WorkspaceSnapshot {
@@ -166,11 +167,19 @@ export type ProtocolEvent =
   | { type: "turn_started"; op_id: string }
   | { type: "step_started"; op_id: string; step: number }
   | {
+      type: "model_delta";
+      op_id: string;
+      step: number;
+      kind: "text" | "reasoning";
+      delta: string;
+    }
+  | {
       type: "model_output";
       op_id: string;
       step: number;
       text: string;
       tool_call_count: number;
+      reasoning?: string;
     }
   | {
       type: "approval_required";
@@ -218,6 +227,13 @@ export type ProtocolEvent =
   | { type: "skill_deactivated"; op_id: string; name: string; active_skills: string[] }
   | { type: "session_reset"; op_id: string }
   | {
+      type: "undo_completed";
+      op_id: string;
+      checkpoint_id: number;
+      restored_files: string[];
+      removed_files: string[];
+    }
+  | {
       type: "error";
       op_id: string | null;
       code: string;
@@ -235,6 +251,7 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "state_snapshot",
   "turn_started",
   "step_started",
+  "model_delta",
   "model_output",
   "approval_required",
   "approval_resolved",
@@ -249,6 +266,7 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "skill_activated",
   "skill_deactivated",
   "session_reset",
+  "undo_completed",
   "error",
   "shutdown_ack",
 ];
