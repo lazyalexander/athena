@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod context;
 pub mod fs_atomic;
 pub mod history;
+pub mod lsp;
 pub mod mcp;
 pub mod memory;
 pub mod model;
@@ -16,6 +17,7 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod subagent;
+pub mod terminal;
 pub mod thread_manager;
 pub mod tool;
 pub mod types;
@@ -45,6 +47,7 @@ pub use history::{
     ConversationHistory, HistoryEntry, HistoryEntryKind, InMemoryStore, JsonlSessionStore,
     ProjectionContext, SessionMeta, SessionStore, normalize_messages_for_model, now_millis,
 };
+pub use lsp::{LspConfig, LspManager, LspServerConfig, register_lsp_tools};
 pub use mcp::{
     McpConfig, McpManager, McpServerConfig, McpServerStatus, McpToolSpec, register_mcp_tools,
 };
@@ -90,6 +93,7 @@ pub use subagent::{
     register_subagent_tool_with_options, register_worktree_worker_tool, run_readonly_subagent,
     run_subagent_with_profile, run_worktree_worker,
 };
+pub use terminal::{TerminalManager, TerminalSummary, register_terminal_tools};
 pub use thread_manager::{
     TaskContext, ThreadKind, ThreadManager, ThreadManagerConfig, ThreadSnapshot, ThreadState,
     Threader,

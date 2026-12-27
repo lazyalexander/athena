@@ -97,7 +97,8 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy, run_tmp_dir: Option<&Path>
     }
 
     // 2. Write permissions.
-    sb.push_str("(allow file-write* (literal \"/dev/null\"))\n");
+    sb.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))\n");
+    sb.push_str("(allow file-ioctl (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\"))\n");
     if policy.mode == SandboxMode::WorkspaceWrite {
         sb.push_str("(allow file-write*\n");
         push_subpath(&mut sb, &ws_root);

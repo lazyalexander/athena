@@ -276,7 +276,7 @@ impl SandboxBackend for SystemSandboxRunner {
     }
 }
 
-fn build_command(
+pub(crate) fn build_command(
     spec: &CommandSpec,
     policy: &SandboxPolicy,
     profile_path: &Path,
@@ -325,14 +325,14 @@ fn build_command(
     }
 }
 
-struct EphemeralRunDir {
+pub(crate) struct EphemeralRunDir {
     root: PathBuf,
     tmp: PathBuf,
     profile: PathBuf,
 }
 
 impl EphemeralRunDir {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let seq = SANDBOX_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let base_tmp =
@@ -345,11 +345,11 @@ impl EphemeralRunDir {
         Ok(Self { root, tmp, profile })
     }
 
-    fn tmp_dir(&self) -> &Path {
+    pub(crate) fn tmp_dir(&self) -> &Path {
         &self.tmp
     }
 
-    fn profile_path(&self) -> &Path {
+    pub(crate) fn profile_path(&self) -> &Path {
         &self.profile
     }
 }
@@ -429,7 +429,7 @@ fn kill_pgid_force(pid: u32) {
     }
 }
 
-fn kill_process_group(child: &mut Child) {
+pub(crate) fn kill_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id();

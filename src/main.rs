@@ -53,14 +53,14 @@ fn install_cli_interrupt_handler() {}
 use athena::wire::event_to_json;
 use athena::{
     Agent, AgentConfig, AgentFactory, ApprovalDecision, CommandOutputHub, EnvironmentContext,
-    Event, FnTool, McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot, MemoryStore,
-    NetworkAccess, Op, PermissionMode, PermissionPolicy, ProjectDocBundle, ProviderRegistry,
-    SandboxMode, SandboxPolicy, SessionManager, SkillRegistry, StopReason, StreamDeltaKind,
-    SubagentConfig, SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore,
-    SwitchableModel, ToolRegistry, TurnCheckpointManager, WebServer, Workspace,
-    register_mcp_tools, register_memory_tools, register_sandbox_tools_with_stream,
-    register_skill_tool, register_subagent_tool_with_options, register_worktree_worker_tool,
-    register_workspace_tools_with_options,
+    Event, FnTool, LspManager, McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot,
+    MemoryStore, NetworkAccess, Op, PermissionMode, PermissionPolicy, ProjectDocBundle,
+    ProviderRegistry, SandboxMode, SandboxPolicy, SessionManager, SkillRegistry, StopReason,
+    StreamDeltaKind, SubagentConfig, SubagentModelFactory, SubagentProgressHub, SubagentRegistry,
+    SubagentStore, SwitchableModel, TerminalManager, ToolRegistry, TurnCheckpointManager,
+    WebServer, Workspace, register_lsp_tools, register_mcp_tools, register_memory_tools,
+    register_sandbox_tools_with_stream, register_skill_tool, register_subagent_tool_with_options,
+    register_terminal_tools, register_worktree_worker_tool, register_workspace_tools_with_options,
 };
 
 fn build_workspace_agent(
@@ -98,6 +98,8 @@ fn build_workspace_agent(
     );
     register_skill_tool(&mut tools, skills.clone());
     register_memory_tools(&mut tools, memory_store.clone());
+    let lsp_manager = Arc::new(LspManager::for_workspace(&ws.root));
+    register_lsp_tools(&mut tools, ws.clone(), lsp_manager);
     let subagent_registry = Arc::clone(&registry);
     let subagent_model_factory: SubagentModelFactory = Arc::new(move |provider, model| {
         let env_provider = std::env::var("ATHENA_SUBAGENT_PROVIDER")
@@ -165,6 +167,8 @@ fn build_workspace_agent(
         Arc::clone(&cancel_flag),
         Some(command_output.clone()),
     );
+    let terminal_manager = Arc::new(TerminalManager::new());
+    register_terminal_tools(&mut tools, Arc::clone(&sandbox_policy), terminal_manager);
     tools.register(
         FnTool::new(
             "current_time",
