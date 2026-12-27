@@ -80,13 +80,27 @@ impl PermissionPolicy {
     ) -> (bool, String) {
         match mode {
             PermissionMode::Never => (false, String::new()),
-            PermissionMode::Always => (true, "always-ask policy requires approval".to_string()),
+            PermissionMode::Always => {
+                if let Some(reason) = is_sandbox_escalation(call) {
+                    return (
+                        true,
+                        format!("OUT-OF-SANDBOX ESCALATION (full_access + network): {reason}"),
+                    );
+                }
+                (true, "always-ask policy requires approval".to_string())
+            }
             PermissionMode::WhenNecessary => {
                 if risk == ToolRisk::ReadOnly {
                     return (false, String::new());
                 }
 
                 if call.name == "run_command" {
+                    if let Some(reason) = is_sandbox_escalation(call) {
+                        return (
+                            true,
+                            format!("OUT-OF-SANDBOX ESCALATION (full_access + network): {reason}"),
+                        );
+                    }
                     let cmd = extract_command_str(&call.args);
                     if let Some(danger) = detect_dangerous_command(&cmd) {
                         return (
@@ -119,6 +133,9 @@ impl PermissionPolicy {
     /// Records a session-level allow decision (`ApprovalDecision::AllowSession`).
     /// Dangerous or shell-chained commands are intentionally NOT learned into the prefix allowlist.
     pub fn record_session_allow(&mut self, call: &ToolCall) -> Option<String> {
+        if is_sandbox_escalation(call).is_some() {
+            return None;
+        }
         if is_workspace_edit_tool(&call.name) {
             self.allow_workspace_edits = true;
             return Some("workspace file edits".to_string());
@@ -145,6 +162,35 @@ impl PermissionPolicy {
 
 pub fn is_workspace_edit_tool(name: &str) -> bool {
     matches!(name, "write_file" | "edit_file" | "delete_file")
+}
+
+/// Returns `Some(reason)` when `call` is a `run_command` requesting single-command
+/// out-of-sandbox escalation (`bypass_sandbox: true`).
+pub fn is_sandbox_escalation(call: &ToolCall) -> Option<String> {
+    if call.name != "run_command" {
+        return None;
+    }
+    let trimmed = call.args.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    if !map
+        .get("bypass_sandbox")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let reason = map
+        .get("escalation_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("command requested host filesystem and network access");
+    Some(reason.to_string())
 }
 
 /// Flags commands that pose irreversible or elevated risk regardless of prefix allowlist.

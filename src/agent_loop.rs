@@ -7,6 +7,7 @@ use crate::compaction::{
 };
 use crate::model::Model;
 use crate::permissions::SharedPermissionPolicy;
+use crate::sandbox::CommandOutputHub;
 use crate::subagent::SubagentProgressHub;
 use crate::tool::ToolRegistry;
 use crate::types::{
@@ -172,10 +173,11 @@ where
         policy,
         preview_fn,
         None,
+        None,
     )
 }
 
-/// Full runtime turn entry point adding live out-of-context subagent progress forwarding.
+/// Full runtime turn entry point adding live out-of-context subagent progress and command output streaming.
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn_with_runtime<M, F, G, H>(
     model: &mut M,
@@ -189,6 +191,7 @@ pub fn run_turn_with_runtime<M, F, G, H>(
     policy: Option<&SharedPermissionPolicy>,
     preview_fn: Option<DiffPreviewFn<'_>>,
     progress_hub: Option<&SubagentProgressHub>,
+    command_output: Option<&CommandOutputHub>,
 ) -> Result<TurnOutcome, AgentError>
 where
     M: Model + ?Sized,
@@ -441,9 +444,11 @@ where
             });
 
             let result = execute_single_tool_with_progress(
+                step,
                 tools,
                 call,
                 progress_hub,
+                command_output,
                 &mut on_event,
             );
 
@@ -473,9 +478,11 @@ where
 }
 
 fn execute_single_tool_with_progress<F>(
+    step: usize,
     tools: &ToolRegistry,
     call: &ToolCall,
     progress_hub: Option<&SubagentProgressHub>,
+    command_output: Option<&CommandOutputHub>,
     on_event: &mut F,
 ) -> ToolResult
 where
@@ -495,6 +502,46 @@ where
             name: call.name.clone(),
             output: "subagent returned no result".to_string(),
             is_error: true,
+        });
+    }
+    if let Some(cmd_hub) = command_output
+        && call.name == "run_command"
+    {
+        let (rx, _guard) = cmd_hub.subscribe();
+        return std::thread::scope(|scope| {
+            let handle = scope.spawn(move || tools.execute(call));
+            loop {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok((stream, chunk)) => on_event(AgentEvent::ToolOutputDelta {
+                        step,
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        stream,
+                        chunk,
+                    }),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if handle.is_finished() {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            while let Ok((stream, chunk)) = rx.try_recv() {
+                on_event(AgentEvent::ToolOutputDelta {
+                    step,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    stream,
+                    chunk,
+                });
+            }
+            handle.join().unwrap_or_else(|_| ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: "command panicked during execution".to_string(),
+                is_error: true,
+            })
         });
     }
     tools.execute(call)

@@ -3,6 +3,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,6 +12,53 @@ use super::macos_seatbelt::build_seatbelt_profile;
 use super::policy::{SandboxMode, SandboxPolicy};
 
 static SANDBOX_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type OutputSenderSlot = Arc<Mutex<Option<Sender<(String, String)>>>>;
+
+/// Lightweight single-subscriber channel streaming live `stdout`/`stderr` chunks from
+/// long-running `run_command` executions back to the active turn loop.
+#[derive(Clone, Default)]
+pub struct CommandOutputHub {
+    sender: OutputSenderSlot,
+}
+
+impl CommandOutputHub {
+    pub fn emit(&self, stream: &str, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if let Ok(guard) = self.sender.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send((stream.to_string(), chunk.to_string()));
+        }
+    }
+
+    pub fn subscribe(&self) -> (Receiver<(String, String)>, CommandOutputGuard) {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut guard) = self.sender.lock() {
+            *guard = Some(tx);
+        }
+        (
+            rx,
+            CommandOutputGuard {
+                sender: Arc::clone(&self.sender),
+            },
+        )
+    }
+}
+
+pub struct CommandOutputGuard {
+    sender: OutputSenderSlot,
+}
+
+impl Drop for CommandOutputGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sender.lock() {
+            *guard = None;
+        }
+    }
+}
 
 /// Specification for executing an external command inside a sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,16 +161,15 @@ impl SystemSandboxRunner {
         policy: &SandboxPolicy,
         cancel_flag: &AtomicBool,
     ) -> Result<CommandResult, String> {
-        self.execute(spec, policy, cancel_flag)
+        self.run_streaming(spec, policy, cancel_flag, None)
     }
-}
 
-impl SandboxBackend for SystemSandboxRunner {
-    fn execute(
+    pub fn run_streaming(
         &self,
         spec: &CommandSpec,
         policy: &SandboxPolicy,
         cancel_flag: &AtomicBool,
+        output_hub: Option<&CommandOutputHub>,
     ) -> Result<CommandResult, String> {
         let _run_guard = EphemeralRunDir::create()?;
         let effective_tmp = _run_guard.tmp_dir();
@@ -151,10 +199,16 @@ impl SandboxBackend for SystemSandboxRunner {
             .map_err(|e| format!("failed to spawn '{}': {e}", spec.program))?;
 
         let max_bytes = policy.max_output_bytes;
-        let stdout_handle = child.stdout.take().map(|r| spawn_reader(r, max_bytes));
-        let stderr_handle = child.stderr.take().map(|r| spawn_reader(r, max_bytes));
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|r| spawn_reader(r, max_bytes, "stdout", output_hub.cloned()));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|r| spawn_reader(r, max_bytes, "stderr", output_hub.cloned()));
 
-        const MAX_TIMEOUT_MS: u64 = 300_000;
+        const MAX_TIMEOUT_MS: u64 = 600_000;
         let timeout_ms = spec
             .timeout_ms
             .unwrap_or(policy.default_timeout_ms)
@@ -208,6 +262,17 @@ impl SandboxBackend for SystemSandboxRunner {
             sandbox_blocked,
             sandbox_used,
         })
+    }
+}
+
+impl SandboxBackend for SystemSandboxRunner {
+    fn execute(
+        &self,
+        spec: &CommandSpec,
+        policy: &SandboxPolicy,
+        cancel_flag: &AtomicBool,
+    ) -> Result<CommandResult, String> {
+        self.run_streaming(spec, policy, cancel_flag, None)
     }
 }
 
@@ -298,6 +363,8 @@ impl Drop for EphemeralRunDir {
 fn spawn_reader<R: Read + Send + 'static>(
     mut reader: R,
     max_bytes: usize,
+    stream_name: &'static str,
+    output_hub: Option<CommandOutputHub>,
 ) -> thread::JoinHandle<String> {
     thread::spawn(move || {
         let mut buf = Vec::new();
@@ -309,7 +376,12 @@ fn spawn_reader<R: Read + Send + 'static>(
             }
             if buf.len() < max_bytes {
                 let take = (max_bytes - buf.len()).min(n);
-                buf.extend_from_slice(&chunk[..take]);
+                let slice = &chunk[..take];
+                buf.extend_from_slice(slice);
+                if let Some(hub) = &output_hub {
+                    let text = String::from_utf8_lossy(slice);
+                    hub.emit(stream_name, &text);
+                }
                 if take < n {
                     truncated = true;
                 }
@@ -319,7 +391,11 @@ fn spawn_reader<R: Read + Send + 'static>(
         }
         let mut s = String::from_utf8_lossy(&buf).to_string();
         if truncated {
-            s.push_str("\n... [output truncated]");
+            let note = "\n... [output truncated]";
+            if let Some(hub) = &output_hub {
+                hub.emit(stream_name, note);
+            }
+            s.push_str(note);
         }
         s
     })

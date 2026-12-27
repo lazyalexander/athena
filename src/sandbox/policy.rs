@@ -167,7 +167,7 @@ impl SandboxPolicy {
                 PathBuf::from(".git/config"),
             ],
             denied_read_paths,
-            default_timeout_ms: 30_000,
+            default_timeout_ms: 120_000,
             max_output_bytes: 64 * 1024,
         }
     }

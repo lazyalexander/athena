@@ -191,6 +191,14 @@ pub enum Event {
         step: usize,
         result: ToolResult,
     },
+    ToolOutputDelta {
+        op_id: String,
+        step: usize,
+        call_id: String,
+        tool_name: String,
+        stream: String,
+        chunk: String,
+    },
     SubagentProgress {
         op_id: String,
         subagent_id: String,
@@ -653,6 +661,20 @@ fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
             op_id,
             step,
             result,
+        }),
+        AgentEvent::ToolOutputDelta {
+            step,
+            call_id,
+            tool_name,
+            stream,
+            chunk,
+        } => Some(Event::ToolOutputDelta {
+            op_id,
+            step,
+            call_id,
+            tool_name,
+            stream,
+            chunk,
         }),
         AgentEvent::SubagentProgress {
             subagent_id,

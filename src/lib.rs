@@ -56,7 +56,7 @@ pub use memory::{
 pub use model::Model;
 pub use permissions::{
     PermissionPolicy, SharedPermissionPolicy, detect_dangerous_command, extract_command_prefix,
-    has_shell_chaining_or_redirect,
+    has_shell_chaining_or_redirect, is_sandbox_escalation,
 };
 pub use project_doc::{
     DEFAULT_PROJECT_DOC_MAX_BYTES, ProjectDocBundle, ProjectDocConfig, ProjectDocEntry,
@@ -71,9 +71,10 @@ pub use providers::{
     ProviderRegistry, RetryPolicy, SwitchableModel,
 };
 pub use sandbox::{
-    CommandResult, CommandSpec, NetworkAccess, SandboxBackend, SandboxMode, SandboxPolicy,
-    SandboxRunner, SharedSandboxPolicy, SystemSandboxRunner, build_seatbelt_profile,
-    register_sandbox_tools,
+    CommandOutputGuard, CommandOutputHub, CommandResult, CommandSpec, NetworkAccess,
+    SandboxBackend, SandboxMode, SandboxPolicy, SandboxRunner, SharedSandboxPolicy,
+    SystemSandboxRunner, build_seatbelt_profile, register_sandbox_tools,
+    register_sandbox_tools_with_stream,
 };
 pub use session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,

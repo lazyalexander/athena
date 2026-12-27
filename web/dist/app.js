@@ -786,6 +786,7 @@ var EVENT_TYPES = [
   "approval_resolved",
   "tool_started",
   "tool_finished",
+  "tool_output_delta",
   "subagent_progress",
   "compaction_started",
   "compaction_completed",
@@ -1433,6 +1434,31 @@ function appendStepLine(card, iconName, label, body, kind) {
   card.stepsEl.appendChild(line);
   scrollToBottom();
 }
+function appendCommandOutputDelta(card, step, callId, stream, chunk) {
+  const existing = Array.from(card.stepsEl.children).find((el) => el.dataset?.cmdStream === callId);
+  let pre;
+  if (existing) {
+    pre = existing.querySelector("pre");
+  } else {
+    const wrap = document.createElement("div");
+    wrap.className = "step-line step-info";
+    wrap.dataset.cmdStream = callId;
+    const badge = document.createElement("span");
+    badge.className = "step-label";
+    badge.append(createPixelIcon("terminal", 13), document.createTextNode(`STEP ${step} · LIVE OUTPUT (${stream})`));
+    pre = document.createElement("pre");
+    pre.style.margin = "4px 0 0 0";
+    pre.style.maxHeight = "240px";
+    pre.style.overflow = "auto";
+    pre.style.whiteSpace = "pre-wrap";
+    pre.style.fontSize = "12px";
+    wrap.append(badge, pre);
+    card.stepsEl.appendChild(wrap);
+  }
+  pre.textContent = (pre.textContent ?? "") + chunk;
+  pre.scrollTop = pre.scrollHeight;
+  scrollToBottom();
+}
 function appendApprovalCard(card, approvalId, step, toolName, args, reason) {
   const box = document.createElement("div");
   box.className = "approval-box";
@@ -2001,6 +2027,11 @@ function handleEvent(event) {
     case "tool_finished": {
       const card = ensureTurnCard(event.op_id);
       appendStepLine(card, event.result.is_error ? "cross" : "check", `STEP ${event.step} <- ${event.result.is_error ? "ERR" : "OK"}`, event.result.output, event.result.is_error ? "err" : "ok");
+      break;
+    }
+    case "tool_output_delta": {
+      const card = ensureTurnCard(event.op_id);
+      appendCommandOutputDelta(card, event.step, event.call_id, event.stream, event.chunk);
       break;
     }
     case "compaction_started": {

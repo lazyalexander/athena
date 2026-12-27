@@ -52,14 +52,15 @@ fn install_cli_interrupt_handler() {}
 
 use athena::wire::event_to_json;
 use athena::{
-    Agent, AgentConfig, AgentFactory, ApprovalDecision, EnvironmentContext, Event, FnTool,
-    McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot, MemoryStore, NetworkAccess, Op,
-    PermissionMode, PermissionPolicy, ProjectDocBundle, ProviderRegistry, SandboxMode,
-    SandboxPolicy, SessionManager, SkillRegistry, StopReason, StreamDeltaKind, SubagentConfig,
-    SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore, SwitchableModel,
-    ToolRegistry, TurnCheckpointManager, WebServer, Workspace, register_mcp_tools,
-    register_memory_tools, register_sandbox_tools, register_skill_tool,
-    register_subagent_tool_with_options, register_workspace_tools_with_options,
+    Agent, AgentConfig, AgentFactory, ApprovalDecision, CommandOutputHub, EnvironmentContext,
+    Event, FnTool, McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot, MemoryStore,
+    NetworkAccess, Op, PermissionMode, PermissionPolicy, ProjectDocBundle, ProviderRegistry,
+    SandboxMode, SandboxPolicy, SessionManager, SkillRegistry, StopReason, StreamDeltaKind,
+    SubagentConfig, SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore,
+    SwitchableModel, ToolRegistry, TurnCheckpointManager, WebServer, Workspace,
+    register_mcp_tools, register_memory_tools, register_sandbox_tools_with_stream,
+    register_skill_tool, register_subagent_tool_with_options,
+    register_workspace_tools_with_options,
 };
 
 fn build_workspace_agent(
@@ -146,10 +147,12 @@ fn build_workspace_agent(
             }
         }
     }
-    register_sandbox_tools(
+    let command_output = CommandOutputHub::default();
+    register_sandbox_tools_with_stream(
         &mut tools,
         Arc::clone(&sandbox_policy),
         Arc::clone(&cancel_flag),
+        Some(command_output.clone()),
     );
     tools.register(
         FnTool::new(
@@ -180,6 +183,7 @@ fn build_workspace_agent(
     .with_workspace(ws.clone())
     .with_checkpoints(checkpoints)
     .with_subagent_progress(subagent_progress)
+    .with_command_output(command_output)
     .with_cancel_signal(cancel_flag);
     if let Some((cp, cm, comp_model)) = registry.build_compactor_model() {
         agent = agent.with_labeled_compactor(cp, cm, comp_model);
@@ -221,11 +225,13 @@ fn is_terminal_event(
 struct CliStreamRenderer {
     active_kind: Option<StreamDeltaKind>,
     streamed_text_in_step: bool,
+    active_cmd_output: bool,
 }
 
 impl CliStreamRenderer {
     fn end_stream_line(&mut self) {
-        if self.active_kind.take().is_some() {
+        if self.active_kind.take().is_some() || self.active_cmd_output {
+            self.active_cmd_output = false;
             println!();
             let _ = io::stdout().flush();
         }
@@ -297,6 +303,16 @@ impl CliStreamRenderer {
                     println!("Stopped after {steps} steps: {stop_reason:?}");
                 }
                 self.streamed_text_in_step = false;
+            }
+            Event::ToolOutputDelta { chunk, .. } => {
+                if !chunk.is_empty() {
+                    if self.active_kind.take().is_some() {
+                        println!();
+                    }
+                    print!("{chunk}");
+                    let _ = io::stdout().flush();
+                    self.active_cmd_output = !chunk.ends_with('\n');
+                }
             }
             _ => {
                 self.end_stream_line();

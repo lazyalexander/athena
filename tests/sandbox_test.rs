@@ -7,10 +7,12 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use athena::{
-    Agent, AgentConfig, ConversationHistory, JsonlSessionStore, Message, Model, ModelOutput,
-    NetworkAccess, Op, PermissionMode, SandboxMode, SandboxPolicy, SandboxRunner, SessionManager,
-    SessionMeta, SessionStore, ToolCall, ToolRegistry, ToolSpec, Workspace, build_seatbelt_profile,
-    now_millis, register_sandbox_tools, register_workspace_tools,
+    Agent, AgentConfig, AgentEvent, CommandOutputHub, ConversationHistory, Event,
+    JsonlSessionStore, Message, Model, ModelOutput, NetworkAccess, Op, PermissionMode,
+    PermissionPolicy, SandboxMode, SandboxPolicy, SandboxRunner, SessionManager, SessionMeta,
+    SessionStore, ToolCall, ToolRegistry, ToolRisk, ToolSpec, Workspace, build_seatbelt_profile,
+    is_sandbox_escalation, now_millis, register_sandbox_tools, register_sandbox_tools_with_stream,
+    register_workspace_tools,
 };
 
 fn temp_dir(prefix: &str) -> PathBuf {
@@ -440,4 +442,180 @@ fn macos_seatbelt_restricts_mach_lookup_allowlist() {
     assert!(res.stdout.contains("git version"));
 
     let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn default_timeout_is_relaxed_to_two_minutes() {
+    let policy = SandboxPolicy::for_workspace(".");
+    assert_eq!(policy.default_timeout_ms, 120_000);
+}
+
+#[test]
+fn bypass_sandbox_always_requires_approval_and_is_never_learned_by_allow_session() {
+    let mut policy = PermissionPolicy::default();
+    let call = ToolCall {
+        id: "esc_1".into(),
+        name: "run_command".into(),
+        args: r#"{"command":"ls","bypass_sandbox":true,"escalation_reason":"need host access"}"#
+            .into(),
+    };
+    assert_eq!(
+        is_sandbox_escalation(&call).as_deref(),
+        Some("need host access")
+    );
+
+    let (ask, reason) = policy.needs_approval(PermissionMode::WhenNecessary, ToolRisk::Sensitive, &call);
+    assert!(ask);
+    assert!(reason.contains("OUT-OF-SANDBOX ESCALATION"));
+    assert!(reason.contains("need host access"));
+
+    // AllowSession must refuse to learn out-of-sandbox escalation.
+    assert!(policy.record_session_allow(&call).is_none());
+
+    // Subsequent identical escalation must still require approval.
+    let (ask_again, _) =
+        policy.needs_approval(PermissionMode::WhenNecessary, ToolRisk::Sensitive, &call);
+    assert!(ask_again);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn single_command_bypass_sandbox_runs_full_access_without_mutating_policy() {
+    let dir = temp_dir("athena_sb_escalate");
+    let outside = temp_dir("athena_sb_outside");
+    let marker = outside.join("allowed_once.txt");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let policy = SandboxPolicy::for_workspace(&dir).shared();
+
+    let mut tools = ToolRegistry::new();
+    register_sandbox_tools(&mut tools, Arc::clone(&policy), Arc::clone(&cancel));
+
+    // 1. Without bypass_sandbox, writing outside workspace is blocked by Seatbelt.
+    let blocked = tools.execute(&ToolCall {
+        id: "c1".into(),
+        name: "run_command".into(),
+        args: serde_json::json!({
+            "command": format!("echo no > '{}'", marker.display())
+        })
+        .to_string(),
+    });
+    assert!(blocked.output.contains("blocked by sandbox policy"));
+    assert!(blocked.output.contains("bypass_sandbox"));
+    assert!(!marker.exists());
+
+    // 2. With bypass_sandbox: true, this single command runs with full_access.
+    let escalated = tools.execute(&ToolCall {
+        id: "c2".into(),
+        name: "run_command".into(),
+        args: serde_json::json!({
+            "command": format!("echo yes > '{}'", marker.display()),
+            "bypass_sandbox": true,
+            "escalation_reason": "install test marker outside workspace"
+        })
+        .to_string(),
+    });
+    assert!(escalated.output.contains("none (full_access)"), "{}", escalated.output);
+    assert!(marker.exists());
+
+    // 3. Shared session policy remains untouched (WorkspaceWrite + Denied).
+    let guard = policy.lock().unwrap();
+    assert_eq!(guard.mode, SandboxMode::WorkspaceWrite);
+    assert_eq!(guard.network, NetworkAccess::Denied);
+    drop(guard);
+
+    // 4. Subsequent command without bypass_sandbox runs back inside Seatbelt.
+    let marker2 = outside.join("still_blocked.txt");
+    let after = tools.execute(&ToolCall {
+        id: "c3".into(),
+        name: "run_command".into(),
+        args: serde_json::json!({
+            "command": format!("echo no > '{}'", marker2.display())
+        })
+        .to_string(),
+    });
+    assert!(after.output.contains("macos-seatbelt:ws/net=denied"), "{}", after.output);
+    assert!(!marker2.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn run_command_streams_live_tool_output_delta_and_wire_serializes_it() {
+    let dir = temp_dir("athena_sb_stream");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let policy = SandboxPolicy::for_workspace(&dir).shared();
+    let cmd_hub = CommandOutputHub::default();
+
+    let mut tools = ToolRegistry::new();
+    register_sandbox_tools_with_stream(
+        &mut tools,
+        Arc::clone(&policy),
+        Arc::clone(&cancel),
+        Some(cmd_hub.clone()),
+    );
+
+    let model = CmdTestModel {
+        responses: VecDeque::from(vec![
+            Ok(ModelOutput::with_tools(
+                "",
+                vec![ToolCall {
+                    id: "stream_1".into(),
+                    name: "run_command".into(),
+                    args: r#"{"command":"echo line_one; sleep 0.05; echo line_two","bypass_sandbox":true}"#.into(),
+                }],
+            )),
+            Ok(ModelOutput::text("stream done")),
+        ]),
+        observed_tool_outputs: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let mut agent = Agent::new(
+        model,
+        tools,
+        AgentConfig {
+            permission_mode: PermissionMode::Never,
+            ..AgentConfig::default()
+        },
+    )
+    .with_command_output(cmd_hub)
+    .with_cancel_signal(cancel);
+
+    let mut chunks = Vec::new();
+    let out = agent
+        .prompt_with_events("stream", |ev| {
+            if let AgentEvent::ToolOutputDelta {
+                call_id,
+                stream,
+                chunk,
+                ..
+            } = ev
+            {
+                assert_eq!(call_id, "stream_1");
+                assert_eq!(stream, "stdout");
+                chunks.push(chunk);
+            }
+        })
+        .unwrap();
+
+    assert_eq!(out.reply, "stream done");
+    let combined = chunks.join("");
+    assert!(combined.contains("line_one"), "chunks={chunks:?}");
+    assert!(combined.contains("line_two"), "chunks={chunks:?}");
+
+    let wire_json = athena::wire::event_to_json(&Event::ToolOutputDelta {
+        op_id: "op_1".into(),
+        step: 1,
+        call_id: "stream_1".into(),
+        tool_name: "run_command".into(),
+        stream: "stdout".into(),
+        chunk: "hello\n".into(),
+    });
+    let parsed: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
+    assert_eq!(parsed["type"], "tool_output_delta");
+    assert_eq!(parsed["call_id"], "stream_1");
+    assert_eq!(parsed["stream"], "stdout");
+    assert_eq!(parsed["chunk"], "hello\n");
+
+    let _ = fs::remove_dir_all(&dir);
 }

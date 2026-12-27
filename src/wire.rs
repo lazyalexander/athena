@@ -22,6 +22,7 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::ApprovalResolved { .. } => "approval_resolved",
         Event::ToolStarted { .. } => "tool_started",
         Event::ToolFinished { .. } => "tool_finished",
+        Event::ToolOutputDelta { .. } => "tool_output_delta",
         Event::SubagentProgress { .. } => "subagent_progress",
         Event::CompactionStarted { .. } => "compaction_started",
         Event::CompactionCompleted { .. } => "compaction_completed",
@@ -250,6 +251,27 @@ pub fn event_to_json(event: &Event) -> String {
             out.push(',');
             push_key(&mut out, "result");
             push_tool_result(&mut out, result);
+        }
+        Event::ToolOutputDelta {
+            op_id,
+            step,
+            call_id,
+            tool_name,
+            stream,
+            chunk,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+            out.push(',');
+            push_kv_str(&mut out, "call_id", call_id);
+            out.push(',');
+            push_kv_str(&mut out, "tool_name", tool_name);
+            out.push(',');
+            push_kv_str(&mut out, "stream", stream);
+            out.push(',');
+            push_kv_str(&mut out, "chunk", chunk);
         }
         Event::SubagentProgress {
             op_id,

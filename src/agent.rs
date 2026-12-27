@@ -14,7 +14,9 @@ use crate::memory::MemorySnapshot;
 use crate::model::Model;
 use crate::permissions::{PermissionPolicy, SharedPermissionPolicy};
 use crate::project_doc::ProjectDocBundle;
-use crate::sandbox::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy};
+use crate::sandbox::{
+    CommandOutputHub, NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy,
+};
 use crate::skills::{SkillRegistry, SkillScope, SkillSpec};
 use crate::subagent::SubagentProgressHub;
 use crate::tool::ToolRegistry;
@@ -45,6 +47,7 @@ pub struct Agent<M: Model> {
     workspace: Option<Workspace>,
     checkpoints: Option<SharedCheckpoints>,
     subagent_progress: Option<SubagentProgressHub>,
+    command_output: Option<CommandOutputHub>,
     cancel_flag: Arc<AtomicBool>,
     compaction_config: CompactionConfig,
     compactor_override: Option<BoxedCompactor>,
@@ -72,6 +75,7 @@ impl<M: Model> Agent<M> {
             workspace: None,
             checkpoints: None,
             subagent_progress: None,
+            command_output: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
@@ -124,6 +128,7 @@ impl<M: Model> Agent<M> {
             workspace: None,
             checkpoints: None,
             subagent_progress: None,
+            command_output: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
@@ -200,6 +205,11 @@ impl<M: Model> Agent<M> {
 
     pub fn with_subagent_progress(mut self, hub: SubagentProgressHub) -> Self {
         self.subagent_progress = Some(hub);
+        self
+    }
+
+    pub fn with_command_output(mut self, hub: CommandOutputHub) -> Self {
+        self.command_output = Some(hub);
         self
     }
 
@@ -453,6 +463,7 @@ impl<M: Model> Agent<M> {
                 Some(&self.permission_policy),
                 preview_opt,
                 self.subagent_progress.as_ref(),
+                self.command_output.as_ref(),
             )
         };
 
@@ -486,6 +497,7 @@ impl<M: Model> Agent<M> {
                     Some(&self.permission_policy),
                     preview_opt,
                     self.subagent_progress.as_ref(),
+                    self.command_output.as_ref(),
                 )
             };
             if let Some(cp) = &self.checkpoints
