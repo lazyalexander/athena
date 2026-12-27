@@ -86,14 +86,15 @@ pub use skills::{
 pub use subagent::{
     READONLY_TOOL_ALLOWLIST, SharedSubagentStore, SubagentConfig, SubagentModelFactory,
     SubagentOutcome, SubagentProfile, SubagentProgress, SubagentProgressHub, SubagentRegistry,
-    SubagentScope, SubagentStore, register_subagent_tool, register_subagent_tool_with_options,
-    run_readonly_subagent, run_subagent_with_profile,
+    SubagentScope, SubagentStore, WorktreeWorkerOutcome, register_subagent_tool,
+    register_subagent_tool_with_options, register_worktree_worker_tool, run_readonly_subagent,
+    run_subagent_with_profile, run_worktree_worker,
 };
 pub use thread_manager::{
     TaskContext, ThreadKind, ThreadManager, ThreadManagerConfig, ThreadSnapshot, ThreadState,
     Threader,
 };
-pub use tool::{FnTool, Tool, ToolRegistry};
+pub use tool::{DEFAULT_MAX_TOOL_OUTPUT_CHARS, FnTool, Tool, ToolRegistry};
 pub use types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, ModelOutput, PermissionMode,
     Role, StopReason, StreamDeltaKind, TokenUsage, ToolCall, ToolResult, ToolRisk, ToolSpec,

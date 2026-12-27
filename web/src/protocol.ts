@@ -159,6 +159,7 @@ export type ProtocolEvent =
       tools: ToolSpec[];
     }
   | { type: "permission_mode_changed"; op_id: string; mode: PermissionMode }
+  | { type: "plan_mode_changed"; op_id: string; enabled: boolean }
   | { type: "model_changed"; op_id: string; provider: string; model: string }
   | { type: "sandbox_changed"; op_id: string; mode: SandboxMode; network: NetworkAccess }
   | { type: "session_locked"; session_id: string; locked_by: string }
@@ -262,6 +263,7 @@ export type ProtocolEvent =
 const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "session_ready",
   "permission_mode_changed",
+  "plan_mode_changed",
   "model_changed",
   "sandbox_changed",
   "session_locked",

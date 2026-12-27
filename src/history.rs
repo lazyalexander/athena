@@ -10,7 +10,7 @@ use crate::compaction::{
     CompactionConfig, TurnGroup, estimate_message_tokens, estimate_messages_tokens,
     group_turn_entries, prune_tool_outputs,
 };
-use crate::context::{EnvironmentContext, render_environment_update};
+use crate::context::{EnvironmentContext, render_environment_update, render_plan_mode_update};
 use crate::fs_atomic::atomic_write_file;
 use crate::memory::MemorySnapshot;
 use crate::sandbox::{NetworkAccess, SandboxMode};
@@ -66,6 +66,9 @@ pub enum HistoryEntryKind {
     },
     PermissionChange {
         mode: PermissionMode,
+    },
+    PlanModeChange {
+        enabled: bool,
     },
     SandboxChange {
         mode: SandboxMode,
@@ -618,6 +621,27 @@ impl ConversationHistory {
         Ok(())
     }
 
+    pub fn record_plan_mode_change(
+        &mut self,
+        enabled: bool,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        let entry = self.make_entry(provider, model, HistoryEntryKind::PlanModeChange { enabled });
+        self.store.append_entry(&self.session_id, &entry)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn latest_plan_mode(&self) -> Option<bool> {
+        for entry in self.active_entries().iter().rev() {
+            if let HistoryEntryKind::PlanModeChange { enabled } = entry.kind {
+                return Some(enabled);
+            }
+        }
+        None
+    }
+
     pub fn record_sandbox_change(
         &mut self,
         mode: SandboxMode,
@@ -923,6 +947,7 @@ impl ConversationHistory {
         if let Some(env_ctx) = proj_ctx.env_context {
             let mut sb_override: Option<(SandboxMode, NetworkAccess)> = None;
             let mut perm_override: Option<PermissionMode> = None;
+            let mut plan_override: Option<bool> = None;
             for entry in pre_slice {
                 match entry.kind {
                     HistoryEntryKind::SandboxChange { mode, network } => {
@@ -931,10 +956,13 @@ impl ConversationHistory {
                     HistoryEntryKind::PermissionChange { mode } => {
                         perm_override = Some(mode);
                     }
+                    HistoryEntryKind::PlanModeChange { enabled } => {
+                        plan_override = Some(enabled);
+                    }
                     _ => {}
                 }
             }
-            sys_parts.push(env_ctx.render_with_overrides(sb_override, perm_override));
+            sys_parts.push(env_ctx.render_with_state(sb_override, perm_override, plan_override));
         }
         if let Some(reg) = skills {
             if let Some(catalog) = reg.render_static_catalog() {
@@ -1063,6 +1091,20 @@ impl ConversationHistory {
                     )));
                     raw_msgs.push(Message::assistant(
                         "Acknowledged permission mode update.".to_string(),
+                        Vec::new(),
+                    ));
+                }
+                HistoryEntryKind::PlanModeChange { enabled }
+                    if proj_ctx.env_context.is_some() =>
+                {
+                    raw_msgs.push(Message::user(render_plan_mode_update(*enabled)));
+                    raw_msgs.push(Message::assistant(
+                        if *enabled {
+                            "Acknowledged Plan Mode enabled (read-only planning active)."
+                        } else {
+                            "Acknowledged Plan Mode disabled (normal execution resumed)."
+                        }
+                        .to_string(),
                         Vec::new(),
                     ));
                 }

@@ -112,8 +112,18 @@ impl EnvironmentContext {
         sandbox: Option<(SandboxMode, NetworkAccess)>,
         permission: Option<PermissionMode>,
     ) -> String {
+        self.render_with_state(sandbox, permission, None)
+    }
+
+    pub fn render_with_state(
+        &self,
+        sandbox: Option<(SandboxMode, NetworkAccess)>,
+        permission: Option<PermissionMode>,
+        plan_mode: Option<bool>,
+    ) -> String {
         let (sb_mode, net_access) = sandbox.unwrap_or((self.sandbox_mode, self.network_access));
         let perm_mode = permission.unwrap_or(self.permission_mode);
+        let plan_on = plan_mode.unwrap_or(false);
 
         let mut lines = vec![
             "<environment_context>".to_string(),
@@ -123,6 +133,7 @@ impl EnvironmentContext {
             format!("  <sandbox_mode>{}</sandbox_mode>", sb_mode.as_str()),
             format!("  <network_access>{}</network_access>", net_access.as_str()),
             format!("  <permission_mode>{}</permission_mode>", perm_mode.as_str()),
+            format!("  <plan_mode>{}</plan_mode>", if plan_on { "on" } else { "off" }),
             "  <sandbox_escalation>supported (pass bypass_sandbox=true and escalation_reason to run_command for single-command user approval)</sandbox_escalation>".to_string(),
         ];
 
@@ -161,6 +172,12 @@ pub fn render_environment_update(
         "[Environment update]\n<environment_update {} />",
         attrs.join(" ")
     )
+}
+
+/// Renders a compact append-only runtime update emitted when Plan Mode toggles mid-session.
+pub fn render_plan_mode_update(enabled: bool) -> String {
+    let state = if enabled { "on" } else { "off" };
+    format!("[Environment update]\n<environment_update plan_mode=\"{state}\" />")
 }
 
 fn escape_xml_text(raw: &str) -> String {

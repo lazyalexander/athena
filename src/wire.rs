@@ -12,6 +12,7 @@ pub fn event_type(event: &Event) -> &'static str {
     match event {
         Event::SessionReady { .. } => "session_ready",
         Event::PermissionModeChanged { .. } => "permission_mode_changed",
+        Event::PlanModeChanged { .. } => "plan_mode_changed",
         Event::ModelChanged { .. } => "model_changed",
         Event::SandboxChanged { .. } => "sandbox_changed",
         Event::TurnStarted { .. } => "turn_started",
@@ -129,6 +130,12 @@ pub fn event_to_json(event: &Event) -> String {
             push_kv_str(&mut out, "op_id", op_id);
             out.push(',');
             push_kv_str(&mut out, "mode", mode.as_str());
+        }
+        Event::PlanModeChanged { op_id, enabled } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_bool(&mut out, "enabled", *enabled);
         }
         Event::ModelChanged {
             op_id,

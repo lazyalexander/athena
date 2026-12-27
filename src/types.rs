@@ -142,6 +142,8 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_is_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +158,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            tool_is_error: false,
             reasoning: None,
             reasoning_signature: None,
         }
@@ -168,6 +171,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            tool_is_error: false,
             reasoning: None,
             reasoning_signature: None,
         }
@@ -180,6 +184,7 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             tool_name: None,
+            tool_is_error: false,
             reasoning: None,
             reasoning_signature: None,
         }
@@ -207,6 +212,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: Some(result.call_id.clone()),
             tool_name: Some(result.name.clone()),
+            tool_is_error: result.is_error,
             reasoning: None,
             reasoning_signature: None,
         }
@@ -426,6 +432,7 @@ pub struct AgentConfig {
     pub max_steps: usize,
     pub permission_mode: PermissionMode,
     pub max_parallel_tools: usize,
+    pub plan_mode: bool,
 }
 
 impl Default for AgentConfig {
@@ -435,6 +442,7 @@ impl Default for AgentConfig {
             max_steps: 32,
             permission_mode: PermissionMode::WhenNecessary,
             max_parallel_tools: 4,
+            plan_mode: false,
         }
     }
 }

@@ -12,7 +12,7 @@ use crate::subagent::SubagentProgressHub;
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, Role, StopReason,
-    StreamDeltaKind, TokenUsage, ToolCall, ToolResult, TurnOutcome, needs_approval,
+    StreamDeltaKind, TokenUsage, ToolCall, ToolResult, ToolRisk, TurnOutcome, needs_approval,
 };
 
 static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -336,6 +336,31 @@ where
                 return Err(AgentError::Interrupted);
             }
             let call = &output.tool_calls[idx];
+
+            // Kernel-enforced Plan Mode blocks every sensitive/mutating tool regardless of
+            // PermissionMode or prefix allowlists.
+            if config.plan_mode && tools.risk_of(&call.name) == ToolRisk::Sensitive {
+                on_event(AgentEvent::ToolStart {
+                    step,
+                    call: call.clone(),
+                });
+                let result = ToolResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: "blocked by Plan Mode (read-only planning active). Present your implementation plan to the user and wait for them to exit Plan Mode (/plan off) before modifying files or running commands.".to_string(),
+                    is_error: true,
+                };
+                on_event(AgentEvent::ToolEnd {
+                    step,
+                    result: result.clone(),
+                });
+                let tool_msg = Message::tool_result(&result);
+                history.push(tool_msg.clone());
+                on_message(&tool_msg);
+                idx += 1;
+                continue;
+            }
+
             let (must_ask, mut reason) = eval_approval(call);
 
             if config.max_parallel_tools > 1 && !must_ask && tools.is_parallel_safe(&call.name) {
@@ -489,7 +514,7 @@ where
     F: FnMut(AgentEvent),
 {
     if let Some(hub) = progress_hub
-        && call.name == "spawn_subagent"
+        && matches!(call.name.as_str(), "spawn_subagent" | "spawn_worker")
     {
         let mut results = execute_tool_batch_with_progress(
             tools,
@@ -556,7 +581,9 @@ fn execute_tool_batch_with_progress<F>(
 where
     F: FnMut(AgentEvent),
 {
-    let has_subagent = chunk.iter().any(|c| c.name == "spawn_subagent");
+    let has_subagent = chunk
+        .iter()
+        .any(|c| matches!(c.name.as_str(), "spawn_subagent" | "spawn_worker"));
     if let Some(hub) = progress_hub
         && has_subagent
     {

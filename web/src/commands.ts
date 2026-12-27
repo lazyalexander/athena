@@ -31,6 +31,13 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: true,
   },
   {
+    name: "plan",
+    usage: "/plan <on|off>",
+    description: "Toggle read-only Plan Mode (blocks all mutating/sensitive tools)",
+    takesArgs: true,
+    needsLock: true,
+  },
+  {
     name: "sandbox",
     usage: "/sandbox [ro|ws|off] [net:<denied|localhost|allowed>]",
     description: "Show or set macOS Seatbelt sandbox & network policy (alias: /sb)",

@@ -3,9 +3,10 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,13 +17,18 @@ use crate::history::ConversationHistory;
 use crate::memory::{MemoryStore, register_memory_tools};
 use crate::model::Model;
 use crate::project_doc::ProjectDocBundle;
+use crate::sandbox::{SandboxPolicy, register_sandbox_tools};
 use crate::skills::{SkillRegistry, register_skill_tool};
 use crate::tool::{FnTool, ToolRegistry};
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, PermissionMode, StopReason, TokenUsage,
     ToolCall,
 };
-use crate::workspace::{Workspace, register_readonly_workspace_tools};
+use crate::workspace::{
+    Workspace, register_readonly_workspace_tools, register_workspace_tools_with_options,
+};
+
+static NEXT_WORKTREE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_SUBAGENT_MAX_STEPS: usize = 12;
 pub const MAX_SUBAGENT_STEPS: usize = 24;
@@ -717,6 +723,7 @@ pub fn run_subagent_with_profile(
         max_steps: profile.max_steps.clamp(1, MAX_SUBAGENT_STEPS),
         permission_mode: PermissionMode::Never,
         max_parallel_tools: max_parallel_tools.max(1),
+        plan_mode: false,
     };
 
     let mut agent =
@@ -1106,4 +1113,278 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         .map(|(i, _)| i)
         .unwrap_or(text.len());
     format!("{}\n\n[truncated to {max_chars} chars]", &text[..cut])
+}
+
+/// Summary outcome returned from a writable subagent executed inside an isolated Git worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeWorkerOutcome {
+    pub reply: String,
+    pub worktree_path: String,
+    pub diff_stat: String,
+    pub diff_preview: String,
+    pub steps: usize,
+    pub stop_reason: StopReason,
+    pub usage: TokenUsage,
+    pub kept_worktree: bool,
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {} failed: {}", args.join(" "), stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Executes a writable worker subagent inside a detached temporary Git worktree so changes
+/// never touch the main working tree until explicitly inspected and applied.
+#[allow(clippy::too_many_arguments)]
+pub fn run_worktree_worker(
+    model: Box<dyn Model + Send>,
+    task: &str,
+    workspace: &Workspace,
+    project_docs: Option<ProjectDocBundle>,
+    cancel_flag: Arc<AtomicBool>,
+    max_steps: usize,
+    max_parallel_tools: usize,
+    progress_hub: Option<&SubagentProgressHub>,
+) -> Result<WorktreeWorkerOutcome, AgentError> {
+    let repo_root_raw = run_git(&workspace.root, &["rev-parse", "--show-toplevel"])
+        .map_err(|e| AgentError::InvalidConfig(format!("spawn_worker requires a git repository: {e}")))?;
+    let repo_root = PathBuf::from(repo_root_raw.trim());
+
+    let seq = NEXT_WORKTREE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let wt_path = std::env::temp_dir().join(format!(
+        "athena_wt_{}_{}_{}",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+    let wt_str = wt_path.display().to_string();
+    let worker_id = format!("wt_{seq}");
+
+    run_git(
+        &repo_root,
+        &["worktree", "add", "--detach", &wt_str, "HEAD"],
+    )
+    .map_err(|e| AgentError::InvalidConfig(format!("failed to create git worktree: {e}")))?;
+
+    let wt_ws = Workspace::open(&worker_id, &wt_path).map_err(|e| {
+        let _ = run_git(&repo_root, &["worktree", "remove", "--force", &wt_str]);
+        AgentError::InvalidConfig(e)
+    })?;
+    let sb_policy = SandboxPolicy::for_workspace(&wt_ws.root).shared();
+    let mut tools = ToolRegistry::new();
+    register_workspace_tools_with_options(&mut tools, wt_ws.clone(), Some(sb_policy.clone()), None);
+    register_sandbox_tools(&mut tools, sb_policy, Arc::clone(&cancel_flag));
+
+    let agent_cfg = AgentConfig {
+        system_prompt: concat!(
+            "You are an isolated Athena writable `worker` subagent operating inside a detached Git worktree. ",
+            "Make only the minimal changes required by the task and verify when practical. ",
+            "Return a concise summary of what you changed and any remaining issues."
+        )
+        .to_string(),
+        max_steps: max_steps.clamp(1, MAX_SUBAGENT_STEPS),
+        permission_mode: PermissionMode::Never,
+        max_parallel_tools: max_parallel_tools.max(1),
+        plan_mode: false,
+    };
+
+    let mut agent = Agent::new(model, tools, agent_cfg)
+        .with_workspace(wt_ws)
+        .with_cancel_signal(Arc::clone(&cancel_flag));
+    if let Some(docs) = project_docs {
+        agent = agent.with_project_docs(docs);
+    }
+
+    if let Some(hub) = progress_hub {
+        hub.emit(SubagentProgress {
+            subagent_id: worker_id.clone(),
+            profile: "worker".to_string(),
+            phase: "started".to_string(),
+            step: 0,
+            detail: compact_detail(task, 100),
+        });
+    }
+
+    let mut gate = SubagentCancelGate(cancel_flag);
+    let res = agent.prompt_with_gate(
+        task,
+        |ev| {
+            let Some(hub) = progress_hub else {
+                return;
+            };
+            match ev {
+                AgentEvent::ToolStart { step, call } => hub.emit(SubagentProgress {
+                    subagent_id: worker_id.clone(),
+                    profile: "worker".to_string(),
+                    phase: "tool_start".to_string(),
+                    step,
+                    detail: format!("{}({})", call.name, compact_detail(&call.args, 80)),
+                }),
+                AgentEvent::ToolEnd { step, result } => hub.emit(SubagentProgress {
+                    subagent_id: worker_id.clone(),
+                    profile: "worker".to_string(),
+                    phase: if result.is_error {
+                        "tool_error".to_string()
+                    } else {
+                        "tool_done".to_string()
+                    },
+                    step,
+                    detail: result.name,
+                }),
+                _ => {}
+            }
+        },
+        &mut gate,
+    );
+
+    let status_out = run_git(&wt_path, &["status", "--short"]).unwrap_or_default();
+    let has_changes = !status_out.trim().is_empty();
+    let diff_stat = if has_changes {
+        let mut s = run_git(&wt_path, &["diff", "--stat"]).unwrap_or_default();
+        if !status_out.trim().is_empty() {
+            if !s.trim().is_empty() {
+                s.push('\n');
+            }
+            s.push_str(status_out.trim_end());
+        }
+        s.trim().to_string()
+    } else {
+        String::new()
+    };
+    let diff_preview = if has_changes {
+        let raw_diff = run_git(&wt_path, &["diff"]).unwrap_or_default();
+        truncate_chars(&raw_diff, 8_000)
+    } else {
+        String::new()
+    };
+
+    let kept_worktree = has_changes;
+    if !kept_worktree {
+        let _ = run_git(&repo_root, &["worktree", "remove", "--force", &wt_str]);
+    }
+
+    match res {
+        Ok(outcome) => {
+            if let Some(hub) = progress_hub {
+                hub.emit(SubagentProgress {
+                    subagent_id: worker_id,
+                    profile: "worker".to_string(),
+                    phase: "completed".to_string(),
+                    step: outcome.steps,
+                    detail: if kept_worktree {
+                        format!("changes saved in {wt_str}")
+                    } else {
+                        "no changes (worktree cleaned)".to_string()
+                    },
+                });
+            }
+            Ok(WorktreeWorkerOutcome {
+                reply: truncate_chars(&outcome.reply, DEFAULT_SUBAGENT_MAX_OUTPUT_CHARS),
+                worktree_path: wt_str,
+                diff_stat,
+                diff_preview,
+                steps: outcome.steps,
+                stop_reason: outcome.stop_reason,
+                usage: outcome.usage,
+                kept_worktree,
+            })
+        }
+        Err(err) => {
+            if let Some(hub) = progress_hub {
+                hub.emit(SubagentProgress {
+                    subagent_id: worker_id,
+                    profile: "worker".to_string(),
+                    phase: "error".to_string(),
+                    step: 0,
+                    detail: compact_detail(&err.to_string(), 100),
+                });
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Registers the `spawn_worker` tool as `ToolRisk::Sensitive` so it automatically obeys
+/// Plan Mode blocking and interactive user approval.
+#[allow(clippy::too_many_arguments)]
+pub fn register_worktree_worker_tool(
+    tools: &mut ToolRegistry,
+    workspace: Workspace,
+    model_factory: SubagentModelFactory,
+    project_docs: Option<ProjectDocBundle>,
+    cancel_flag: Arc<AtomicBool>,
+    default_max_steps: usize,
+    max_parallel_tools: usize,
+    progress_hub: Option<SubagentProgressHub>,
+) {
+    tools.register(
+        FnTool::sensitive(
+            "spawn_worker",
+            "Runs an isolated writable worker subagent inside a detached temporary Git worktree so main working tree files remain untouched until inspected/applied. Requires approval and is blocked in Plan Mode.",
+            move |args| {
+                let req = parse_subagent_args(args)?;
+                let steps = req.max_steps.unwrap_or(default_max_steps);
+                let prompt = match req.context {
+                    Some(ctx) if !ctx.is_empty() => format!("{}\n\nContext:\n{ctx}", req.task),
+                    _ => req.task,
+                };
+                let model = model_factory(req.provider.as_deref(), req.model.as_deref())?;
+                match run_worktree_worker(
+                    model,
+                    &prompt,
+                    &workspace,
+                    project_docs.clone(),
+                    Arc::clone(&cancel_flag),
+                    steps,
+                    max_parallel_tools,
+                    progress_hub.as_ref(),
+                ) {
+                    Ok(out) => {
+                        let stop = match out.stop_reason {
+                            StopReason::FinalAnswer => "final_answer",
+                            StopReason::MaxStepsReached => "max_steps_reached",
+                        };
+                        let mut parts = vec![if out.reply.trim().is_empty() {
+                            "(worker produced an empty reply)".to_string()
+                        } else {
+                            out.reply
+                        }];
+                        if out.kept_worktree {
+                            parts.push(format!("Worktree: {}", out.worktree_path));
+                            if !out.diff_stat.is_empty() {
+                                parts.push(format!("Status/Stat:\n{}", out.diff_stat));
+                            }
+                            if !out.diff_preview.trim().is_empty() {
+                                parts.push(format!("Diff:\n{}", out.diff_preview.trim_end()));
+                            }
+                        } else {
+                            parts.push("Worktree: (no changes; cleaned up automatically)".to_string());
+                        }
+                        parts.push(format!(
+                            "[worker: steps={}, stop={stop}, tokens=in:{}/out:{}]",
+                            out.steps, out.usage.prompt_tokens, out.usage.completion_tokens
+                        ));
+                        Ok(parts.join("\n\n"))
+                    }
+                    Err(AgentError::Interrupted) => Err("worker interrupted".to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
+            },
+        )
+        .with_parameters(
+            r#"{"type":"object","properties":{"task":{"type":"string","description":"Self-contained implementation task for the isolated Git worktree worker"},"context":{"type":"string","description":"Optional extra context or constraints"},"max_steps":{"type":"integer","description":"Optional step budget (1-24, default: 12)"},"provider":{"type":"string","description":"Optional provider override"},"model":{"type":"string","description":"Optional model override"}},"required":["task"]}"#,
+        ),
+    );
 }

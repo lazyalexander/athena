@@ -539,6 +539,17 @@ impl Workspace {
         let ctx_lines = context_lines.min(5);
         let start = self.resolve_inside(rel_dir)?;
         let pat = file_pattern.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(rg_out) = self.try_ripgrep(
+            query,
+            &start,
+            pat,
+            case_sensitive,
+            ctx_lines,
+            use_pattern,
+            respect_gitignore,
+        ) {
+            return Ok(rg_out);
+        }
         let ignore = if respect_gitignore {
             Some(GitIgnoreMatcher::for_workspace(&self.root))
         } else {
@@ -1009,6 +1020,81 @@ fn truncate_snippet(s: &str, max_chars: usize) -> String {
     }
 }
 
+impl Workspace {
+    #[allow(clippy::too_many_arguments)]
+    fn try_ripgrep(
+        &self,
+        query: &str,
+        start: &Path,
+        file_pattern: Option<&str>,
+        case_sensitive: bool,
+        context_lines: usize,
+        use_pattern: bool,
+        respect_gitignore: bool,
+    ) -> Option<String> {
+        let mut cmd = std::process::Command::new("rg");
+        cmd.arg("--no-heading")
+            .arg("--line-number")
+            .arg("--color=never")
+            .arg("--max-filesize")
+            .arg("2M")
+            .arg("--max-count")
+            .arg("200")
+            .arg("--hidden")
+            .arg("-g")
+            .arg("!.git/**");
+        if !respect_gitignore {
+            cmd.arg("--no-ignore");
+        }
+        if !use_pattern {
+            cmd.arg("-F");
+        }
+        if !case_sensitive {
+            cmd.arg("-i");
+        }
+        if context_lines > 0 {
+            cmd.arg("-C").arg(context_lines.to_string());
+        }
+        if let Some(glob) = file_pattern {
+            if glob.contains('*') || glob.contains('?') || glob.contains('[') {
+                cmd.arg("-g").arg(glob);
+            } else {
+                cmd.arg("-g").arg(format!("*{glob}*"));
+            }
+        }
+        cmd.arg("-e").arg(query).arg(start).current_dir(&self.root);
+
+        let output = cmd.output().ok()?;
+        let code = output.status.code()?;
+        if code == 1 {
+            return Some("(no matches)".to_string());
+        }
+        if code != 0 {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let root_prefix = format!("{}/", self.root.display());
+        let mut lines: Vec<String> = Vec::new();
+        let mut truncated = false;
+        for line in text.lines() {
+            if lines.len() >= 200 {
+                truncated = true;
+                break;
+            }
+            let cleaned = line.strip_prefix(&root_prefix).unwrap_or(line);
+            lines.push(cleaned.to_string());
+        }
+        if lines.is_empty() {
+            return Some("(no matches)".to_string());
+        }
+        let mut rendered = lines.join("\n");
+        if truncated {
+            rendered.push_str("\n... (truncated at 200 lines)");
+        }
+        Some(rendered)
+    }
+}
+
 fn is_protected_write_target(ws_root: &Path, target: &Path) -> bool {
     let Ok(rel) = target.strip_prefix(ws_root) else {
         return false;
@@ -1144,7 +1230,7 @@ pub fn register_readonly_workspace_tools(tools: &mut ToolRegistry, workspace: Wo
     tools.register(
         FnTool::new(
             "grep_files",
-            "Searches UTF-8 files inside the workspace (respecting .gitignore) with optional context_lines and simple pattern matching (^, $, |, *, ?).",
+            "Searches UTF-8 files inside the workspace (respecting .gitignore, using native ripgrep when available) with optional context_lines and regex/pattern matching.",
             move |args| {
                 let (query, path, file_pattern, case_sensitive, context_lines, use_pattern, respect_gitignore) =
                     extract_grep_args(args)?;
@@ -1379,6 +1465,7 @@ fn extract_grep_args(
             .unwrap_or(0);
         let use_pattern = map
             .get("use_pattern")
+            .or_else(|| map.get("regex"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let respect_gitignore = map

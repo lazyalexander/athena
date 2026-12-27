@@ -41,6 +41,10 @@ pub enum Op {
         id: String,
         mode: PermissionMode,
     },
+    SetPlanMode {
+        id: String,
+        enabled: bool,
+    },
     SetModel {
         id: String,
         provider: String,
@@ -89,6 +93,7 @@ impl Op {
         match self {
             Self::Prompt { id, .. }
             | Self::SetPermissionMode { id, .. }
+            | Self::SetPlanMode { id, .. }
             | Self::SetModel { id, .. }
             | Self::SetSandbox { id, .. }
             | Self::Reset { id }
@@ -138,6 +143,10 @@ pub enum Event {
     PermissionModeChanged {
         op_id: String,
         mode: PermissionMode,
+    },
+    PlanModeChanged {
+        op_id: String,
+        enabled: bool,
     },
     ModelChanged {
         op_id: String,
@@ -461,6 +470,11 @@ impl<M: Model> AgentSession<M> {
             Op::SetPermissionMode { id, mode } => {
                 self.agent.set_permission_mode(mode);
                 sink.emit(Event::PermissionModeChanged { op_id: id, mode });
+                SessionStatus::Active
+            }
+            Op::SetPlanMode { id, enabled } => {
+                self.agent.set_plan_mode(enabled);
+                sink.emit(Event::PlanModeChanged { op_id: id, enabled });
                 SessionStatus::Active
             }
             Op::SetModel {

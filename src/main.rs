@@ -59,7 +59,7 @@ use athena::{
     SubagentConfig, SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore,
     SwitchableModel, ToolRegistry, TurnCheckpointManager, WebServer, Workspace,
     register_mcp_tools, register_memory_tools, register_sandbox_tools_with_stream,
-    register_skill_tool, register_subagent_tool_with_options,
+    register_skill_tool, register_subagent_tool_with_options, register_worktree_worker_tool,
     register_workspace_tools_with_options,
 };
 
@@ -124,6 +124,7 @@ fn build_workspace_agent(
     let subagent_registry = SubagentRegistry::for_workspace(&ws.root);
     let subagent_store = SubagentStore::default().shared();
     let subagent_progress = SubagentProgressHub::default();
+    let worker_factory = Arc::clone(&subagent_model_factory);
     register_subagent_tool_with_options(
         &mut tools,
         ws.clone(),
@@ -135,6 +136,16 @@ fn build_workspace_agent(
         SubagentConfig::default(),
         subagent_registry,
         subagent_store,
+        Some(subagent_progress.clone()),
+    );
+    register_worktree_worker_tool(
+        &mut tools,
+        ws.clone(),
+        worker_factory,
+        Some(project_docs.clone()),
+        Arc::clone(&cancel_flag),
+        12,
+        default_config.max_parallel_tools,
         Some(subagent_progress.clone()),
     );
     let mcp_cfg = McpConfig::for_workspace(&ws.root);
@@ -206,6 +217,7 @@ fn is_terminal_event(
         }
         Event::TurnCompleted { .. }
         | Event::PermissionModeChanged { .. }
+        | Event::PlanModeChanged { .. }
         | Event::ModelChanged { .. }
         | Event::SandboxChanged { .. }
         | Event::SessionReset { .. }
@@ -339,6 +351,12 @@ fn render_tui_event(event: &Event) {
         }
         Event::PermissionModeChanged { mode, .. } => {
             println!("Permission mode set to: {}", mode.as_str());
+        }
+        Event::PlanModeChanged { enabled, .. } => {
+            println!(
+                "Plan mode set to: {}",
+                if *enabled { "on (read-only planning)" } else { "off (normal execution)" }
+            );
         }
         Event::ModelChanged {
             provider, model, ..
@@ -696,7 +714,7 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /agents, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /plan [on|off], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /agents, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
             );
             continue;
         }
@@ -921,6 +939,17 @@ fn main() {
                 continue;
             };
             Op::SetPermissionMode { id: op_id, mode }
+        } else if input == "/plan" || input.starts_with("/plan ") {
+            let raw = input.strip_prefix("/plan").unwrap_or("").trim().to_ascii_lowercase();
+            let enabled = match raw.as_str() {
+                "on" | "true" | "1" | "enable" => true,
+                "off" | "false" | "0" | "disable" => false,
+                _ => {
+                    println!("Usage: /plan <on|off>");
+                    continue;
+                }
+            };
+            Op::SetPlanMode { id: op_id, enabled }
         } else if let Some(raw_sb) = input.strip_prefix("/sandbox ") {
             let mut mode = None;
             let mut network = None;

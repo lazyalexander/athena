@@ -22,6 +22,13 @@ var SLASH_COMMANDS = [
     needsLock: true
   },
   {
+    name: "plan",
+    usage: "/plan <on|off>",
+    description: "Toggle read-only Plan Mode (blocks all mutating/sensitive tools)",
+    takesArgs: true,
+    needsLock: true
+  },
+  {
     name: "sandbox",
     usage: "/sandbox [ro|ws|off] [net:<denied|localhost|allowed>]",
     description: "Show or set macOS Seatbelt sandbox & network policy (alias: /sb)",
@@ -436,6 +443,7 @@ function iconForTool(toolName) {
 var EVENT_TYPES = [
   "session_ready",
   "permission_mode_changed",
+  "plan_mode_changed",
   "model_changed",
   "sandbox_changed",
   "session_locked",
@@ -1492,6 +1500,27 @@ Usage: /perm never | necessary | always`);
       appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${mode}`);
       return true;
     }
+    case "plan": {
+      const raw = parsed.args.trim().toLowerCase();
+      if (raw !== "on" && raw !== "off" && raw !== "true" && raw !== "false") {
+        appendNoticeCard("PLAN MODE", "Usage: /plan <on|off>");
+        return true;
+      }
+      const enabled = raw === "on" || raw === "true";
+      const res = await fetch("/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: activeSessionId,
+          client_id: clientId,
+          enabled: enabled ? "on" : "off"
+        })
+      });
+      if (!res.ok) {
+        appendNoticeCard("PLAN MODE ERROR", `Failed to toggle plan mode (HTTP ${res.status})`, true);
+      }
+      return true;
+    }
     case "sandbox": {
       if (!parsed.args) {
         appendNoticeCard("SANDBOX POLICY", `Current: mode=${currentSandboxMode}, network=${currentNetworkAccess}
@@ -1548,6 +1577,10 @@ function handleEvent(event) {
     case "permission_mode_changed": {
       currentPermissionMode = event.mode;
       updateSubbarMeta();
+      break;
+    }
+    case "plan_mode_changed": {
+      appendNoticeCard(event.enabled ? "PLAN MODE ON" : "PLAN MODE OFF", event.enabled ? "Read-only planning active: all mutating/sensitive tools are blocked until /plan off." : "Normal execution resumed.");
       break;
     }
     case "model_changed": {

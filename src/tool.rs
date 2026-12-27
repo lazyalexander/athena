@@ -5,6 +5,9 @@ use crate::types::{ToolCall, ToolResult, ToolRisk, ToolSpec};
 pub const DEFAULT_TOOL_PARAMETERS: &str =
     r#"{"type":"object","properties":{"input":{"type":"string","description":"Tool input"}}}"#;
 
+/// Default unified upper bound applied to any single tool output (head+tail truncated).
+pub const DEFAULT_MAX_TOOL_OUTPUT_CHARS: usize = 32_000;
+
 /// Minimal synchronous tool contract.
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
@@ -102,14 +105,28 @@ where
 }
 
 /// Registry holding tools in deterministic name order.
-#[derive(Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Box<dyn Tool>>,
+    max_output_chars: usize,
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self {
+            tools: BTreeMap::new(),
+            max_output_chars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+        }
+    }
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_output_chars(mut self, max_chars: usize) -> Self {
+        self.max_output_chars = max_chars.max(256);
+        self
     }
 
     pub fn register(&mut self, tool: impl Tool + 'static) {
@@ -153,8 +170,9 @@ impl ToolRegistry {
             .is_some_and(|tool| tool.risk() == ToolRisk::ReadOnly && tool.is_parallel_safe())
     }
 
-    /// Executes a tool call. Unknown tools and execution failures are returned as
-    /// error-flagged `ToolResult` observations so the model can recover.
+    /// Executes a tool call. Unknown tools, malformed/truncated JSON arguments, and execution
+    /// failures are returned as error-flagged `ToolResult` observations so the model can recover.
+    /// Outputs exceeding `max_output_chars` are head+tail truncated at UTF-8 char boundaries.
     pub fn execute(&self, call: &ToolCall) -> ToolResult {
         let Some(tool) = self.tools.get(&call.name) else {
             return ToolResult {
@@ -165,19 +183,63 @@ impl ToolRegistry {
             };
         };
 
+        let trimmed_args = call.args.trim();
+        if trimmed_args.starts_with('{')
+            && let Err(err) = serde_json::from_str::<serde_json::Value>(trimmed_args)
+        {
+            return ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: format!(
+                    "invalid or truncated JSON tool arguments ({err}). Retry the tool call with a complete, valid JSON object."
+                ),
+                is_error: true,
+            };
+        }
+
         match tool.execute(&call.args) {
             Ok(output) => ToolResult {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
-                output,
+                output: truncate_tool_output_head_tail(&output, self.max_output_chars),
                 is_error: false,
             },
             Err(err) => ToolResult {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
-                output: format!("tool error: {err}"),
+                output: truncate_tool_output_head_tail(
+                    &format!("tool error: {err}"),
+                    self.max_output_chars,
+                ),
                 is_error: true,
             },
         }
     }
+}
+
+fn truncate_tool_output_head_tail(output: &str, max_chars: usize) -> String {
+    let total = output.chars().count();
+    if total <= max_chars {
+        return output.to_string();
+    }
+    let head_chars = (max_chars * 70) / 100;
+    let tail_chars = (max_chars * 25) / 100;
+    let omitted = total.saturating_sub(head_chars + tail_chars);
+
+    let head_end = output
+        .char_indices()
+        .nth(head_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(output.len());
+    let tail_start = output
+        .char_indices()
+        .nth(total.saturating_sub(tail_chars))
+        .map(|(i, _)| i)
+        .unwrap_or(head_end);
+
+    format!(
+        "{}\n\n[output truncated: omitted {omitted} chars; narrow your query or pass start_line/end_line]\n\n{}",
+        &output[..head_end],
+        &output[tail_start..]
+    )
 }

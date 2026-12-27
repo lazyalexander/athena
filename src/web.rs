@@ -1293,6 +1293,39 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
             state.broadcast_state();
             res
         }
+        ("POST", "/plan") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let session_id = parse_json_string_field(&body_str, "session_id")
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = parse_json_string_field(&body_str, "client_id")
+                .unwrap_or_else(|| "default_client".to_string());
+            let enabled = match parse_json_string_field(&body_str, "enabled") {
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "enable" | "enabled" => true,
+                    "off" | "false" | "0" | "disable" | "disabled" => false,
+                    _ => {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"ok":false,"error":"enabled must be on or off"}"#,
+                        );
+                    }
+                },
+                None => body_str.contains("\"enabled\":true") || body_str.contains("\"enabled\": true"),
+            };
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::SetPlanMode {
+                    id: op_id.clone(),
+                    enabled,
+                },
+                &op_id,
+            )
+        }
         ("POST", "/approvals") => {
             let body_str = String::from_utf8_lossy(&req.body);
             let session_id = parse_json_string_field(&body_str, "session_id")

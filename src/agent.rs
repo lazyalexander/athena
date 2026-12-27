@@ -95,6 +95,9 @@ impl<M: Model> Agent<M> {
         let sandbox_policy = SandboxPolicy::default().shared();
         if let Some(m) = &meta {
             config.permission_mode = m.permission_mode;
+            if let Some(pm) = history.latest_plan_mode() {
+                config.plan_mode = pm;
+            }
             active_skills = m.active_skills.clone();
             if let Ok(mut guard) = sandbox_policy.lock() {
                 guard.mode = m.sandbox_mode;
@@ -774,6 +777,20 @@ impl<M: Model> Agent<M> {
 
     pub fn permission_mode(&self) -> PermissionMode {
         self.config.permission_mode
+    }
+
+    pub fn plan_mode(&self) -> bool {
+        self.config.plan_mode
+    }
+
+    pub fn set_plan_mode(&mut self, enabled: bool) {
+        if self.config.plan_mode == enabled {
+            return;
+        }
+        self.config.plan_mode = enabled;
+        let (provider, model) = self.model_label();
+        let _ = self.history.record_plan_mode_change(enabled, &provider, &model);
+        self.touch_meta();
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {

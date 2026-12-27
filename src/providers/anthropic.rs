@@ -274,11 +274,16 @@ pub fn build_anthropic_request(
                 push_anthropic_blocks(&mut merged, "user", vec![json!({ "type": "text", "text": text })]);
             }
             Role::Tool => {
-                let block = json!({
+                let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
                     "content": msg.content
                 });
+                if msg.tool_is_error
+                    && let Some(obj) = block.as_object_mut()
+                {
+                    obj.insert("is_error".to_string(), json!(true));
+                }
                 push_anthropic_blocks(&mut merged, "user", vec![block]);
             }
             Role::Assistant => {
