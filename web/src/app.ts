@@ -58,6 +58,10 @@ interface ReasoningBox {
 interface TurnCard {
   opId: string;
   root: HTMLElement;
+  approvalsEl: HTMLElement;
+  activityBox: HTMLDetailsElement;
+  activityLabelEl: HTMLElement;
+  activityCount: number;
   stepsEl: HTMLElement;
   replyEl: HTMLElement;
   statusEl: HTMLElement;
@@ -397,8 +401,32 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   userPrompt.textContent = initialPrompt ?? pendingPrompts.get(opId) ?? "(prompt)";
   userRow.append(userTag, userPrompt);
 
+  const approvalsEl = document.createElement("div");
+  approvalsEl.className = "turn-approvals";
+
+  const activityBox = document.createElement("details");
+  activityBox.className = "activity-box";
+  activityBox.open = false;
+  activityBox.hidden = true;
+
+  const activitySummary = document.createElement("summary");
+  activitySummary.className = "activity-summary";
+  const activityLabelEl = document.createElement("span");
+  activityLabelEl.className = "activity-label";
+  activityLabelEl.textContent = "Activity";
+  const activityChevron = document.createElement("span");
+  activityChevron.className = "activity-chevron";
+  activityChevron.setAttribute("aria-hidden", "true");
+  activityChevron.textContent = "▸";
+  activitySummary.append(
+    createPixelIcon("thread", 13),
+    activityLabelEl,
+    activityChevron
+  );
+
   const stepsEl = document.createElement("div");
   stepsEl.className = "turn-steps";
+  activityBox.append(activitySummary, stepsEl);
 
   const assistantRow = document.createElement("div");
   assistantRow.className = "turn-assistant";
@@ -416,12 +444,16 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   replyEl.className = "assistant-reply";
   assistantRow.append(assistantHeader, replyEl);
 
-  root.append(userRow, stepsEl, assistantRow);
+  root.append(userRow, approvalsEl, activityBox, assistantRow);
   timeline.appendChild(root);
 
   const card: TurnCard = {
     opId,
     root,
+    approvalsEl,
+    activityBox,
+    activityLabelEl,
+    activityCount: 0,
     stepsEl,
     replyEl,
     statusEl,
@@ -432,6 +464,21 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   turns.set(opId, card);
   scrollToBottom();
   return card;
+}
+
+function touchActivity(
+  card: TurnCard,
+  latestLabel?: string,
+  increment = true
+): void {
+  card.activityBox.hidden = false;
+  if (increment) {
+    card.activityCount += 1;
+  }
+  const unit = card.activityCount === 1 ? "step" : "steps";
+  card.activityLabelEl.textContent = latestLabel
+    ? `Activity · ${card.activityCount} ${unit} · ${latestLabel}`
+    : `Activity · ${card.activityCount} ${unit}`;
 }
 
 function ensureReasoningBox(
@@ -463,6 +510,7 @@ function ensureReasoningBox(
 
   details.append(summary, body);
   card.stepsEl.appendChild(details);
+  touchActivity(card, labelText ?? `STEP ${step} · THOUGHT PROCESS`);
 
   const box: ReasoningBox = { details, summaryLabel, body };
   card.reasoningBoxes.set(step, box);
@@ -489,6 +537,7 @@ function appendStepLine(
 
   line.append(badge, code);
   card.stepsEl.appendChild(line);
+  touchActivity(card, label);
   scrollToBottom();
 }
 
@@ -506,6 +555,7 @@ function appendCommandOutputDelta(
   let pre: HTMLPreElement;
   if (existing) {
     pre = existing.querySelector("pre") as HTMLPreElement;
+    touchActivity(card, `STEP ${step} · LIVE OUTPUT (${stream})`, false);
   } else {
     const wrap = document.createElement("div");
     wrap.className = "step-line step-info";
@@ -527,6 +577,7 @@ function appendCommandOutputDelta(
 
     wrap.append(badge, pre);
     card.stepsEl.appendChild(wrap);
+    touchActivity(card, `STEP ${step} · LIVE OUTPUT (${stream})`);
   }
   pre.textContent = (pre.textContent ?? "") + chunk;
   pre.scrollTop = pre.scrollHeight;
@@ -605,7 +656,7 @@ function appendApprovalCard(
 
   actions.append(allowBtn, allowSessionBtn, denyBtn);
   box.append(header, reasonEl, argsEl, actions);
-  card.stepsEl.appendChild(box);
+  card.approvalsEl.appendChild(box);
   approvals.set(approvalId, { root: box, badgeEl, allowBtn, allowSessionBtn, denyBtn });
   scrollToBottom();
 }
@@ -1292,6 +1343,9 @@ function handleEvent(event: ProtocolEvent): void {
       activeTurnOps.delete(event.op_id);
       updateSubmitState();
       const card = ensureTurnCard(event.op_id);
+      if (card.activityCount > 0) {
+        touchActivity(card, undefined, false);
+      }
       card.statusEl.textContent = `${event.steps} STEP${event.steps === 1 ? "" : "S"} · ${event.stop_reason.toUpperCase()}`;
       card.replyEl.textContent = event.reply || `(stopped: ${event.stop_reason})`;
       scrollToBottom();
