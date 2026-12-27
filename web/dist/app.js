@@ -333,15 +333,27 @@ function parseCompactArgs(raw) {
   return { focus: trimmed };
 }
 // geometric vector icons
-var ATHENA_ROSETTE_SVG = `
+var ATHENA_SNOWFLAKE_SVG = `
   <g transform="translate(16 16)">
-    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" />
-    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(60)" />
-    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(120)" />
-    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(180)" />
-    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(240)" />
-    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(300)" />
-    <circle cx="0" cy="0" r="2.2" fill="currentColor" stroke="none" opacity="0.16" />
+    <polygon points="0,-2.7 2.34,-1.35 2.34,1.35 0,2.7 -2.34,1.35 -2.34,-1.35" fill="currentColor" fill-opacity="0.12" />
+    <g>
+      <path d="M0 -2.7V-13M-3.1 -11.4 0 -9.2l3.1 -2.2M-2.2 -7.7 0 -6l2.2 -1.7" />
+    </g>
+    <g transform="rotate(60)">
+      <path d="M0 -2.7V-13M-3.1 -11.4 0 -9.2l3.1 -2.2M-2.2 -7.7 0 -6l2.2 -1.7" />
+    </g>
+    <g transform="rotate(120)">
+      <path d="M0 -2.7V-13M-3.1 -11.4 0 -9.2l3.1 -2.2M-2.2 -7.7 0 -6l2.2 -1.7" />
+    </g>
+    <g transform="rotate(180)">
+      <path d="M0 -2.7V-13M-3.1 -11.4 0 -9.2l3.1 -2.2M-2.2 -7.7 0 -6l2.2 -1.7" />
+    </g>
+    <g transform="rotate(240)">
+      <path d="M0 -2.7V-13M-3.1 -11.4 0 -9.2l3.1 -2.2M-2.2 -7.7 0 -6l2.2 -1.7" />
+    </g>
+    <g transform="rotate(300)">
+      <path d="M0 -2.7V-13M-3.1 -11.4 0 -9.2l3.1 -2.2M-2.2 -7.7 0 -6l2.2 -1.7" />
+    </g>
   </g>
 `;
 var VECTOR_ICONS = {
@@ -378,9 +390,9 @@ function createPixelIcon(name, size = 16) {
   svg.classList.add("px-icon");
   if (name === "athena") {
     svg.setAttribute("viewBox", "0 0 32 32");
-    svg.setAttribute("stroke-width", "1.95");
+    svg.setAttribute("stroke-width", "1.75");
     svg.classList.add("geo-mark");
-    svg.innerHTML = ATHENA_ROSETTE_SVG;
+    svg.innerHTML = ATHENA_SNOWFLAKE_SVG;
   } else {
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("stroke-width", "1.85");
