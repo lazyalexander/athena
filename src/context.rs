@@ -123,6 +123,7 @@ impl EnvironmentContext {
             format!("  <sandbox_mode>{}</sandbox_mode>", sb_mode.as_str()),
             format!("  <network_access>{}</network_access>", net_access.as_str()),
             format!("  <permission_mode>{}</permission_mode>", perm_mode.as_str()),
+            "  <sandbox_escalation>supported (pass bypass_sandbox=true and escalation_reason to run_command for single-command user approval)</sandbox_escalation>".to_string(),
         ];
 
         if !self.project_markers.is_empty() {
