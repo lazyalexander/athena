@@ -780,7 +780,6 @@ var lockBanner = requireEl("lock-banner");
 var lockReason = requireEl("lock-reason");
 var lockNewSessionBtn = requireEl("lock-new-session-btn");
 var lockTakeoverBtn = requireEl("lock-takeover-btn");
-var lockRetryBtn = requireEl("lock-retry-btn");
 var timeline = requireEl("timeline");
 var emptyState = requireEl("empty-state");
 var slashMenu = requireEl("slash-menu");
@@ -1927,9 +1926,6 @@ lockNewSessionBtn.addEventListener("click", () => {
 });
 lockTakeoverBtn.addEventListener("click", () => {
   handleTakeover();
-});
-lockRetryBtn.addEventListener("click", () => {
-  switchToSession(activeSessionId);
 });
 workspaceForm.addEventListener("submit", async (e) => {
   e.preventDefault();

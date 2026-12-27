@@ -112,7 +112,6 @@ const lockBanner = requireEl<HTMLElement>("lock-banner");
 const lockReason = requireEl<HTMLElement>("lock-reason");
 const lockNewSessionBtn = requireEl<HTMLButtonElement>("lock-new-session-btn");
 const lockTakeoverBtn = requireEl<HTMLButtonElement>("lock-takeover-btn");
-const lockRetryBtn = requireEl<HTMLButtonElement>("lock-retry-btn");
 const timeline = requireEl<HTMLElement>("timeline");
 const emptyState = requireEl<HTMLElement>("empty-state");
 const slashMenu = requireEl<HTMLElement>("slash-menu");
@@ -1576,10 +1575,6 @@ lockNewSessionBtn.addEventListener("click", () => {
 
 lockTakeoverBtn.addEventListener("click", () => {
   void handleTakeover();
-});
-
-lockRetryBtn.addEventListener("click", () => {
-  void switchToSession(activeSessionId);
 });
 
 workspaceForm.addEventListener("submit", async (e) => {
