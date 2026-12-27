@@ -1,4 +1,3 @@
-import type { AthenaSigilName } from "./icons.ts";
 import type { NetworkAccess, PermissionMode, SandboxMode } from "./protocol.ts";
 
 export interface SlashCommandDef {
@@ -146,14 +145,7 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
   {
     name: "theme",
     usage: "/theme <white-purple|ivory-gold|nocturne|olive-bronze>",
-    description: "Switch UI and sigil color theme",
-    takesArgs: true,
-    needsLock: false,
-  },
-  {
-    name: "sigil",
-    usage: "/sigil <pallas|glaux|aegis|nous|serpent>",
-    description: "Switch Athena pixel crest symbol",
+    description: "Switch UI color theme",
     takesArgs: true,
     needsLock: false,
   },
@@ -370,26 +362,4 @@ export function parseCompactArgs(raw: string): {
     return { keepRecentTurns, focus };
   }
   return { focus: trimmed };
-}
-
-export function parseSigilArg(raw: string): AthenaSigilName | null {
-  switch (raw.trim().toLowerCase()) {
-    case "pallas":
-    case "helmet":
-      return "pallas";
-    case "glaux":
-    case "owl":
-      return "glaux";
-    case "aegis":
-    case "shield":
-      return "aegis";
-    case "alchemical":
-    case "nous":
-      return "alchemical";
-    case "parthenos":
-    case "serpent":
-      return "parthenos";
-    default:
-      return null;
-  }
 }

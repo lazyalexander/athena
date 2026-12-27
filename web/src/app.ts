@@ -4,17 +4,14 @@ import {
   parseCompactArgs,
   parsePermissionArg,
   parseSandboxArgs,
-  parseSigilArg,
   parseSlashCommand,
   parseThemeArg,
   SLASH_COMMANDS,
 } from "./commands.ts";
 import {
-  type AthenaSigilName,
-  type PixelIconName,
+  type IconName,
   createPixelIcon,
   iconForTool,
-  setActiveSigil,
 } from "./icons.ts";
 import {
   type ApprovalDecision,
@@ -80,7 +77,6 @@ interface ApprovalBox {
 const CLIENT_STORAGE_KEY = "athena_tab_client_id";
 const SESSION_STORAGE_KEY = "athena_tab_session_id";
 const THEME_STORAGE_KEY = "athena_ui_theme";
-const SIGIL_STORAGE_KEY = "athena_ui_sigil";
 
 function getOrCreateClientId(): string {
   const existing = window.sessionStorage.getItem(CLIENT_STORAGE_KEY);
@@ -137,7 +133,6 @@ let currentNetworkAccess: NetworkAccess = "denied";
 let currentProvider = "demo";
 let currentModel = "demo";
 let currentActiveSkills: string[] = [];
-let currentSigil: AthenaSigilName = "pallas";
 let submittingPrompt = false;
 let switchGen = 0;
 
@@ -161,7 +156,7 @@ function requireEl<T extends HTMLElement>(id: string): T {
 
 function hydrateStaticIcons(): void {
   for (const slot of document.querySelectorAll<HTMLElement>("[data-icon]")) {
-    const name = slot.dataset.icon as PixelIconName | undefined;
+    const name = slot.dataset.icon as IconName | undefined;
     const size = Number(slot.dataset.iconSize ?? "16");
     if (name) {
       slot.replaceChildren(createPixelIcon(name, size));
@@ -172,16 +167,6 @@ function hydrateStaticIcons(): void {
 function applyTheme(theme: string): void {
   document.documentElement.dataset.theme = theme;
   window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-}
-
-function applySigil(sigil: AthenaSigilName): void {
-  currentSigil = sigil;
-  setActiveSigil(sigil);
-  window.localStorage.setItem(SIGIL_STORAGE_KEY, sigil);
-  hydrateStaticIcons();
-  for (const slot of document.querySelectorAll<HTMLElement>(".role-agent")) {
-    slot.replaceChildren(createPixelIcon("athena", 15), document.createTextNode("ATHENA"));
-  }
 }
 
 function setConnected(connected: boolean): void {
@@ -1043,27 +1028,6 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
       appendNoticeCard("THEME SWITCHED", `Active theme: ${theme}`);
       return true;
     }
-    case "sigil": {
-      if (!parsed.args) {
-        appendNoticeCard(
-          "ATHENA SIGIL",
-          `Current: ${currentSigil}\nOptions: pallas | glaux | aegis | nous | serpent`
-        );
-        return true;
-      }
-      const sigil = parseSigilArg(parsed.args);
-      if (!sigil) {
-        appendNoticeCard(
-          "UNKNOWN SIGIL",
-          `Unknown sigil '${parsed.args}'. Use: pallas, glaux, aegis, nous, serpent`,
-          true
-        );
-        return true;
-      }
-      applySigil(sigil);
-      appendNoticeCard("SIGIL SWITCHED", `Active Athena sigil: ${sigil}`);
-      return true;
-    }
     default: {
       appendNoticeCard(
         "UNKNOWN COMMAND",
@@ -1665,7 +1629,6 @@ async function bootstrap(): Promise<void> {
 }
 
 applyTheme(window.localStorage.getItem(THEME_STORAGE_KEY) ?? "white-purple");
-const savedSigil = window.localStorage.getItem(SIGIL_STORAGE_KEY);
-applySigil((savedSigil ? parseSigilArg(savedSigil) : null) ?? "pallas");
+hydrateStaticIcons();
 
 void bootstrap();

@@ -1,12 +1,4 @@
-export type AthenaSigilName =
-  | "pallas"
-  | "glaux"
-  | "aegis"
-  | "alchemical"
-  | "parthenos";
-
-export type PixelIconName =
-  | AthenaSigilName
+export type IconName =
   | "athena"
   | "folder"
   | "chat"
@@ -24,427 +16,115 @@ export type PixelIconName =
   | "check"
   | "cross"
   | "send"
-  | "reset";
+  | "reset"
+  | "search"
+  | "terminal";
 
-// CSS-variable-driven palette for 32x32 Athena sigils so theme changes recolor every pixel live.
-const SIGIL_VAR_PALETTE: Record<string, string> = {
-  "5": "var(--sigil-5)",
-  "4": "var(--sigil-4)",
-  "3": "var(--sigil-3)",
-  "2": "var(--sigil-2)",
-  "1": "var(--sigil-1)",
-  w: "var(--sigil-w)",
-  a: "var(--sigil-a)",
-  b: "var(--sigil-b)",
-  e: "var(--sigil-e)",
+export type PixelIconName = IconName;
+
+// ChatGPT-inspired 6-fold rotational geometric rosette emblem (vector, stroke-based, theme-tinted).
+const ATHENA_ROSETTE_SVG = `
+  <g transform="translate(16 16)">
+    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" />
+    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(60)" />
+    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(120)" />
+    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(180)" />
+    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(240)" />
+    <rect x="-4.1" y="-12.2" width="8.2" height="14.2" rx="4.1" transform="rotate(300)" />
+    <circle cx="0" cy="0" r="2.2" fill="currentColor" stroke="none" opacity="0.16" />
+  </g>
+`;
+
+// Crisp 24x24 geometric line icons harmonized with the rosette mark.
+const VECTOR_ICONS: Record<Exclude<IconName, "athena">, string> = {
+  folder:
+    '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.2h7.5A2.5 2.5 0 0 1 21 9.7v7.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z" />',
+  chat:
+    '<path d="M4.5 6.8A2.8 2.8 0 0 1 7.3 4h9.4a2.8 2.8 0 0 1 2.8 2.8v6.4a2.8 2.8 0 0 1-2.8 2.8H11l-4.2 3.4a.5.5 0 0 1-.8-.4V16h-.7a2.8 2.8 0 0 1-2.8-2.8z" transform="translate(1 0)" />',
+  lock:
+    '<rect x="5" y="10.5" width="14" height="9.5" rx="2.5" /><path d="M8.5 10.5V7.8a3.5 3.5 0 1 1 7 0v2.7" />',
+  unlock:
+    '<rect x="5" y="10.5" width="14" height="9.5" rx="2.5" /><path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 6.4-2" />',
+  thread:
+    '<circle cx="12" cy="12" r="7.5" opacity="0.3" /><path d="M12 4.5a7.5 7.5 0 0 1 7.5 7.5M12 19.5a7.5 7.5 0 0 1-7.5-7.5" /><circle cx="12" cy="12" r="2" />',
+  shield:
+    '<path d="M12 3.2 19.2 6v5.4c0 4.6-3.1 7.8-7.2 9.4-4.1-1.6-7.2-4.8-7.2-9.4V6z" />',
+  guard:
+    '<path d="M12 3.2 19.2 6v5.4c0 4.6-3.1 7.8-7.2 9.4-4.1-1.6-7.2-4.8-7.2-9.4V6z" /><path d="m9.2 12 1.9 1.9 3.7-3.8" />',
+  bolt:
+    '<polygon points="13.2,2.8 5.8,13 11.4,13 10.8,21.2 18.2,11 12.6,11" />',
+  file:
+    '<path d="M6.5 3.5h7.2L18 7.8v10.7a2 2 0 0 1-2 2H6.5a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z" /><path d="M13.5 3.5v4.5H18" />',
+  quill:
+    '<path d="m14.8 4.8 4.4 4.4-9.8 9.8-4.7 1 1-4.7z" /><path d="m12.8 6.8 4.4 4.4" />',
+  clock:
+    '<circle cx="12" cy="12" r="8.2" /><path d="M12 7.5v4.8l3.2 1.8" />',
+  wave:
+    '<path d="M3 12c2-4 4-4 6 0s4 4 6 0 4-4 6 0" />',
+  user:
+    '<circle cx="12" cy="8.2" r="3.6" /><path d="M5.2 19.5c.8-3.4 3.4-5.2 6.8-5.2s6 1.8 6.8 5.2" />',
+  check:
+    '<path d="m5.5 12.4 4.2 4.2 8.8-9.2" />',
+  cross:
+    '<path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5" />',
+  send:
+    '<path d="M12 19.5V5.2" /><path d="m6.2 10.8 5.8-5.8 5.8 5.8" />',
+  reset:
+    '<path d="M5.5 10.5a7 7 0 1 1 .8 6" /><path d="M5.5 5.8v4.7h4.7" />',
+  search:
+    '<circle cx="10.8" cy="10.8" r="6" /><path d="m15.3 15.3 4.2 4.2" />',
+  terminal:
+    '<rect x="3.5" y="4.8" width="17" height="14.4" rx="2.6" /><path d="m7.6 10 2.6 2.2-2.6 2.2M12.2 14.5h4" />',
 };
 
-const SIGIL_SPRITES: Record<AthenaSigilName, readonly string[]> = {
-  glaux: [
-    "................................",
-    ".....bb.........................",
-    "....b1w5.........55......55.....",
-    "...b1w5.........543555555345....",
-    "...b15..........532222222235....",
-    "....5..........53211111111235...",
-    ".b.............532w55111155w25..",
-    "babb...........53w5ee5115ee5w5..",
-    ".aabaa.........53w5ee5115ee5w5..",
-    "..baa..........532w551ea155w25..",
-    ".baba..........5432111aa111235..",
-    ".a..b.........5543221111112235..",
-    ".............54354321wwww12345..",
-    "............54325421ww11ww1245..",
-    "............53215321w1221w1235..",
-    "...........543215321w1221w1235..",
-    "...........5432553211wwww11235..",
-    "...........5432543221111112235..",
-    "...........5543543322111122335..",
-    "............543554322211222345..",
-    ".............54454332222223345..",
-    "..............55.544332233445...",
-    "..................5544334455....",
-    ".................5a5.5555.5a5...",
-    "................5ba5......5ab5..",
-    ".........5555555555555555555555.",
-    "........5abbbbbbbbbbbbbbbbbbbba5",
-    ".........5555555555555555555555.",
-    "................................",
-    "................................",
-    "................................",
-    "................................",
-  ],
-  aegis: [
-    "................................",
-    "..............5555..............",
-    "...........555bbbb555...........",
-    ".........55bba4334abb55.........",
-    ".......55ba4332ww2334ab55.......",
-    "......5ba43b21133112b34ab5......",
-    ".....5ba4321b211112b1234ab5.....",
-    "....5ba432111b5555b111234ab5....",
-    "...5ba43211b55433455b11234ab5...",
-    "..5ba4321155432112345511234ab5..",
-    "..5a4b211543215aa512345112b4a5..",
-    ".5ba43b1543215a44a5123451b34ab5.",
-    ".5b432b5432e55422455e2345b234b5.",
-    ".5b432154325e54ww45e523451234b5.",
-    ".5a43215432155322355123451234a5.",
-    ".5a43215b43215a55a51234b51234a5.",
-    ".5b432155b43215ee51234b551234b5.",
-    ".5b4321155b4325555234b5511234b5.",
-    ".5ba43b1115b43322334b5111b34ab5.",
-    "..5a4b2111155bb44bb5511112b4a5..",
-    "..5ba43211b1155555511b11234ab5..",
-    "...5ba4321b2111111112b1234ab5...",
-    "....5ba43b21112ww21112b34ab5....",
-    ".....5ba433211wwww112334ab5.....",
-    "......5ba44332211223344ab5......",
-    ".......55ba4433223344ab55.......",
-    ".........55bba4444abb55.........",
-    "...........555bbbb555...........",
-    "..............5555..............",
-    "................................",
-    "................................",
-    "................................",
-  ],
-  pallas: [
-    "........55......................",
-    ".......5ew5....555555555........",
-    "......5eww5..5511wwww11255......",
-    "......5ebw5.511ww2211112235.....",
-    ".......545.51w22332221112345....",
-    ".......5a551w332223322112345....",
-    ".......5b55w3321112332222345....",
-    ".......5a55w4321111233323345....",
-    ".......5a5.5543221122333445.....",
-    ".......5a5..55443222334455......",
-    ".......5a5.55baaaaaaaaaab5......",
-    ".......5a55432111111223445......",
-    ".......5a54321wwwwww112345......",
-    ".......5a5321ww22221112345......",
-    ".......5a5321w233322112345......",
-    ".......5a53215555522112345......",
-    ".......5a53255...552112345......",
-    ".......5a5325.....53212345......",
-    ".......5a532155...53212345......",
-    ".......5a5432125..532123455.....",
-    ".......5a54321235.5321234545....",
-    ".......5a543212345543223455.....",
-    ".......5a5.543223455432345......",
-    ".......5a5..5432234554345.......",
-    ".......5a5...5432235.555........",
-    ".......5a5....54325.............",
-    ".......5a5.....545..............",
-    ".......5b5......5...............",
-    ".......5a5......................",
-    ".......555......................",
-    "................................",
-    "................................",
-  ],
-  alchemical: [
-    "................................",
-    "...............55...............",
-    "..............5ee5..............",
-    ".............5eww5..............",
-    ".......55....5eww5....55........",
-    "......5125....545....5215.......",
-    ".....52115...5baa5...51125......",
-    ".....532115.5bawwab5.511235.....",
-    ".....54321155baeeab55112345.....",
-    "......54321113211231112345......",
-    ".......54322112ww21122345.......",
-    "........5543221ww1223455........",
-    "..........554332233455..........",
-    "............55444455............",
-    ".........555...55...555.........",
-    "........52115.5ba5.51125........",
-    ".......53215..5ba5..51235.......",
-    ".......543255.5ba5.552345.......",
-    "........5432255ba5522345........",
-    ".........554322ba223455.........",
-    "...........5543ba3455...........",
-    "............543ba345............",
-    ".........55555.ba.55555.........",
-    "........5321255ba5521235........",
-    ".........543222ba222345.........",
-    "..........555..55..555..........",
-    "..............5ba5..............",
-    ".............5bww5..............",
-    ".............5baa5..............",
-    "..............555...............",
-    "................................",
-    "................................",
-  ],
-  parthenos: [
-    "................................",
-    "...............55...............",
-    "..............5ew5..............",
-    "............55eww55.............",
-    "...........51wweww15............",
-    "..........5211eww1125...........",
-    ".........554321ee123455.........",
-    ".......55ba5543553455ab55.......",
-    "......5ba1b5..5445..5b1ab5......",
-    ".....5baab5..543345..5baab5.....",
-    "....5ba1b5..54322345..5b1ab5....",
-    "....5baa5..54e2ww2e45..5aab5....",
-    "...5ba1b5..5432112345..5b1ab5...",
-    "...5baab5...554323455...5baab5..",
-    "...5baa5......543235....5aab5...",
-    "...5ba1b5.....5432235...5b1ab5..",
-    "....5baa5....543212345..5aab5...",
-    "....5ba1b5..5432112345..5b1ab5..",
-    ".....5baab5.543223455...5baab5..",
-    ".....5baa5..554322345...5aab5...",
-    "......5ba1b5..54322345.5b1ab5...",
-    "......5baab5..54321235.5baab5...",
-    ".......5baa5.54321235.5aab5.....",
-    ".......55ab5.5432235..5ba55.....",
-    "........5ba5..54335...5ab5......",
-    ".........5ba5554345555ab5.......",
-    "..........5ba55445555ab5........",
-    "...........5ba555555ab5.........",
-    "............5ba5555ab5..........",
-    ".............55baab55...........",
-    "...............5555.............",
-    "................................",
-  ],
-};
-
-// 16x16 UI icons using CSS theme variables so all icons follow theme changes seamlessly.
-const UI_ICON_RECTS: Record<Exclude<PixelIconName, AthenaSigilName | "athena">, string> = {
-  folder: `
-    <rect x="1" y="3" width="6" height="2" fill="var(--p-4)"/>
-    <rect x="1" y="5" width="14" height="9" fill="var(--p-1)"/>
-    <rect x="1" y="5" width="14" height="1" fill="var(--p-4)"/>
-    <rect x="1" y="13" width="14" height="1" fill="var(--p-4)"/>
-    <rect x="1" y="5" width="1" height="9" fill="var(--p-4)"/>
-    <rect x="14" y="5" width="1" height="9" fill="var(--p-4)"/>
-    <rect x="3" y="7" width="10" height="2" fill="var(--surface)"/>
-  `,
-  chat: `
-    <rect x="2" y="2" width="12" height="9" fill="var(--surface-well)"/>
-    <rect x="2" y="2" width="12" height="1" fill="var(--p-4)"/>
-    <rect x="2" y="10" width="12" height="1" fill="var(--p-4)"/>
-    <rect x="2" y="2" width="1" height="9" fill="var(--p-4)"/>
-    <rect x="13" y="2" width="1" height="9" fill="var(--p-4)"/>
-    <rect x="4" y="11" width="2" height="3" fill="var(--p-4)"/>
-    <rect x="6" y="11" width="2" height="2" fill="var(--surface-well)"/>
-    <rect x="4" y="5" width="8" height="1" fill="var(--p-3)"/>
-    <rect x="4" y="7" width="5" height="1" fill="var(--p-3)"/>
-  `,
-  lock: `
-    <rect x="5" y="2" width="6" height="2" fill="var(--p-4)"/>
-    <rect x="4" y="4" width="2" height="3" fill="var(--p-4)"/>
-    <rect x="10" y="4" width="2" height="3" fill="var(--p-4)"/>
-    <rect x="3" y="7" width="10" height="7" fill="var(--p-1)"/>
-    <rect x="3" y="7" width="10" height="1" fill="var(--p-4)"/>
-    <rect x="3" y="13" width="10" height="1" fill="var(--p-4)"/>
-    <rect x="3" y="7" width="1" height="7" fill="var(--p-4)"/>
-    <rect x="12" y="7" width="1" height="7" fill="var(--p-4)"/>
-    <rect x="7" y="9" width="2" height="3" fill="var(--p-5)"/>
-  `,
-  unlock: `
-    <rect x="6" y="2" width="5" height="2" fill="var(--p-3)"/>
-    <rect x="10" y="4" width="2" height="3" fill="var(--p-3)"/>
-    <rect x="3" y="7" width="10" height="7" fill="var(--p-mist)"/>
-    <rect x="3" y="7" width="10" height="1" fill="var(--p-3)"/>
-    <rect x="3" y="13" width="10" height="1" fill="var(--p-3)"/>
-    <rect x="3" y="7" width="1" height="7" fill="var(--p-3)"/>
-    <rect x="12" y="7" width="1" height="7" fill="var(--p-3)"/>
-    <rect x="7" y="9" width="2" height="3" fill="var(--p-4)"/>
-  `,
-  thread: `
-    <rect x="8" y="1" width="4" height="2" fill="var(--p-2)"/>
-    <rect x="6" y="3" width="4" height="2" fill="var(--p-3)"/>
-    <rect x="4" y="5" width="7" height="2" fill="var(--p-3)"/>
-    <rect x="7" y="7" width="5" height="2" fill="var(--p-4)"/>
-    <rect x="5" y="9" width="4" height="2" fill="var(--p-4)"/>
-    <rect x="4" y="11" width="3" height="3" fill="var(--p-5)"/>
-  `,
-  shield: `
-    <rect x="3" y="2" width="10" height="2" fill="var(--p-4)"/>
-    <rect x="2" y="4" width="12" height="5" fill="var(--p-3)"/>
-    <rect x="3" y="9" width="10" height="2" fill="var(--p-4)"/>
-    <rect x="5" y="11" width="6" height="2" fill="var(--p-4)"/>
-    <rect x="7" y="13" width="2" height="2" fill="var(--p-5)"/>
-    <rect x="7" y="5" width="2" height="4" fill="var(--surface)"/>
-    <rect x="5" y="6" width="6" height="2" fill="var(--surface)"/>
-  `,
-  bolt: `
-    <rect x="7" y="2" width="4" height="2" fill="var(--p-2)"/>
-    <rect x="5" y="4" width="4" height="2" fill="var(--p-3)"/>
-    <rect x="4" y="6" width="8" height="2" fill="var(--p-3)"/>
-    <rect x="6" y="8" width="4" height="3" fill="var(--p-4)"/>
-    <rect x="5" y="11" width="3" height="3" fill="var(--p-5)"/>
-  `,
-  guard: `
-    <rect x="5" y="2" width="6" height="2" fill="var(--p-5)"/>
-    <rect x="4" y="4" width="8" height="4" fill="var(--p-3)"/>
-    <rect x="7" y="8" width="2" height="6" fill="var(--p-4)"/>
-    <rect x="9" y="10" width="3" height="2" fill="var(--p-4)"/>
-    <rect x="9" y="13" width="2" height="1" fill="var(--p-4)"/>
-    <rect x="7" y="4" width="2" height="2" fill="var(--surface)"/>
-  `,
-  file: `
-    <rect x="3" y="1" width="7" height="1" fill="var(--p-4)"/>
-    <rect x="10" y="2" width="2" height="2" fill="var(--p-2)"/>
-    <rect x="3" y="2" width="7" height="12" fill="var(--surface)"/>
-    <rect x="10" y="4" width="3" height="10" fill="var(--p-mist)"/>
-    <rect x="3" y="1" width="1" height="14" fill="var(--p-4)"/>
-    <rect x="12" y="4" width="1" height="11" fill="var(--p-4)"/>
-    <rect x="3" y="14" width="10" height="1" fill="var(--p-4)"/>
-    <rect x="5" y="5" width="5" height="1" fill="var(--p-3)"/>
-    <rect x="5" y="8" width="6" height="1" fill="var(--p-3)"/>
-    <rect x="5" y="11" width="4" height="1" fill="var(--p-3)"/>
-  `,
-  quill: `
-    <rect x="10" y="2" width="4" height="3" fill="var(--p-2)"/>
-    <rect x="8" y="4" width="4" height="3" fill="var(--p-3)"/>
-    <rect x="6" y="6" width="4" height="3" fill="var(--p-4)"/>
-    <rect x="4" y="8" width="4" height="3" fill="var(--p-4)"/>
-    <rect x="2" y="11" width="3" height="3" fill="var(--p-5)"/>
-    <rect x="6" y="13" width="8" height="1" fill="var(--p-3)"/>
-  `,
-  clock: `
-    <rect x="4" y="2" width="8" height="1" fill="var(--p-4)"/>
-    <rect x="4" y="13" width="8" height="1" fill="var(--p-4)"/>
-    <rect x="5" y="3" width="6" height="3" fill="var(--p-mist)"/>
-    <rect x="6" y="6" width="4" height="2" fill="var(--p-2)"/>
-    <rect x="7" y="8" width="2" height="2" fill="var(--p-3)"/>
-    <rect x="5" y="10" width="6" height="3" fill="var(--p-1)"/>
-  `,
-  wave: `
-    <rect x="2" y="6" width="3" height="4" fill="var(--p-4)"/>
-    <rect x="5" y="4" width="2" height="8" fill="var(--p-3)"/>
-    <rect x="9" y="5" width="2" height="6" fill="var(--p-2)"/>
-    <rect x="12" y="3" width="2" height="10" fill="var(--p-1)"/>
-  `,
-  user: `
-    <rect x="5" y="2" width="6" height="6" fill="var(--p-1)"/>
-    <rect x="5" y="2" width="6" height="2" fill="var(--p-4)"/>
-    <rect x="3" y="9" width="10" height="5" fill="var(--p-3)"/>
-    <rect x="4" y="10" width="8" height="4" fill="var(--p-lilac)"/>
-  `,
-  check: `
-    <rect x="11" y="4" width="2" height="2" fill="var(--ok)"/>
-    <rect x="9" y="6" width="2" height="2" fill="var(--ok)"/>
-    <rect x="7" y="8" width="2" height="2" fill="var(--ok)"/>
-    <rect x="5" y="10" width="2" height="2" fill="var(--ok)"/>
-    <rect x="3" y="8" width="2" height="2" fill="var(--ok)"/>
-  `,
-  cross: `
-    <rect x="3" y="3" width="2" height="2" fill="var(--err)"/>
-    <rect x="11" y="3" width="2" height="2" fill="var(--err)"/>
-    <rect x="5" y="5" width="2" height="2" fill="var(--err)"/>
-    <rect x="9" y="5" width="2" height="2" fill="var(--err)"/>
-    <rect x="7" y="7" width="2" height="2" fill="var(--err)"/>
-    <rect x="5" y="9" width="2" height="2" fill="var(--err)"/>
-    <rect x="9" y="9" width="2" height="2" fill="var(--err)"/>
-    <rect x="3" y="11" width="2" height="2" fill="var(--err)"/>
-    <rect x="11" y="11" width="2" height="2" fill="var(--err)"/>
-  `,
-  send: `
-    <rect x="2" y="7" width="8" height="2" fill="var(--btn-primary-fg)"/>
-    <rect x="8" y="3" width="2" height="2" fill="var(--btn-primary-fg)"/>
-    <rect x="10" y="5" width="2" height="2" fill="var(--btn-primary-fg)"/>
-    <rect x="12" y="7" width="2" height="2" fill="var(--btn-primary-fg)"/>
-    <rect x="10" y="9" width="2" height="2" fill="var(--btn-primary-fg)"/>
-    <rect x="8" y="11" width="2" height="2" fill="var(--btn-primary-fg)"/>
-  `,
-  reset: `
-    <rect x="5" y="2" width="6" height="2" fill="var(--p-4)"/>
-    <rect x="3" y="4" width="2" height="4" fill="var(--p-4)"/>
-    <rect x="11" y="4" width="2" height="3" fill="var(--p-4)"/>
-    <rect x="9" y="6" width="5" height="2" fill="var(--p-4)"/>
-    <rect x="5" y="12" width="6" height="2" fill="var(--p-4)"/>
-    <rect x="11" y="9" width="2" height="3" fill="var(--p-4)"/>
-    <rect x="3" y="9" width="2" height="3" fill="var(--p-4)"/>
-  `,
-};
-
-let activeSigil: AthenaSigilName = "pallas";
-
-export function getActiveSigil(): AthenaSigilName {
-  return activeSigil;
-}
-
-export function setActiveSigil(sigil: AthenaSigilName): void {
-  activeSigil = sigil;
-}
-
-function compileSpriteRects(rows: readonly string[]): string {
-  const rects: string[] = [];
-  for (let y = 0; y < rows.length; y++) {
-    const row = rows[y];
-    if (!row) {
-      continue;
-    }
-    let x = 0;
-    while (x < row.length) {
-      const ch = row[x];
-      if (!ch || ch === ".") {
-        x++;
-        continue;
-      }
-      let end = x + 1;
-      while (end < row.length && row[end] === ch) {
-        end++;
-      }
-      const fill = SIGIL_VAR_PALETTE[ch] ?? "var(--sigil-3)";
-      rects.push(`<rect x="${x}" y="${y}" width="${end - x}" height="1" fill="${fill}"/>`);
-      x = end;
-    }
-  }
-  return rects.join("");
-}
-
-function isSigilName(name: PixelIconName): name is AthenaSigilName {
-  return (
-    name === "pallas" ||
-    name === "glaux" ||
-    name === "aegis" ||
-    name === "alchemical" ||
-    name === "parthenos"
-  );
-}
-
-export function createPixelIcon(name: PixelIconName, size = 16): SVGSVGElement {
+export function createPixelIcon(name: IconName, size = 16): SVGSVGElement {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("width", String(size));
   svg.setAttribute("height", String(size));
-  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("shape-rendering", "geometricPrecision");
   svg.setAttribute("aria-hidden", "true");
   svg.classList.add("px-icon");
 
-  if (name === "athena" || isSigilName(name)) {
-    const sigil = name === "athena" ? activeSigil : name;
-    const sprite = SIGIL_SPRITES[sigil] ?? SIGIL_SPRITES.pallas;
+  if (name === "athena") {
     svg.setAttribute("viewBox", "0 0 32 32");
-    svg.classList.add("px-sigil");
-    svg.innerHTML = compileSpriteRects(sprite);
+    svg.setAttribute("stroke-width", "1.95");
+    svg.classList.add("geo-mark");
+    svg.innerHTML = ATHENA_ROSETTE_SVG;
   } else {
-    svg.setAttribute("viewBox", "0 0 16 16");
-    svg.innerHTML = UI_ICON_RECTS[name] ?? "";
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("stroke-width", "1.85");
+    svg.innerHTML = VECTOR_ICONS[name] ?? VECTOR_ICONS.thread;
   }
 
   return svg;
 }
 
-export function iconForTool(toolName: string): PixelIconName {
+export function iconForTool(toolName: string): IconName {
   switch (toolName) {
     case "list_files":
     case "find_files":
       return "folder";
-    case "read_file":
     case "grep_files":
+    case "memory_search":
+      return "search";
+    case "read_file":
+    case "memory_read":
+    case "read_skill":
       return "file";
     case "write_file":
     case "edit_file":
+    case "edit_file_hunks":
       return "quill";
     case "delete_file":
       return "cross";
+    case "run_command":
+      return "terminal";
+    case "spawn_subagent":
+      return "bolt";
     case "current_time":
     case "unix_time":
       return "clock";
