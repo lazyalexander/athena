@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::agent_loop::{AllowAllGate, ApprovalGate, DiffPreviewFn, run_turn_with_policy};
+use crate::agent_loop::{AllowAllGate, ApprovalGate, DiffPreviewFn, run_turn_with_runtime};
 use crate::checkpoint::{CheckpointSummary, SharedCheckpoints, UndoSummary};
 use crate::compaction::{
     CompactionConfig, CompactionOutcome, CompactionRequest, estimate_tokens,
@@ -16,6 +16,7 @@ use crate::permissions::{PermissionPolicy, SharedPermissionPolicy};
 use crate::project_doc::ProjectDocBundle;
 use crate::sandbox::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy};
 use crate::skills::{SkillRegistry, SkillScope, SkillSpec};
+use crate::subagent::SubagentProgressHub;
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, Message, PermissionMode, TokenUsage, ToolCall, ToolSpec,
@@ -43,6 +44,7 @@ pub struct Agent<M: Model> {
     permission_policy: SharedPermissionPolicy,
     workspace: Option<Workspace>,
     checkpoints: Option<SharedCheckpoints>,
+    subagent_progress: Option<SubagentProgressHub>,
     cancel_flag: Arc<AtomicBool>,
     compaction_config: CompactionConfig,
     compactor_override: Option<BoxedCompactor>,
@@ -69,6 +71,7 @@ impl<M: Model> Agent<M> {
             permission_policy: PermissionPolicy::default().shared(),
             workspace: None,
             checkpoints: None,
+            subagent_progress: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
@@ -120,6 +123,7 @@ impl<M: Model> Agent<M> {
             permission_policy: PermissionPolicy::default().shared(),
             workspace: None,
             checkpoints: None,
+            subagent_progress: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
@@ -191,6 +195,11 @@ impl<M: Model> Agent<M> {
 
     pub fn with_checkpoints(mut self, checkpoints: SharedCheckpoints) -> Self {
         self.checkpoints = Some(checkpoints);
+        self
+    }
+
+    pub fn with_subagent_progress(mut self, hub: SubagentProgressHub) -> Self {
+        self.subagent_progress = Some(hub);
         self
     }
 
@@ -427,7 +436,7 @@ impl<M: Model> Agent<M> {
         let mut flushed_any = false;
         let res = {
             let hist = &mut self.history;
-            run_turn_with_policy(
+            run_turn_with_runtime(
                 &mut self.model,
                 &self.tools,
                 &self.config,
@@ -443,6 +452,7 @@ impl<M: Model> Agent<M> {
                 },
                 Some(&self.permission_policy),
                 preview_opt,
+                self.subagent_progress.as_ref(),
             )
         };
 
@@ -457,7 +467,7 @@ impl<M: Model> Agent<M> {
             let mut retry_flushed = false;
             let retry_res = {
                 let hist = &mut self.history;
-                run_turn_with_policy(
+                run_turn_with_runtime(
                     &mut self.model,
                     &self.tools,
                     &self.config,
@@ -475,6 +485,7 @@ impl<M: Model> Agent<M> {
                     },
                     Some(&self.permission_policy),
                     preview_opt,
+                    self.subagent_progress.as_ref(),
                 )
             };
             if let Some(cp) = &self.checkpoints
@@ -802,6 +813,10 @@ impl<M: Model> Agent<M> {
 
     pub fn into_parts(self) -> (M, ToolRegistry, AgentConfig) {
         (self.model, self.tools, self.config)
+    }
+
+    pub fn into_history(self) -> ConversationHistory {
+        self.history
     }
 
     pub fn tool_specs(&self) -> Vec<ToolSpec> {

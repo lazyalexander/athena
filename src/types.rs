@@ -356,6 +356,13 @@ pub enum AgentEvent {
         step: usize,
         result: ToolResult,
     },
+    SubagentProgress {
+        subagent_id: String,
+        profile: String,
+        phase: String,
+        step: usize,
+        detail: String,
+    },
     CompactionStarted {
         manual: bool,
     },
@@ -394,7 +401,7 @@ Core Principles:
 Tool Strategy:
 - Batch independent read-only calls (`read_file`, `grep_files`, `find_files`, `list_files`, `memory_search`, `memory_read`) in a single step so they execute in parallel.
 - Prefer dedicated workspace tools over `run_command` for file discovery, search, and editing. Use `edit_file_hunks` for multi-location edits in one file, `edit_file` for single edits, and `write_file` for new files or full rewrites.
-- Use `spawn_subagent` for broad multi-file exploration, codebase research, or code review to keep the main context focused; handle 1-2 known file reads directly.
+- Use `spawn_subagent` to prevent main-context rot: pass `profile: \"explore\"` for broad multi-file search or call-path tracing, `profile: \"review\"` for independent code review after edits, and `resume_id` for follow-ups on an earlier subagent. Read 1-2 known files or files you are about to edit directly instead.
 - When `<skills>` or `<memory_index>` are present, load details on demand via `read_skill` or `memory_read` rather than guessing.
 
 Safety & Boundaries:

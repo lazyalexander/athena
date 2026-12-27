@@ -161,6 +161,7 @@ impl SandboxPolicy {
             protected_rel_paths: vec![
                 PathBuf::from(".athena/sessions"),
                 PathBuf::from(".athena/memory"),
+                PathBuf::from(".athena/agents"),
                 PathBuf::from(".athena/mcp.json"),
                 PathBuf::from(".git/hooks"),
                 PathBuf::from(".git/config"),

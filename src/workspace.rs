@@ -1016,6 +1016,7 @@ fn is_protected_write_target(ws_root: &Path, target: &Path) -> bool {
     let protected_prefixes = [
         Path::new(".athena/sessions"),
         Path::new(".athena/memory"),
+        Path::new(".athena/agents"),
         Path::new(".athena/mcp.json"),
         Path::new(".git/hooks"),
         Path::new(".git/config"),

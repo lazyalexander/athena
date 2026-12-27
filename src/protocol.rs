@@ -191,6 +191,14 @@ pub enum Event {
         step: usize,
         result: ToolResult,
     },
+    SubagentProgress {
+        op_id: String,
+        subagent_id: String,
+        profile: String,
+        phase: String,
+        step: usize,
+        detail: String,
+    },
     CompactionStarted {
         op_id: String,
         manual: bool,
@@ -645,6 +653,20 @@ fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
             op_id,
             step,
             result,
+        }),
+        AgentEvent::SubagentProgress {
+            subagent_id,
+            profile,
+            phase,
+            step,
+            detail,
+        } => Some(Event::SubagentProgress {
+            op_id,
+            subagent_id,
+            profile,
+            phase,
+            step,
+            detail,
         }),
         AgentEvent::CompactionStarted { manual } => {
             Some(Event::CompactionStarted { op_id, manual })

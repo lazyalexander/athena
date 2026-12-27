@@ -786,6 +786,7 @@ var EVENT_TYPES = [
   "approval_resolved",
   "tool_started",
   "tool_finished",
+  "subagent_progress",
   "compaction_started",
   "compaction_completed",
   "turn_completed",
@@ -1989,6 +1990,12 @@ function handleEvent(event) {
     case "tool_started": {
       const card = ensureTurnCard(event.op_id);
       appendStepLine(card, iconForTool(event.call.name), `STEP ${event.step} -> ${event.call.name}`, event.call.args || "(no args)", "info");
+      break;
+    }
+    case "subagent_progress": {
+      const card = ensureTurnCard(event.op_id);
+      const tone = event.phase === "error" || event.phase === "tool_error" ? "err" : event.phase === "completed" || event.phase === "tool_done" ? "ok" : "info";
+      appendStepLine(card, tone === "err" ? "cross" : tone === "ok" ? "check" : "search", `SUBAGENT ${event.subagent_id} (${event.profile}) · STEP ${event.step} · ${event.phase}`, event.detail, tone);
       break;
     }
     case "tool_finished": {

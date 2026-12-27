@@ -116,6 +116,16 @@ impl ToolRegistry {
         self.tools.insert(tool.name().to_string(), Box::new(tool));
     }
 
+    /// Moves a registered tool by exact name into `dest`, returning `true` if moved.
+    pub fn move_tool_into(&mut self, name: &str, dest: &mut ToolRegistry) -> bool {
+        if let Some((k, v)) = self.tools.remove_entry(name) {
+            dest.tools.insert(k, v);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools
             .values()

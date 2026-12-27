@@ -56,9 +56,10 @@ use athena::{
     McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot, MemoryStore, NetworkAccess, Op,
     PermissionMode, PermissionPolicy, ProjectDocBundle, ProviderRegistry, SandboxMode,
     SandboxPolicy, SessionManager, SkillRegistry, StopReason, StreamDeltaKind, SubagentConfig,
-    SubagentModelFactory, SwitchableModel, ToolRegistry, TurnCheckpointManager, WebServer,
-    Workspace, register_mcp_tools, register_memory_tools, register_sandbox_tools,
-    register_skill_tool, register_subagent_tool, register_workspace_tools_with_options,
+    SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore, SwitchableModel,
+    ToolRegistry, TurnCheckpointManager, WebServer, Workspace, register_mcp_tools,
+    register_memory_tools, register_sandbox_tools, register_skill_tool,
+    register_subagent_tool_with_options, register_workspace_tools_with_options,
 };
 
 fn build_workspace_agent(
@@ -119,7 +120,10 @@ fn build_workspace_agent(
             .build_model(&chosen_p, chosen_m.as_deref())
             .map(|(_, _, m)| m)
     });
-    register_subagent_tool(
+    let subagent_registry = SubagentRegistry::for_workspace(&ws.root);
+    let subagent_store = SubagentStore::default().shared();
+    let subagent_progress = SubagentProgressHub::default();
+    register_subagent_tool_with_options(
         &mut tools,
         ws.clone(),
         subagent_model_factory,
@@ -128,6 +132,9 @@ fn build_workspace_agent(
         Some(project_docs.clone()),
         Arc::clone(&cancel_flag),
         SubagentConfig::default(),
+        subagent_registry,
+        subagent_store,
+        Some(subagent_progress.clone()),
     );
     let mcp_cfg = McpConfig::for_workspace(&ws.root);
     if !mcp_cfg.servers.is_empty() {
@@ -172,6 +179,7 @@ fn build_workspace_agent(
     .with_permission_policy(permission_policy)
     .with_workspace(ws.clone())
     .with_checkpoints(checkpoints)
+    .with_subagent_progress(subagent_progress)
     .with_cancel_signal(cancel_flag);
     if let Some((cp, cm, comp_model)) = registry.build_compactor_model() {
         agent = agent.with_labeled_compactor(cp, cm, comp_model);
@@ -341,6 +349,16 @@ fn render_tui_event(event: &Event) {
         Event::ToolFinished { step, result, .. } => {
             let tag = if result.is_error { "err" } else { "ok" };
             println!("  [step {step}] <- [{tag}] {}", result.output);
+        }
+        Event::SubagentProgress {
+            subagent_id,
+            profile,
+            phase,
+            step,
+            detail,
+            ..
+        } => {
+            println!("  [subagent {subagent_id} ({profile}) step {step}] {phase}: {detail}");
         }
         Event::CompactionStarted { manual, .. } => {
             let tag = if *manual { "manual" } else { "auto" };
@@ -662,8 +680,23 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /agents, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
             );
+            continue;
+        }
+
+        if input == "/agents" {
+            let reg = SubagentRegistry::for_workspace(&workspace_dir);
+            for prof in reg.list() {
+                println!(
+                    "  - {} [{}] (max_steps={}, tools={}): {}",
+                    prof.name,
+                    prof.scope.as_str(),
+                    prof.max_steps,
+                    prof.allowed_tools.join(","),
+                    prof.description
+                );
+            }
             continue;
         }
 

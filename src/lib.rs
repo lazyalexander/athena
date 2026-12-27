@@ -26,7 +26,7 @@ pub mod workspace;
 pub use agent::Agent;
 pub use agent_loop::{
     AllowAllGate, ApprovalGate, run_turn, run_turn_with_gate, run_turn_with_hooks,
-    run_turn_with_policy,
+    run_turn_with_policy, run_turn_with_runtime,
 };
 pub use checkpoint::{
     CheckpointSummary, SharedCheckpoints, TurnCheckpointManager, UndoSummary,
@@ -83,8 +83,10 @@ pub use skills::{
     register_skill_tool,
 };
 pub use subagent::{
-    SubagentConfig, SubagentModelFactory, SubagentOutcome, register_subagent_tool,
-    run_readonly_subagent,
+    READONLY_TOOL_ALLOWLIST, SharedSubagentStore, SubagentConfig, SubagentModelFactory,
+    SubagentOutcome, SubagentProfile, SubagentProgress, SubagentProgressHub, SubagentRegistry,
+    SubagentScope, SubagentStore, register_subagent_tool, register_subagent_tool_with_options,
+    run_readonly_subagent, run_subagent_with_profile,
 };
 pub use thread_manager::{
     TaskContext, ThreadKind, ThreadManager, ThreadManagerConfig, ThreadSnapshot, ThreadState,

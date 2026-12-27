@@ -1239,6 +1239,23 @@ function handleEvent(event: ProtocolEvent): void {
       );
       break;
     }
+    case "subagent_progress": {
+      const card = ensureTurnCard(event.op_id);
+      const tone =
+        event.phase === "error" || event.phase === "tool_error"
+          ? "err"
+          : event.phase === "completed" || event.phase === "tool_done"
+            ? "ok"
+            : "info";
+      appendStepLine(
+        card,
+        tone === "err" ? "cross" : tone === "ok" ? "check" : "search",
+        `SUBAGENT ${event.subagent_id} (${event.profile}) · STEP ${event.step} · ${event.phase}`,
+        event.detail,
+        tone
+      );
+      break;
+    }
     case "compaction_started": {
       const mode = event.manual ? "MANUAL" : "AUTO";
       appendNoticeCard("COMPACTING CONTEXT", `Summarizing older turns (${mode})...`);

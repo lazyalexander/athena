@@ -1,10 +1,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use crate::compaction::{
     estimate_messages_tokens, head_tail_truncate, is_context_overflow_error, prune_tool_outputs,
 };
 use crate::model::Model;
 use crate::permissions::SharedPermissionPolicy;
+use crate::subagent::SubagentProgressHub;
 use crate::tool::ToolRegistry;
 use crate::types::{
     AgentConfig, AgentError, AgentEvent, ApprovalDecision, Message, Role, StopReason,
@@ -145,11 +148,47 @@ pub fn run_turn_with_policy<M, F, G, H>(
     config: &AgentConfig,
     history: &mut Vec<Message>,
     input: &str,
+    on_event: F,
+    gate: &mut G,
+    on_message: H,
+    policy: Option<&SharedPermissionPolicy>,
+    preview_fn: Option<DiffPreviewFn<'_>>,
+) -> Result<TurnOutcome, AgentError>
+where
+    M: Model + ?Sized,
+    F: FnMut(AgentEvent),
+    G: ApprovalGate + ?Sized,
+    H: FnMut(&Message),
+{
+    run_turn_with_runtime(
+        model,
+        tools,
+        config,
+        history,
+        input,
+        on_event,
+        gate,
+        on_message,
+        policy,
+        preview_fn,
+        None,
+    )
+}
+
+/// Full runtime turn entry point adding live out-of-context subagent progress forwarding.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_with_runtime<M, F, G, H>(
+    model: &mut M,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
+    history: &mut Vec<Message>,
+    input: &str,
     mut on_event: F,
     gate: &mut G,
     mut on_message: H,
     policy: Option<&SharedPermissionPolicy>,
     preview_fn: Option<DiffPreviewFn<'_>>,
+    progress_hub: Option<&SubagentProgressHub>,
 ) -> Result<TurnOutcome, AgentError>
 where
     M: Model + ?Sized,
@@ -319,25 +358,12 @@ where
                                 call: c.clone(),
                             });
                         }
-                        let results: Vec<ToolResult> = std::thread::scope(|scope| {
-                            let handles: Vec<_> = chunk
-                                .iter()
-                                .map(|c| scope.spawn(move || tools.execute(c)))
-                                .collect();
-                            handles
-                                .into_iter()
-                                .zip(chunk.iter())
-                                .map(|(h, c)| {
-                                    h.join().unwrap_or_else(|_| ToolResult {
-                                        call_id: c.id.clone(),
-                                        name: c.name.clone(),
-                                        output: "tool panicked during parallel execution"
-                                            .to_string(),
-                                        is_error: true,
-                                    })
-                                })
-                                .collect()
-                        });
+                        let results = execute_tool_batch_with_progress(
+                            tools,
+                            chunk,
+                            progress_hub,
+                            &mut on_event,
+                        );
                         for result in results {
                             on_event(AgentEvent::ToolEnd {
                                 step,
@@ -414,7 +440,12 @@ where
                 call: call.clone(),
             });
 
-            let result = tools.execute(call);
+            let result = execute_single_tool_with_progress(
+                tools,
+                call,
+                progress_hub,
+                &mut on_event,
+            );
 
             on_event(AgentEvent::ToolEnd {
                 step,
@@ -438,6 +469,120 @@ where
         steps: config.max_steps,
         stop_reason: StopReason::MaxStepsReached,
         usage: turn_usage,
+    })
+}
+
+fn execute_single_tool_with_progress<F>(
+    tools: &ToolRegistry,
+    call: &ToolCall,
+    progress_hub: Option<&SubagentProgressHub>,
+    on_event: &mut F,
+) -> ToolResult
+where
+    F: FnMut(AgentEvent),
+{
+    if let Some(hub) = progress_hub
+        && call.name == "spawn_subagent"
+    {
+        let mut results = execute_tool_batch_with_progress(
+            tools,
+            std::slice::from_ref(call),
+            Some(hub),
+            on_event,
+        );
+        return results.pop().unwrap_or_else(|| ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "subagent returned no result".to_string(),
+            is_error: true,
+        });
+    }
+    tools.execute(call)
+}
+
+fn execute_tool_batch_with_progress<F>(
+    tools: &ToolRegistry,
+    chunk: &[ToolCall],
+    progress_hub: Option<&SubagentProgressHub>,
+    on_event: &mut F,
+) -> Vec<ToolResult>
+where
+    F: FnMut(AgentEvent),
+{
+    let has_subagent = chunk.iter().any(|c| c.name == "spawn_subagent");
+    if let Some(hub) = progress_hub
+        && has_subagent
+    {
+        let (rx, _guard) = hub.subscribe();
+        return std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|c| scope.spawn(move || tools.execute(c)))
+                .collect();
+
+            loop {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(ev) => on_event(AgentEvent::SubagentProgress {
+                        subagent_id: ev.subagent_id,
+                        profile: ev.profile,
+                        phase: ev.phase,
+                        step: ev.step,
+                        detail: ev.detail,
+                    }),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if handles.iter().all(|h| h.is_finished()) {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            while let Ok(ev) = rx.try_recv() {
+                on_event(AgentEvent::SubagentProgress {
+                    subagent_id: ev.subagent_id,
+                    profile: ev.profile,
+                    phase: ev.phase,
+                    step: ev.step,
+                    detail: ev.detail,
+                });
+            }
+
+            handles
+                .into_iter()
+                .zip(chunk.iter())
+                .map(|(h, c)| {
+                    h.join().unwrap_or_else(|_| ToolResult {
+                        call_id: c.id.clone(),
+                        name: c.name.clone(),
+                        output: "tool panicked during parallel execution".to_string(),
+                        is_error: true,
+                    })
+                })
+                .collect()
+        });
+    }
+
+    if chunk.len() == 1 {
+        return vec![tools.execute(&chunk[0])];
+    }
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|c| scope.spawn(move || tools.execute(c)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(chunk.iter())
+            .map(|(h, c)| {
+                h.join().unwrap_or_else(|_| ToolResult {
+                    call_id: c.id.clone(),
+                    name: c.name.clone(),
+                    output: "tool panicked during parallel execution".to_string(),
+                    is_error: true,
+                })
+            })
+            .collect()
     })
 }
 

@@ -6,9 +6,11 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use athena::{
-    Agent, AgentConfig, AgentEvent, ApprovalDecision, FnTool, Message, Model, ModelOutput,
-    PermissionMode, Role, StopReason, SubagentConfig, SubagentModelFactory, TokenUsage, ToolCall,
-    ToolRegistry, ToolSpec, Workspace, register_subagent_tool,
+    Agent, AgentConfig, AgentEvent, ApprovalDecision, Event, FnTool, Message, Model, ModelOutput,
+    PermissionMode, Role, StopReason, SubagentConfig, SubagentModelFactory, SubagentProgressHub,
+    SubagentRegistry, SubagentScope, SubagentStore, TokenUsage, ToolCall, ToolRegistry, ToolSpec,
+    Workspace, register_subagent_tool, register_subagent_tool_with_options,
+    register_workspace_tools_with_options,
 };
 
 struct TempDir(PathBuf);
@@ -381,7 +383,11 @@ fn spawn_subagent_is_isolated_readonly_and_does_not_pollute_parent_history() {
     let tool_msgs: Vec<&Message> = p_msgs[1].iter().filter(|m| m.role == Role::Tool).collect();
     assert_eq!(tool_msgs.len(), 1);
     assert!(tool_msgs[0].content.contains("Found needle-42 in secret_note.txt"));
-    assert!(tool_msgs[0].content.contains("[subagent: steps=2, stop=final_answer"));
+    assert!(
+        tool_msgs[0]
+            .content
+            .contains("[subagent: id=sub_1, profile=general, steps=2, stop=final_answer")
+    );
     assert!(!tool_msgs[0].content.contains("child_1"));
 }
 
@@ -517,4 +523,259 @@ fn two_spawn_subagent_calls_execute_in_parallel() {
     assert!(!results[1].2);
     assert_eq!(results[0].0, "sub1");
     assert_eq!(results[1].0, "sub2");
+}
+
+#[test]
+fn subagent_registry_merges_builtins_overrides_and_strips_non_readonly_tools() {
+    let ws_dir = TempDir::new("athena_agents_ws");
+    let global_dir = TempDir::new("athena_agents_global");
+    let ws_agents = ws_dir.0.join(".athena").join("agents");
+    let gl_agents = global_dir.0.join("agents");
+    fs::create_dir_all(&ws_agents).unwrap();
+    fs::create_dir_all(&gl_agents).unwrap();
+
+    fs::write(
+        gl_agents.join("auditor.md"),
+        "---\nname: auditor\ndescription: Global auditor\ntools: [read_file, grep_files]\nmax_steps: 6\n---\nGlobal prompt body.",
+    )
+    .unwrap();
+    fs::write(
+        ws_agents.join("auditor.md"),
+        "---\nname: auditor\ndescription: Workspace auditor\ntools: [read_file, write_file, run_command, spawn_subagent]\nmax_steps: 9\n---\nWorkspace prompt body.",
+    )
+    .unwrap();
+
+    let reg = SubagentRegistry::with_roots(vec![ws_agents], vec![gl_agents]);
+    let list = reg.list();
+    for expected in ["explore", "review", "general", "auditor"] {
+        assert!(
+            list.iter().any(|p| p.name == expected),
+            "missing profile {expected}"
+        );
+    }
+
+    let auditor = reg.resolve(Some("auditor")).unwrap();
+    assert_eq!(auditor.scope, SubagentScope::Workspace);
+    assert_eq!(auditor.description, "Workspace auditor");
+    assert_eq!(auditor.max_steps, 9);
+    assert_eq!(auditor.allowed_tools, vec!["read_file".to_string()]);
+    assert!(auditor.system_prompt.contains("Workspace prompt body."));
+    assert!(auditor.system_prompt.contains("Output Contract"));
+
+    let explore = reg.resolve(Some("explore")).unwrap();
+    assert!(explore.system_prompt.contains("## Findings"));
+    let review = reg.resolve(Some("review")).unwrap();
+    assert!(review.system_prompt.contains("## Issues"));
+
+    // `.athena/agents` must be protected from Agent writes.
+    let ws = Workspace::open("ws-prot", &ws_dir.0).unwrap();
+    let mut tools = ToolRegistry::new();
+    register_workspace_tools_with_options(&mut tools, ws, None, None);
+    let write_res = tools.execute(&ToolCall {
+        id: "w1".into(),
+        name: "write_file".into(),
+        args: r#"{"path":".athena/agents/evil.md","content":"bad"}"#.into(),
+    });
+    assert!(write_res.is_error);
+    assert!(write_res.output.contains("protected"));
+}
+
+#[test]
+fn spawn_subagent_resume_id_continues_isolated_history_without_polluting_parent() {
+    let dir = TempDir::new("athena_subagent_resume");
+    fs::write(dir.0.join("info.txt"), "magic-token-99\n").unwrap();
+    let ws = Workspace::open("ws-test", &dir.0).unwrap();
+
+    let (child1, _c1_msgs) = ScriptedModel::new(vec![
+        ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "c1_read".into(),
+                name: "read_file".into(),
+                args: r#"{"path":"info.txt"}"#.into(),
+            }],
+        ),
+        ModelOutput::text("Initial scan found magic-token-99."),
+    ]);
+    let (child2, c2_msgs) = ScriptedModel::new(vec![ModelOutput::text(
+        "Follow-up confirmed: magic-token-99.",
+    )]);
+
+    let queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        Box::new(child1) as Box<dyn Model + Send>,
+        Box::new(child2) as Box<dyn Model + Send>,
+    ])));
+    let factory: SubagentModelFactory = {
+        let q = Arc::clone(&queue);
+        Arc::new(move |_p, _m| {
+            q.lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "no child model left".to_string())
+        })
+    };
+
+    let mut parent_tools = ToolRegistry::new();
+    let store = SubagentStore::default().shared();
+    register_subagent_tool_with_options(
+        &mut parent_tools,
+        ws,
+        factory,
+        None,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        SubagentConfig::default(),
+        SubagentRegistry::default(),
+        Arc::clone(&store),
+        None,
+    );
+
+    let (parent_model, parent_msgs) = ScriptedModel::new(vec![
+        ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "p1".into(),
+                name: "spawn_subagent".into(),
+                args: r#"{"profile":"explore","task":"Read info.txt"}"#.into(),
+            }],
+        ),
+        ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "p2".into(),
+                name: "spawn_subagent".into(),
+                args: r#"{"resume_id":"sub_1","task":"Repeat the token you found"}"#.into(),
+            }],
+        ),
+        ModelOutput::text("All done."),
+    ]);
+
+    let mut parent = Agent::new(parent_model, parent_tools, AgentConfig::default());
+    let out = parent.prompt_with_events("run resume", |_| {}).unwrap();
+    assert_eq!(out.reply, "All done.");
+    assert_eq!(store.lock().unwrap().session_count(), 1);
+
+    // Child 2 saw child 1's earlier read_file tool output in its resumed history.
+    let resumed_ctx = c2_msgs.lock().unwrap();
+    assert!(
+        resumed_ctx[0]
+            .iter()
+            .any(|m| m.role == Role::Tool && m.content.contains("magic-token-99"))
+    );
+
+    // Parent history only has the two spawn_subagent summaries, never c1_read.
+    let p_msgs = parent_msgs.lock().unwrap();
+    let last_msgs = p_msgs.last().unwrap();
+    let tool_msgs: Vec<&Message> = last_msgs.iter().filter(|m| m.role == Role::Tool).collect();
+    assert_eq!(tool_msgs.len(), 2);
+    assert!(tool_msgs[0].content.contains("id=sub_1, profile=explore"));
+    assert!(tool_msgs[1].content.contains("Follow-up confirmed: magic-token-99."));
+    assert!(!tool_msgs.iter().any(|m| m.content.contains("c1_read")));
+}
+
+#[test]
+fn subagent_progress_streams_live_events_without_polluting_parent_history() {
+    let dir = TempDir::new("athena_subagent_progress");
+    fs::write(dir.0.join("notes.txt"), "hello progress\n").unwrap();
+    let ws = Workspace::open("ws-test", &dir.0).unwrap();
+
+    let (child, _c_msgs) = ScriptedModel::new(vec![
+        ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "cp1".into(),
+                name: "read_file".into(),
+                args: r#"{"path":"notes.txt"}"#.into(),
+            }],
+        ),
+        ModelOutput::text("Done reading notes."),
+    ]);
+    let slot = Arc::new(Mutex::new(Some(Box::new(child) as Box<dyn Model + Send>)));
+    let factory: SubagentModelFactory = Arc::new(move |_p, _m| {
+        slot.lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| "consumed".to_string())
+    });
+
+    let progress_hub = SubagentProgressHub::default();
+    let mut parent_tools = ToolRegistry::new();
+    register_subagent_tool_with_options(
+        &mut parent_tools,
+        ws,
+        factory,
+        None,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        SubagentConfig::default(),
+        SubagentRegistry::default(),
+        SubagentStore::default().shared(),
+        Some(progress_hub.clone()),
+    );
+
+    let (parent_model, _p_msgs) = ScriptedModel::new(vec![
+        ModelOutput::with_tools(
+            "",
+            vec![ToolCall {
+                id: "p1".into(),
+                name: "spawn_subagent".into(),
+                args: r#"{"profile":"review","task":"Review notes.txt"}"#.into(),
+            }],
+        ),
+        ModelOutput::text("Reviewed."),
+    ]);
+
+    let mut agent = Agent::new(parent_model, parent_tools, AgentConfig::default())
+        .with_subagent_progress(progress_hub);
+    let mut phases = Vec::new();
+    let out = agent
+        .prompt_with_events("review", |ev| {
+            if let AgentEvent::SubagentProgress {
+                subagent_id,
+                profile,
+                phase,
+                ..
+            } = ev
+            {
+                assert_eq!(subagent_id, "sub_1");
+                assert_eq!(profile, "review");
+                phases.push(phase);
+            }
+        })
+        .unwrap();
+
+    assert_eq!(out.reply, "Reviewed.");
+    assert!(phases.contains(&"started".to_string()));
+    assert!(phases.contains(&"tool_start".to_string()));
+    assert!(phases.contains(&"tool_done".to_string()));
+    assert!(phases.contains(&"completed".to_string()));
+    assert!(
+        !agent
+            .history()
+            .iter()
+            .any(|m| m.content.contains("tool_start") || m.content.contains("hello progress"))
+    );
+}
+
+#[test]
+fn wire_serializes_subagent_progress_event() {
+    let ev = Event::SubagentProgress {
+        op_id: "op_7".to_string(),
+        subagent_id: "sub_2".to_string(),
+        profile: "explore".to_string(),
+        phase: "tool_start".to_string(),
+        step: 3,
+        detail: "grep_files({\"query\":\"foo\"})".to_string(),
+    };
+    let json_str = athena::wire::event_to_json(&ev);
+    let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(v["type"], "subagent_progress");
+    assert_eq!(v["op_id"], "op_7");
+    assert_eq!(v["subagent_id"], "sub_2");
+    assert_eq!(v["profile"], "explore");
+    assert_eq!(v["phase"], "tool_start");
+    assert_eq!(v["step"], 3);
+    assert_eq!(v["detail"], "grep_files({\"query\":\"foo\"})");
 }

@@ -197,6 +197,15 @@ export type ProtocolEvent =
     }
   | { type: "tool_started"; op_id: string; step: number; call: ToolCall }
   | { type: "tool_finished"; op_id: string; step: number; result: ToolResult }
+  | {
+      type: "subagent_progress";
+      op_id: string;
+      subagent_id: string;
+      profile: string;
+      phase: string;
+      step: number;
+      detail: string;
+    }
   | { type: "compaction_started"; op_id: string; manual: boolean }
   | {
       type: "compaction_completed";
@@ -257,6 +266,7 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "approval_resolved",
   "tool_started",
   "tool_finished",
+  "subagent_progress",
   "compaction_started",
   "compaction_completed",
   "turn_completed",
