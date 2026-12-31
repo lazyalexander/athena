@@ -111,6 +111,14 @@ export type HistoryEntry =
       timestamp_ms: number;
       provider: string;
       model: string;
+      kind: "plan_mode_change";
+      enabled: boolean;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
       kind: "sandbox_change";
       mode: SandboxMode;
       network: NetworkAccess;

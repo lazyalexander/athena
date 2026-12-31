@@ -68,6 +68,7 @@ interface TurnCard {
   reasoningBoxes: Map<number, ReasoningBox>;
   streamedText: string;
   streamedReasoning: Map<number, string>;
+  renderRaf: number | null;
 }
 
 interface ApprovalBox {
@@ -81,6 +82,7 @@ interface ApprovalBox {
 const CLIENT_STORAGE_KEY = "athena_tab_client_id";
 const SESSION_STORAGE_KEY = "athena_tab_session_id";
 const THEME_STORAGE_KEY = "athena_ui_theme";
+const THEME_ORDER = ["white-purple", "ivory-gold", "nocturne", "olive-bronze"] as const;
 
 function getOrCreateClientId(): string {
   const existing = window.sessionStorage.getItem(CLIENT_STORAGE_KEY);
@@ -106,6 +108,10 @@ const sessionMeta = requireEl<HTMLElement>("session-meta");
 const sessionMetaSub = requireEl<HTMLElement>("session-meta-sub");
 const threadMeta = requireEl<HTMLElement>("thread-meta");
 const presencePill = requireEl<HTMLElement>("presence-pill");
+const planBtn = requireEl<HTMLButtonElement>("plan-btn");
+const planLabel = requireEl<HTMLElement>("plan-label");
+const themeBtn = requireEl<HTMLButtonElement>("theme-btn");
+const themeLabel = requireEl<HTMLElement>("theme-label");
 const workspaceListEl = requireEl<HTMLElement>("workspace-list");
 const sessionListEl = requireEl<HTMLElement>("session-list");
 const workspaceForm = requireEl<HTMLFormElement>("workspace-form");
@@ -121,6 +127,7 @@ const emptyState = requireEl<HTMLElement>("empty-state");
 const slashMenu = requireEl<HTMLElement>("slash-menu");
 const form = requireEl<HTMLFormElement>("prompt-form");
 const inputEl = requireEl<HTMLTextAreaElement>("prompt-input");
+const stopBtn = requireEl<HTMLButtonElement>("stop-btn");
 const sendBtn = requireEl<HTMLButtonElement>("send-btn");
 
 let workspaces: WorkspaceSnapshot[] = [];
@@ -131,6 +138,7 @@ let activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "ses
 let activeSource: EventSource | null = null;
 let lockedByOther: string | null = null;
 let currentPermissionMode: PermissionMode = "when_necessary";
+let currentPlanMode = false;
 let currentSandboxMode: SandboxMode = "workspace_write";
 let currentNetworkAccess: NetworkAccess = "denied";
 let currentProvider = "demo";
@@ -170,6 +178,19 @@ function hydrateStaticIcons(): void {
 function applyTheme(theme: string): void {
   document.documentElement.dataset.theme = theme;
   window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  themeLabel.textContent = theme.toUpperCase();
+}
+
+function updatePlanUi(): void {
+  planBtn.classList.toggle("is-active", currentPlanMode);
+  planLabel.textContent = currentPlanMode ? "PLAN ON" : "PLAN OFF";
+  form.classList.toggle("is-plan", currentPlanMode);
+  if (lockedByOther === null) {
+    inputEl.placeholder = currentPlanMode
+      ? "Plan Mode active (read-only) — ask Athena to explore or design a plan..."
+      : "Message Athena or type /help for commands... (Enter to send, Shift+Enter newline)";
+  }
+  updateSubbarMeta();
 }
 
 function setConnected(connected: boolean): void {
@@ -182,16 +203,37 @@ function setConnected(connected: boolean): void {
   statusText.textContent = connected ? "ONLINE" : "SYNC...";
 }
 
+function makeMetaChip(text: string, extraClass?: string): HTMLSpanElement {
+  const chip = document.createElement("span");
+  chip.className = extraClass ? `meta-chip ${extraClass}` : "meta-chip";
+  chip.textContent = text;
+  return chip;
+}
+
 function updateSubbarMeta(): void {
-  const skillsTag =
-    currentActiveSkills.length > 0 ? ` · ${currentActiveSkills.length} skill${currentActiveSkills.length === 1 ? "" : "s"}` : "";
   const sbShort =
     currentSandboxMode === "read_only"
       ? "ro"
       : currentSandboxMode === "workspace_write"
         ? "ws"
         : "off";
-  sessionMetaSub.textContent = `${currentProvider}:${currentModel} · perm: ${currentPermissionMode} · sb: ${sbShort}/${currentNetworkAccess} · ${currentTools.length} tools${skillsTag}`;
+  const chips: HTMLSpanElement[] = [
+    makeMetaChip(`${currentProvider}:${currentModel}`),
+    makeMetaChip(`perm: ${currentPermissionMode}`),
+    makeMetaChip(`sb: ${sbShort}/${currentNetworkAccess}`),
+    makeMetaChip(`${currentTools.length} tools`),
+  ];
+  if (currentActiveSkills.length > 0) {
+    chips.push(
+      makeMetaChip(
+        `${currentActiveSkills.length} skill${currentActiveSkills.length === 1 ? "" : "s"}`
+      )
+    );
+  }
+  if (currentPlanMode) {
+    chips.push(makeMetaChip("PLAN READ-ONLY", "meta-chip-plan"));
+  }
+  sessionMetaSub.replaceChildren(...chips);
 }
 
 function updateLockUi(): void {
@@ -203,7 +245,9 @@ function updateLockUi(): void {
     statusText.textContent = "LOCKED";
     inputEl.placeholder = "Session locked — use /takeover, /new, /session <id>, /theme, or /help...";
   } else {
-    inputEl.placeholder = "Message Athena or type /help for commands... (Enter to send)";
+    inputEl.placeholder = currentPlanMode
+      ? "Plan Mode active (read-only) — ask Athena to explore or design a plan..."
+      : "Message Athena or type /help for commands... (Enter to send, Shift+Enter newline)";
     const open = activeSource?.readyState === EventSource.OPEN;
     statusDot.dataset.state = open ? "online" : "offline";
     statusText.textContent = open ? "ONLINE" : "SYNC...";
@@ -212,7 +256,15 @@ function updateLockUi(): void {
 }
 
 function updateSubmitState(): void {
-  sendBtn.disabled = submittingPrompt || activeTurnOps.size > 0;
+  const busy = activeTurnOps.size > 0;
+  sendBtn.disabled = submittingPrompt || busy;
+  stopBtn.hidden = !busy || lockedByOther !== null;
+}
+
+function autoResizeComposer(): void {
+  inputEl.style.height = "auto";
+  const nextHeight = Math.min(Math.max(inputEl.scrollHeight, 24), 180);
+  inputEl.style.height = `${nextHeight}px`;
 }
 
 function renderSidebar(): void {
@@ -388,7 +440,7 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
   emptyState.hidden = true;
 
   const root = document.createElement("article");
-  root.className = "turn-card";
+  root.className = "turn-card is-running";
   root.dataset.opId = opId;
 
   const userRow = document.createElement("div");
@@ -460,10 +512,270 @@ function ensureTurnCard(opId: string, initialPrompt?: string): TurnCard {
     reasoningBoxes: new Map(),
     streamedText: "",
     streamedReasoning: new Map(),
+    renderRaf: null,
   };
   turns.set(opId, card);
   scrollToBottom();
   return card;
+}
+
+function copyTextToClipboard(text: string, btn: HTMLButtonElement): void {
+  const markCopied = () => {
+    btn.textContent = "COPIED";
+    window.setTimeout(() => {
+      btn.textContent = "COPY";
+    }, 1400);
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    void navigator.clipboard.writeText(text).then(markCopied).catch(() => {
+      fallbackCopyText(text, markCopied);
+    });
+    return;
+  }
+  fallbackCopyText(text, markCopied);
+}
+
+function fallbackCopyText(text: string, onDone: () => void): void {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+    onDone();
+  } catch {
+    // Ignore copy failure if blocked by browser.
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
+function appendInlineMarkdown(parent: HTMLElement, text: string): void {
+  let i = 0;
+  let plain = "";
+  const flushPlain = () => {
+    if (plain.length > 0) {
+      parent.appendChild(document.createTextNode(plain));
+      plain = "";
+    }
+  };
+
+  while (i < text.length) {
+    if (text[i] === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end !== -1 && end > i + 1) {
+        flushPlain();
+        const code = document.createElement("code");
+        code.className = "md-code-inline";
+        code.textContent = text.slice(i + 1, end);
+        parent.appendChild(code);
+        i = end + 1;
+        continue;
+      }
+    }
+
+    if (text.startsWith("**", i)) {
+      const end = text.indexOf("**", i + 2);
+      if (end !== -1 && end > i + 2) {
+        flushPlain();
+        const strong = document.createElement("strong");
+        strong.textContent = text.slice(i + 2, end);
+        parent.appendChild(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+
+    if (text[i] === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen !== -1) {
+          const label = text.slice(i + 1, closeBracket);
+          const href = text.slice(closeBracket + 2, closeParen).trim();
+          if (href.startsWith("https://") || href.startsWith("http://")) {
+            flushPlain();
+            const link = document.createElement("a");
+            link.className = "md-link";
+            link.href = href;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = label || href;
+            parent.appendChild(link);
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    plain += text[i];
+    i += 1;
+  }
+  flushPlain();
+}
+
+function makeCodeBlock(lang: string, codeText: string): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "md-code-wrap";
+
+  const head = document.createElement("div");
+  head.className = "md-code-head";
+  const langEl = document.createElement("span");
+  langEl.textContent = lang || "code";
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "md-copy-btn";
+  copyBtn.textContent = "COPY";
+  copyBtn.addEventListener("click", () => {
+    copyTextToClipboard(codeText, copyBtn);
+  });
+  head.append(langEl, copyBtn);
+
+  const pre = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = codeText;
+  pre.appendChild(code);
+
+  wrap.append(head, pre);
+  return wrap;
+}
+
+function renderMarkdown(container: HTMLElement, raw: string): void {
+  const frag = document.createDocumentFragment();
+  if (!raw) {
+    container.replaceChildren();
+    return;
+  }
+
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  let idx = 0;
+  let paraLines: string[] = [];
+
+  const flushParagraph = () => {
+    if (paraLines.length === 0) {
+      return;
+    }
+    const p = document.createElement("p");
+    p.className = "md-p";
+    paraLines.forEach((line, lineIdx) => {
+      if (lineIdx > 0) {
+        p.appendChild(document.createElement("br"));
+      }
+      appendInlineMarkdown(p, line);
+    });
+    frag.appendChild(p);
+    paraLines = [];
+  };
+
+  while (idx < lines.length) {
+    const line = lines[idx] ?? "";
+    const trimmed = line.trim();
+
+    if (trimmed.startsWith("```")) {
+      flushParagraph();
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      idx += 1;
+      while (idx < lines.length && !(lines[idx] ?? "").trim().startsWith("```")) {
+        codeLines.push(lines[idx] ?? "");
+        idx += 1;
+      }
+      if (idx < lines.length) {
+        idx += 1;
+      }
+      frag.appendChild(makeCodeBlock(lang, codeLines.join("\n")));
+      continue;
+    }
+
+    if (trimmed.length === 0) {
+      flushParagraph();
+      idx += 1;
+      continue;
+    }
+
+    if (trimmed === "---" || trimmed === "***") {
+      flushParagraph();
+      const hr = document.createElement("hr");
+      hr.className = "md-hr";
+      frag.appendChild(hr);
+      idx += 1;
+      continue;
+    }
+
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushParagraph();
+      const level = headingMatch[1]?.length ?? 2;
+      const h = document.createElement(`h${level}`);
+      h.className = `md-h${level}`;
+      appendInlineMarkdown(h, headingMatch[2] ?? "");
+      frag.appendChild(h);
+      idx += 1;
+      continue;
+    }
+
+    if (trimmed.startsWith("> ")) {
+      flushParagraph();
+      const bq = document.createElement("blockquote");
+      bq.className = "md-blockquote";
+      const quoteLines: string[] = [];
+      while (idx < lines.length && (lines[idx] ?? "").trim().startsWith("> ")) {
+        quoteLines.push((lines[idx] ?? "").trim().slice(2));
+        idx += 1;
+      }
+      appendInlineMarkdown(bq, quoteLines.join(" "));
+      frag.appendChild(bq);
+      continue;
+    }
+
+    if (/^[-*]\s+/.test(trimmed)) {
+      flushParagraph();
+      const ul = document.createElement("ul");
+      ul.className = "md-ul";
+      while (idx < lines.length && /^[-*]\s+/.test((lines[idx] ?? "").trim())) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, (lines[idx] ?? "").trim().replace(/^[-*]\s+/, ""));
+        ul.appendChild(li);
+        idx += 1;
+      }
+      frag.appendChild(ul);
+      continue;
+    }
+
+    if (/^\d+\.\s+/.test(trimmed)) {
+      flushParagraph();
+      const ol = document.createElement("ol");
+      ol.className = "md-ol";
+      while (idx < lines.length && /^\d+\.\s+/.test((lines[idx] ?? "").trim())) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, (lines[idx] ?? "").trim().replace(/^\d+\.\s+/, ""));
+        ol.appendChild(li);
+        idx += 1;
+      }
+      frag.appendChild(ol);
+      continue;
+    }
+
+    paraLines.push(line);
+    idx += 1;
+  }
+
+  flushParagraph();
+  container.replaceChildren(frag);
+}
+
+function scheduleStreamRender(card: TurnCard): void {
+  if (card.renderRaf !== null) {
+    return;
+  }
+  card.renderRaf = window.requestAnimationFrame(() => {
+    card.renderRaf = null;
+    renderMarkdown(card.replyEl, card.streamedText);
+    scrollToBottom();
+  });
 }
 
 function touchActivity(
@@ -685,6 +997,7 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
   clearTimeline();
   let currentCard: TurnCard | null = null;
   let histIdx = 0;
+  let restoredPlan = false;
 
   for (const entry of normalizedEntries) {
     if (entry.kind === "model_switch") {
@@ -696,6 +1009,16 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
     }
     if (entry.kind === "permission_change") {
       appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${entry.mode}`);
+      continue;
+    }
+    if (entry.kind === "plan_mode_change") {
+      restoredPlan = entry.enabled;
+      appendNoticeCard(
+        entry.enabled ? "PLAN MODE ON" : "PLAN MODE OFF",
+        entry.enabled
+          ? "Read-only planning active: all mutating/sensitive tools are blocked until /plan off."
+          : "Normal execution resumed."
+      );
       continue;
     }
     if (entry.kind === "sandbox_change") {
@@ -729,6 +1052,7 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
     if (msg.role === "user") {
       histIdx += 1;
       currentCard = ensureTurnCard(`hist_${histIdx}`, msg.content);
+      currentCard.root.classList.remove("is-running");
       currentCard.statusEl.textContent =
         entry.provider && entry.model
           ? `${entry.provider}:${entry.model} · RESTORED`
@@ -753,7 +1077,7 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
         );
       }
       if (msg.tool_calls.length === 0) {
-        currentCard.replyEl.textContent = msg.content;
+        renderMarkdown(currentCard.replyEl, msg.content);
       }
     } else if (msg.role === "tool" && currentCard) {
       appendStepLine(
@@ -765,6 +1089,8 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
       );
     }
   }
+  currentPlanMode = restoredPlan;
+  updatePlanUi();
 }
 
 function scrollToBottom(): void {
@@ -819,7 +1145,23 @@ function hideSlashMenu(): void {
 function applySlashCompletion(cmd: SlashCommandDef): void {
   inputEl.value = cmd.takesArgs ? `/${cmd.name} ` : `/${cmd.name}`;
   hideSlashMenu();
+  autoResizeComposer();
   inputEl.focus();
+}
+
+async function sendPlanToggle(enabled: boolean): Promise<void> {
+  const res = await fetch("/plan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: activeSessionId,
+      client_id: clientId,
+      enabled: enabled ? "on" : "off",
+    }),
+  });
+  if (!res.ok) {
+    appendNoticeCard("PLAN MODE ERROR", `Failed to toggle plan mode (HTTP ${res.status})`, true);
+  }
 }
 
 async function executeSlashCommand(raw: string): Promise<boolean> {
@@ -1042,19 +1384,7 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
         appendNoticeCard("PLAN MODE", "Usage: /plan <on|off>");
         return true;
       }
-      const enabled = raw === "on" || raw === "true";
-      const res = await fetch("/plan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: activeSessionId,
-          client_id: clientId,
-          enabled: enabled ? "on" : "off",
-        }),
-      });
-      if (!res.ok) {
-        appendNoticeCard("PLAN MODE ERROR", `Failed to toggle plan mode (HTTP ${res.status})`, true);
-      }
+      await sendPlanToggle(raw === "on" || raw === "true");
       return true;
     }
     case "sandbox": {
@@ -1115,10 +1445,11 @@ function handleEvent(event: ProtocolEvent): void {
     case "session_ready": {
       lockedByOther = null;
       currentPermissionMode = event.permission_mode;
+      currentPlanMode = false;
       currentProvider = event.provider;
       currentModel = event.model;
       currentTools = event.tools;
-      updateSubbarMeta();
+      updatePlanUi();
       updateLockUi();
       setConnected(true);
       if (activeTurnOps.size === 0) {
@@ -1132,6 +1463,8 @@ function handleEvent(event: ProtocolEvent): void {
       break;
     }
     case "plan_mode_changed": {
+      currentPlanMode = event.enabled;
+      updatePlanUi();
       appendNoticeCard(
         event.enabled ? "PLAN MODE ON" : "PLAN MODE OFF",
         event.enabled
@@ -1243,7 +1576,7 @@ function handleEvent(event: ProtocolEvent): void {
         card.statusEl.textContent = `STEP ${event.step} · THINKING...`;
       } else {
         card.streamedText += event.delta;
-        card.replyEl.textContent = card.streamedText;
+        scheduleStreamRender(card);
         card.statusEl.textContent = `STEP ${event.step} · STREAMING`;
       }
       scrollToBottom();
@@ -1268,8 +1601,12 @@ function handleEvent(event: ProtocolEvent): void {
         }
       }
       if (event.tool_call_count > 0) {
+        if (card.renderRaf !== null) {
+          window.cancelAnimationFrame(card.renderRaf);
+          card.renderRaf = null;
+        }
         card.streamedText = "";
-        card.replyEl.textContent = "";
+        card.replyEl.replaceChildren();
       }
       break;
     }
@@ -1385,11 +1722,16 @@ function handleEvent(event: ProtocolEvent): void {
       activeTurnOps.delete(event.op_id);
       updateSubmitState();
       const card = ensureTurnCard(event.op_id);
+      card.root.classList.remove("is-running");
+      if (card.renderRaf !== null) {
+        window.cancelAnimationFrame(card.renderRaf);
+        card.renderRaf = null;
+      }
       if (card.activityCount > 0) {
         touchActivity(card, undefined, false);
       }
       card.statusEl.textContent = `${event.steps} STEP${event.steps === 1 ? "" : "S"} · ${event.stop_reason.toUpperCase()}`;
-      card.replyEl.textContent = event.reply || `(stopped: ${event.stop_reason})`;
+      renderMarkdown(card.replyEl, event.reply || `(stopped: ${event.stop_reason})`);
       scrollToBottom();
       break;
     }
@@ -1404,6 +1746,11 @@ function handleEvent(event: ProtocolEvent): void {
       }
       if (event.op_id) {
         const card = ensureTurnCard(event.op_id);
+        card.root.classList.remove("is-running");
+        if (card.renderRaf !== null) {
+          window.cancelAnimationFrame(card.renderRaf);
+          card.renderRaf = null;
+        }
         card.statusEl.textContent = `ERROR: ${event.code.toUpperCase()}`;
         card.replyEl.classList.add("reply-error");
         card.replyEl.textContent = event.message;
@@ -1518,7 +1865,9 @@ async function switchToSession(nextSessionId: string): Promise<void> {
   activeSessionId = nextSessionId;
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, activeSessionId);
   lockedByOther = null;
+  currentPlanMode = false;
   clearTimeline();
+  updatePlanUi();
   renderSidebar();
 
   attachEventSource(activeSessionId);
@@ -1534,6 +1883,7 @@ async function submitPromptText(raw: string): Promise<void> {
 
   if (text.startsWith("/")) {
     inputEl.value = "";
+    autoResizeComposer();
     try {
       await executeSlashCommand(text);
     } catch (err) {
@@ -1564,6 +1914,7 @@ async function submitPromptText(raw: string): Promise<void> {
   }
 
   inputEl.value = "";
+  autoResizeComposer();
   submittingPrompt = true;
   updateSubmitState();
   try {
@@ -1609,10 +1960,14 @@ form.addEventListener("submit", (e) => {
 });
 
 inputEl.addEventListener("input", () => {
+  autoResizeComposer();
   renderSlashMenu();
 });
 
 inputEl.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) {
+    return;
+  }
   if (!slashMenu.hidden && slashMatches.length > 0) {
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -1671,6 +2026,31 @@ lockNewSessionBtn.addEventListener("click", () => {
 
 lockTakeoverBtn.addEventListener("click", () => {
   void handleTakeover();
+});
+
+planBtn.addEventListener("click", () => {
+  if (lockedByOther !== null) {
+    appendNoticeCard("SESSION LOCKED", `Cannot toggle Plan Mode while ${lockedByOther} owns [${activeSessionId}].`, true);
+    return;
+  }
+  void sendPlanToggle(!currentPlanMode);
+});
+
+themeBtn.addEventListener("click", () => {
+  const cur = (document.documentElement.dataset.theme ?? "white-purple") as (typeof THEME_ORDER)[number];
+  const curIdx = THEME_ORDER.indexOf(cur);
+  const next = THEME_ORDER[(curIdx + 1) % THEME_ORDER.length] ?? "white-purple";
+  applyTheme(next);
+});
+
+stopBtn.addEventListener("click", () => {
+  void interruptSession(activeSessionId, clientId).catch((err) => {
+    appendNoticeCard(
+      "INTERRUPT FAILED",
+      err instanceof Error ? err.message : String(err),
+      true
+    );
+  });
 });
 
 workspaceForm.addEventListener("submit", async (e) => {

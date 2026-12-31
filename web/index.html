@@ -53,6 +53,24 @@
             </div>
 
             <div class="topbar-actions">
+              <button
+                id="plan-btn"
+                class="pill-btn plan-pill"
+                type="button"
+                title="Toggle read-only Plan Mode (/plan on|off)"
+              >
+                <span data-icon="shield" data-icon-size="12"></span>
+                <span id="plan-label">PLAN OFF</span>
+              </button>
+              <button
+                id="theme-btn"
+                class="pill-btn theme-pill"
+                type="button"
+                title="Switch color theme (/theme)"
+              >
+                <span data-icon="theme" data-icon-size="12"></span>
+                <span id="theme-label">WHITE-PURPLE</span>
+              </button>
               <div class="conn-pill">
                 <span id="status-dot" class="status-dot" data-state="offline"></span>
                 <span id="status-text">SYNC</span>
@@ -62,7 +80,7 @@
 
           <div class="subbar">
             <p id="workspace-path" class="workspace-path">loading workspace...</p>
-            <span id="session-meta-sub" class="session-meta-sub"></span>
+            <div id="session-meta-sub" class="session-meta-sub"></div>
           </div>
         </header>
 
@@ -84,7 +102,9 @@
           <section id="empty-state" class="empty-state">
             <div class="empty-sigil" data-icon="athena" data-icon-size="56"></div>
             <h2>Athena</h2>
-            <p class="empty-hint">Type a message or <code>/help</code> for commands</p>
+            <p class="empty-hint">
+              Type a prompt, <code>/plan on</code> to plan safely, or <code>/help</code> for commands
+            </p>
           </section>
         </main>
 
@@ -93,9 +113,13 @@
           <form id="prompt-form" class="composer">
             <textarea
               id="prompt-input"
-              rows="2"
-              placeholder="Message Athena or type /help for commands... (Enter to send)"
+              rows="1"
+              placeholder="Message Athena or type /help for commands... (Enter to send, Shift+Enter newline)"
             ></textarea>
+            <button id="stop-btn" class="btn-stop" type="button" hidden title="Interrupt active turn (/stop)">
+              <span data-icon="stop" data-icon-size="13"></span>
+              <span>STOP</span>
+            </button>
             <button id="send-btn" class="btn-primary" type="submit">
               <span data-icon="send" data-icon-size="14"></span>
               <span>SEND</span>

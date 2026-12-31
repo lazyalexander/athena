@@ -382,7 +382,9 @@ var VECTOR_ICONS = {
   send: `<path d="M12 19.5V5.2" /><path d="m6.2 10.8 5.8-5.8 5.8 5.8" />`,
   reset: `<path d="M5.5 10.5a7 7 0 1 1 .8 6" /><path d="M5.5 5.8v4.7h4.7" />`,
   search: `<circle cx="10.8" cy="10.8" r="6" /><path d="m15.3 15.3 4.2 4.2" />`,
-  terminal: `<rect x="3.5" y="4.8" width="17" height="14.4" rx="2.6" /><path d="m7.6 10 2.6 2.2-2.6 2.2M12.2 14.5h4" />`
+  terminal: `<rect x="3.5" y="4.8" width="17" height="14.4" rx="2.6" /><path d="m7.6 10 2.6 2.2-2.6 2.2M12.2 14.5h4" />`,
+  stop: `<rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor" fill-opacity="0.16" />`,
+  theme: `<circle cx="12" cy="12" r="4" /><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6" />`
 };
 function createPixelIcon(name, size = 16) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -414,7 +416,13 @@ function iconForTool(toolName) {
       return "folder";
     case "grep_files":
     case "memory_search":
+    case "lsp_definition":
+    case "lsp_references":
+    case "lsp_hover":
+    case "lsp_symbols":
       return "search";
+    case "lsp_diagnostics":
+      return "guard";
     case "read_file":
     case "memory_read":
     case "read_skill":
@@ -426,8 +434,14 @@ function iconForTool(toolName) {
     case "delete_file":
       return "cross";
     case "run_command":
+    case "start_terminal":
+    case "read_terminal":
+    case "write_terminal":
+    case "stop_terminal":
+    case "list_terminals":
       return "terminal";
     case "spawn_subagent":
+    case "spawn_worker":
       return "bolt";
     case "current_time":
     case "unix_time":
@@ -760,6 +774,7 @@ async function switchModel(sessionId, clientId, provider, model) {
 var CLIENT_STORAGE_KEY = "athena_tab_client_id";
 var SESSION_STORAGE_KEY = "athena_tab_session_id";
 var THEME_STORAGE_KEY = "athena_ui_theme";
+var THEME_ORDER = ["white-purple", "ivory-gold", "nocturne", "olive-bronze"];
 function getOrCreateClientId() {
   const existing = window.sessionStorage.getItem(CLIENT_STORAGE_KEY);
   if (existing) {
@@ -779,6 +794,10 @@ var sessionMeta = requireEl("session-meta");
 var sessionMetaSub = requireEl("session-meta-sub");
 var threadMeta = requireEl("thread-meta");
 var presencePill = requireEl("presence-pill");
+var planBtn = requireEl("plan-btn");
+var planLabel = requireEl("plan-label");
+var themeBtn = requireEl("theme-btn");
+var themeLabel = requireEl("theme-label");
 var workspaceListEl = requireEl("workspace-list");
 var sessionListEl = requireEl("session-list");
 var workspaceForm = requireEl("workspace-form");
@@ -794,6 +813,7 @@ var emptyState = requireEl("empty-state");
 var slashMenu = requireEl("slash-menu");
 var form = requireEl("prompt-form");
 var inputEl = requireEl("prompt-input");
+var stopBtn = requireEl("stop-btn");
 var sendBtn = requireEl("send-btn");
 var workspaces = [];
 var sessions = [];
@@ -803,6 +823,7 @@ var activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "ses
 var activeSource = null;
 var lockedByOther = null;
 var currentPermissionMode = "when_necessary";
+var currentPlanMode = false;
 var currentSandboxMode = "workspace_write";
 var currentNetworkAccess = "denied";
 var currentProvider = "demo";
@@ -836,6 +857,18 @@ function hydrateStaticIcons() {
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  themeLabel.textContent = theme.toUpperCase();
+}
+function updatePlanUi() {
+  planBtn.classList.toggle("is-active", currentPlanMode);
+  planLabel.textContent = currentPlanMode ? "PLAN ON" : "PLAN OFF";
+  form.classList.toggle("is-plan", currentPlanMode);
+  if (lockedByOther === null) {
+    inputEl.placeholder = currentPlanMode
+      ? "Plan Mode active (read-only) — ask Athena to explore or design a plan..."
+      : "Message Athena or type /help for commands... (Enter to send, Shift+Enter newline)";
+  }
+  updateSubbarMeta();
 }
 function setConnected(connected) {
   if (lockedByOther) {
@@ -846,10 +879,27 @@ function setConnected(connected) {
   statusDot.dataset.state = connected ? "online" : "offline";
   statusText.textContent = connected ? "ONLINE" : "SYNC...";
 }
+function makeMetaChip(text, extraClass) {
+  const chip = document.createElement("span");
+  chip.className = extraClass ? `meta-chip ${extraClass}` : "meta-chip";
+  chip.textContent = text;
+  return chip;
+}
 function updateSubbarMeta() {
-  const skillsTag = currentActiveSkills.length > 0 ? ` · ${currentActiveSkills.length} skill${currentActiveSkills.length === 1 ? "" : "s"}` : "";
   const sbShort = currentSandboxMode === "read_only" ? "ro" : currentSandboxMode === "workspace_write" ? "ws" : "off";
-  sessionMetaSub.textContent = `${currentProvider}:${currentModel} · perm: ${currentPermissionMode} · sb: ${sbShort}/${currentNetworkAccess} · ${currentTools.length} tools${skillsTag}`;
+  const chips = [
+    makeMetaChip(`${currentProvider}:${currentModel}`),
+    makeMetaChip(`perm: ${currentPermissionMode}`),
+    makeMetaChip(`sb: ${sbShort}/${currentNetworkAccess}`),
+    makeMetaChip(`${currentTools.length} tools`)
+  ];
+  if (currentActiveSkills.length > 0) {
+    chips.push(makeMetaChip(`${currentActiveSkills.length} skill${currentActiveSkills.length === 1 ? "" : "s"}`));
+  }
+  if (currentPlanMode) {
+    chips.push(makeMetaChip("PLAN READ-ONLY", "meta-chip-plan"));
+  }
+  sessionMetaSub.replaceChildren(...chips);
 }
 function updateLockUi() {
   const isLocked = lockedByOther !== null;
@@ -860,7 +910,9 @@ function updateLockUi() {
     statusText.textContent = "LOCKED";
     inputEl.placeholder = "Session locked — use /takeover, /new, /session <id>, /theme, or /help...";
   } else {
-    inputEl.placeholder = "Message Athena or type /help for commands... (Enter to send)";
+    inputEl.placeholder = currentPlanMode
+      ? "Plan Mode active (read-only) — ask Athena to explore or design a plan..."
+      : "Message Athena or type /help for commands... (Enter to send, Shift+Enter newline)";
     const open = activeSource?.readyState === EventSource.OPEN;
     statusDot.dataset.state = open ? "online" : "offline";
     statusText.textContent = open ? "ONLINE" : "SYNC...";
@@ -868,7 +920,14 @@ function updateLockUi() {
   updateSubmitState();
 }
 function updateSubmitState() {
-  sendBtn.disabled = submittingPrompt || activeTurnOps.size > 0;
+  const busy = activeTurnOps.size > 0;
+  sendBtn.disabled = submittingPrompt || busy;
+  stopBtn.hidden = !busy || lockedByOther !== null;
+}
+function autoResizeComposer() {
+  inputEl.style.height = "auto";
+  const nextHeight = Math.min(Math.max(inputEl.scrollHeight, 24), 180);
+  inputEl.style.height = `${nextHeight}px`;
 }
 function renderSidebar() {
   const activeSession = sessions.find((s) => s.id === activeSessionId);
@@ -1014,7 +1073,7 @@ function ensureTurnCard(opId, initialPrompt) {
   }
   emptyState.hidden = true;
   const root = document.createElement("article");
-  root.className = "turn-card";
+  root.className = "turn-card is-running";
   root.dataset.opId = opId;
   const userRow = document.createElement("div");
   userRow.className = "turn-user";
@@ -1072,11 +1131,244 @@ function ensureTurnCard(opId, initialPrompt) {
     statusEl,
     reasoningBoxes: new Map(),
     streamedText: "",
-    streamedReasoning: new Map()
+    streamedReasoning: new Map(),
+    renderRaf: null
   };
   turns.set(opId, card);
   scrollToBottom();
   return card;
+}
+function copyTextToClipboard(text, btn) {
+  const markCopied = () => {
+    btn.textContent = "COPIED";
+    window.setTimeout(() => {
+      btn.textContent = "COPY";
+    }, 1400);
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).then(markCopied).catch(() => {
+      fallbackCopyText(text, markCopied);
+    });
+    return;
+  }
+  fallbackCopyText(text, markCopied);
+}
+function fallbackCopyText(text, onDone) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+    onDone();
+  } catch {} finally {
+    document.body.removeChild(ta);
+  }
+}
+function appendInlineMarkdown(parent, text) {
+  let i = 0;
+  let plain = "";
+  const flushPlain = () => {
+    if (plain.length > 0) {
+      parent.appendChild(document.createTextNode(plain));
+      plain = "";
+    }
+  };
+  while (i < text.length) {
+    if (text[i] === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end !== -1 && end > i + 1) {
+        flushPlain();
+        const code = document.createElement("code");
+        code.className = "md-code-inline";
+        code.textContent = text.slice(i + 1, end);
+        parent.appendChild(code);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (text.startsWith("**", i)) {
+      const end = text.indexOf("**", i + 2);
+      if (end !== -1 && end > i + 2) {
+        flushPlain();
+        const strong = document.createElement("strong");
+        strong.textContent = text.slice(i + 2, end);
+        parent.appendChild(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+    if (text[i] === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen !== -1) {
+          const label = text.slice(i + 1, closeBracket);
+          const href = text.slice(closeBracket + 2, closeParen).trim();
+          if (href.startsWith("https://") || href.startsWith("http://")) {
+            flushPlain();
+            const link = document.createElement("a");
+            link.className = "md-link";
+            link.href = href;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = label || href;
+            parent.appendChild(link);
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+    plain += text[i];
+    i += 1;
+  }
+  flushPlain();
+}
+function makeCodeBlock(lang, codeText) {
+  const wrap = document.createElement("div");
+  wrap.className = "md-code-wrap";
+  const head = document.createElement("div");
+  head.className = "md-code-head";
+  const langEl = document.createElement("span");
+  langEl.textContent = lang || "code";
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "md-copy-btn";
+  copyBtn.textContent = "COPY";
+  copyBtn.addEventListener("click", () => {
+    copyTextToClipboard(codeText, copyBtn);
+  });
+  head.append(langEl, copyBtn);
+  const pre = document.createElement("pre");
+  const code = document.createElement("code");
+  code.textContent = codeText;
+  pre.appendChild(code);
+  wrap.append(head, pre);
+  return wrap;
+}
+function renderMarkdown(container, raw) {
+  const frag = document.createDocumentFragment();
+  if (!raw) {
+    container.replaceChildren();
+    return;
+  }
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  let idx = 0;
+  let paraLines = [];
+  const flushParagraph = () => {
+    if (paraLines.length === 0) {
+      return;
+    }
+    const p = document.createElement("p");
+    p.className = "md-p";
+    paraLines.forEach((line, lineIdx) => {
+      if (lineIdx > 0) {
+        p.appendChild(document.createElement("br"));
+      }
+      appendInlineMarkdown(p, line);
+    });
+    frag.appendChild(p);
+    paraLines = [];
+  };
+  while (idx < lines.length) {
+    const line = lines[idx] ?? "";
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      flushParagraph();
+      const lang = trimmed.slice(3).trim();
+      const codeLines = [];
+      idx += 1;
+      while (idx < lines.length && !(lines[idx] ?? "").trim().startsWith("```")) {
+        codeLines.push(lines[idx] ?? "");
+        idx += 1;
+      }
+      if (idx < lines.length) {
+        idx += 1;
+      }
+      frag.appendChild(makeCodeBlock(lang, codeLines.join("\n")));
+      continue;
+    }
+    if (trimmed.length === 0) {
+      flushParagraph();
+      idx += 1;
+      continue;
+    }
+    if (trimmed === "---" || trimmed === "***") {
+      flushParagraph();
+      const hr = document.createElement("hr");
+      hr.className = "md-hr";
+      frag.appendChild(hr);
+      idx += 1;
+      continue;
+    }
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushParagraph();
+      const level = headingMatch[1]?.length ?? 2;
+      const h = document.createElement(`h${level}`);
+      h.className = `md-h${level}`;
+      appendInlineMarkdown(h, headingMatch[2] ?? "");
+      frag.appendChild(h);
+      idx += 1;
+      continue;
+    }
+    if (trimmed.startsWith("> ")) {
+      flushParagraph();
+      const bq = document.createElement("blockquote");
+      bq.className = "md-blockquote";
+      const quoteLines = [];
+      while (idx < lines.length && (lines[idx] ?? "").trim().startsWith("> ")) {
+        quoteLines.push((lines[idx] ?? "").trim().slice(2));
+        idx += 1;
+      }
+      appendInlineMarkdown(bq, quoteLines.join(" "));
+      frag.appendChild(bq);
+      continue;
+    }
+    if (/^[-*]\s+/.test(trimmed)) {
+      flushParagraph();
+      const ul = document.createElement("ul");
+      ul.className = "md-ul";
+      while (idx < lines.length && /^[-*]\s+/.test((lines[idx] ?? "").trim())) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, (lines[idx] ?? "").trim().replace(/^[-*]\s+/, ""));
+        ul.appendChild(li);
+        idx += 1;
+      }
+      frag.appendChild(ul);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      flushParagraph();
+      const ol = document.createElement("ol");
+      ol.className = "md-ol";
+      while (idx < lines.length && /^\d+\.\s+/.test((lines[idx] ?? "").trim())) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, (lines[idx] ?? "").trim().replace(/^\d+\.\s+/, ""));
+        ol.appendChild(li);
+        idx += 1;
+      }
+      frag.appendChild(ol);
+      continue;
+    }
+    paraLines.push(line);
+    idx += 1;
+  }
+  flushParagraph();
+  container.replaceChildren(frag);
+}
+function scheduleStreamRender(card) {
+  if (card.renderRaf !== null) {
+    return;
+  }
+  card.renderRaf = window.requestAnimationFrame(() => {
+    card.renderRaf = null;
+    renderMarkdown(card.replyEl, card.streamedText);
+    scrollToBottom();
+  });
 }
 function touchActivity(card, latestLabel, increment = true) {
   card.activityBox.hidden = false;
@@ -1227,6 +1519,7 @@ function renderHistorySnapshot(messages, entries) {
   clearTimeline();
   let currentCard = null;
   let histIdx = 0;
+  let restoredPlan = false;
   for (const entry of normalizedEntries) {
     if (entry.kind === "model_switch") {
       appendNoticeCard("MODEL SWITCHED", `${entry.from_provider}:${entry.from_model} -> ${entry.to_provider}:${entry.to_model}`);
@@ -1234,6 +1527,11 @@ function renderHistorySnapshot(messages, entries) {
     }
     if (entry.kind === "permission_change") {
       appendNoticeCard("PERMISSION UPDATED", `Permission mode set to: ${entry.mode}`);
+      continue;
+    }
+    if (entry.kind === "plan_mode_change") {
+      restoredPlan = entry.enabled;
+      appendNoticeCard(entry.enabled ? "PLAN MODE ON" : "PLAN MODE OFF", entry.enabled ? "Read-only planning active: all mutating/sensitive tools are blocked until /plan off." : "Normal execution resumed.");
       continue;
     }
     if (entry.kind === "sandbox_change") {
@@ -1259,6 +1557,7 @@ function renderHistorySnapshot(messages, entries) {
     if (msg.role === "user") {
       histIdx += 1;
       currentCard = ensureTurnCard(`hist_${histIdx}`, msg.content);
+      currentCard.root.classList.remove("is-running");
       currentCard.statusEl.textContent = entry.provider && entry.model ? `${entry.provider}:${entry.model} · RESTORED` : "RESTORED";
     } else if (msg.role === "assistant" && currentCard) {
       if (msg.reasoning && msg.reasoning.trim().length > 0) {
@@ -1269,12 +1568,14 @@ function renderHistorySnapshot(messages, entries) {
         appendStepLine(currentCard, iconForTool(call.name), `${call.name}`, call.args || "(no args)", "info");
       }
       if (msg.tool_calls.length === 0) {
-        currentCard.replyEl.textContent = msg.content;
+        renderMarkdown(currentCard.replyEl, msg.content);
       }
     } else if (msg.role === "tool" && currentCard) {
       appendStepLine(currentCard, "check", `${msg.tool_name ?? "result"}`, msg.content, "ok");
     }
   }
+  currentPlanMode = restoredPlan;
+  updatePlanUi();
 }
 function scrollToBottom() {
   timeline.scrollTop = timeline.scrollHeight;
@@ -1319,7 +1620,22 @@ function hideSlashMenu() {
 function applySlashCompletion(cmd) {
   inputEl.value = cmd.takesArgs ? `/${cmd.name} ` : `/${cmd.name}`;
   hideSlashMenu();
+  autoResizeComposer();
   inputEl.focus();
+}
+async function sendPlanToggle(enabled) {
+  const res = await fetch("/plan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: activeSessionId,
+      client_id: clientId,
+      enabled: enabled ? "on" : "off"
+    })
+  });
+  if (!res.ok) {
+    appendNoticeCard("PLAN MODE ERROR", `Failed to toggle plan mode (HTTP ${res.status})`, true);
+  }
 }
 async function executeSlashCommand(raw) {
   const parsed = parseSlashCommand(raw);
@@ -1507,19 +1823,7 @@ Usage: /perm never | necessary | always`);
         appendNoticeCard("PLAN MODE", "Usage: /plan <on|off>");
         return true;
       }
-      const enabled = raw === "on" || raw === "true";
-      const res = await fetch("/plan", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: activeSessionId,
-          client_id: clientId,
-          enabled: enabled ? "on" : "off"
-        })
-      });
-      if (!res.ok) {
-        appendNoticeCard("PLAN MODE ERROR", `Failed to toggle plan mode (HTTP ${res.status})`, true);
-      }
+      await sendPlanToggle(raw === "on" || raw === "true");
       return true;
     }
     case "sandbox": {
@@ -1564,10 +1868,11 @@ function handleEvent(event) {
     case "session_ready": {
       lockedByOther = null;
       currentPermissionMode = event.permission_mode;
+      currentPlanMode = false;
       currentProvider = event.provider;
       currentModel = event.model;
       currentTools = event.tools;
-      updateSubbarMeta();
+      updatePlanUi();
       updateLockUi();
       setConnected(true);
       if (activeTurnOps.size === 0) {
@@ -1581,6 +1886,8 @@ function handleEvent(event) {
       break;
     }
     case "plan_mode_changed": {
+      currentPlanMode = event.enabled;
+      updatePlanUi();
       appendNoticeCard(event.enabled ? "PLAN MODE ON" : "PLAN MODE OFF", event.enabled ? "Read-only planning active: all mutating/sensitive tools are blocked until /plan off." : "Normal execution resumed.");
       break;
     }
@@ -1674,7 +1981,7 @@ function handleEvent(event) {
         card.statusEl.textContent = `STEP ${event.step} · THINKING...`;
       } else {
         card.streamedText += event.delta;
-        card.replyEl.textContent = card.streamedText;
+        scheduleStreamRender(card);
         card.statusEl.textContent = `STEP ${event.step} · STREAMING`;
       }
       scrollToBottom();
@@ -1694,8 +2001,12 @@ function handleEvent(event) {
         }
       }
       if (event.tool_call_count > 0) {
+        if (card.renderRaf !== null) {
+          window.cancelAnimationFrame(card.renderRaf);
+          card.renderRaf = null;
+        }
         card.streamedText = "";
-        card.replyEl.textContent = "";
+        card.replyEl.replaceChildren();
       }
       break;
     }
@@ -1763,11 +2074,16 @@ function handleEvent(event) {
       activeTurnOps.delete(event.op_id);
       updateSubmitState();
       const card = ensureTurnCard(event.op_id);
+      card.root.classList.remove("is-running");
+      if (card.renderRaf !== null) {
+        window.cancelAnimationFrame(card.renderRaf);
+        card.renderRaf = null;
+      }
       if (card.activityCount > 0) {
         touchActivity(card, undefined, false);
       }
       card.statusEl.textContent = `${event.steps} STEP${event.steps === 1 ? "" : "S"} · ${event.stop_reason.toUpperCase()}`;
-      card.replyEl.textContent = event.reply || `(stopped: ${event.stop_reason})`;
+      renderMarkdown(card.replyEl, event.reply || `(stopped: ${event.stop_reason})`);
       scrollToBottom();
       break;
     }
@@ -1782,6 +2098,11 @@ function handleEvent(event) {
       }
       if (event.op_id) {
         const card = ensureTurnCard(event.op_id);
+        card.root.classList.remove("is-running");
+        if (card.renderRaf !== null) {
+          window.cancelAnimationFrame(card.renderRaf);
+          card.renderRaf = null;
+        }
         card.statusEl.textContent = `ERROR: ${event.code.toUpperCase()}`;
         card.replyEl.classList.add("reply-error");
         card.replyEl.textContent = event.message;
@@ -1876,7 +2197,9 @@ async function switchToSession(nextSessionId) {
   activeSessionId = nextSessionId;
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, activeSessionId);
   lockedByOther = null;
+  currentPlanMode = false;
   clearTimeline();
+  updatePlanUi();
   renderSidebar();
   attachEventSource(activeSessionId);
 }
@@ -1888,6 +2211,7 @@ async function submitPromptText(raw) {
   hideSlashMenu();
   if (text.startsWith("/")) {
     inputEl.value = "";
+    autoResizeComposer();
     try {
       await executeSlashCommand(text);
     } catch (err) {
@@ -1909,6 +2233,7 @@ Use /new or /session <id>.`, true);
     return;
   }
   inputEl.value = "";
+  autoResizeComposer();
   submittingPrompt = true;
   updateSubmitState();
   try {
@@ -1947,9 +2272,13 @@ form.addEventListener("submit", (e) => {
   submitPromptText(inputEl.value);
 });
 inputEl.addEventListener("input", () => {
+  autoResizeComposer();
   renderSlashMenu();
 });
 inputEl.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) {
+    return;
+  }
   if (!slashMenu.hidden && slashMatches.length > 0) {
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -2004,6 +2333,24 @@ lockNewSessionBtn.addEventListener("click", () => {
 });
 lockTakeoverBtn.addEventListener("click", () => {
   handleTakeover();
+});
+planBtn.addEventListener("click", () => {
+  if (lockedByOther !== null) {
+    appendNoticeCard("SESSION LOCKED", `Cannot toggle Plan Mode while ${lockedByOther} owns [${activeSessionId}].`, true);
+    return;
+  }
+  sendPlanToggle(!currentPlanMode);
+});
+themeBtn.addEventListener("click", () => {
+  const cur = document.documentElement.dataset.theme ?? "white-purple";
+  const curIdx = THEME_ORDER.indexOf(cur);
+  const next = THEME_ORDER[(curIdx + 1) % THEME_ORDER.length] ?? "white-purple";
+  applyTheme(next);
+});
+stopBtn.addEventListener("click", () => {
+  interruptSession(activeSessionId, clientId).catch((err) => {
+    appendNoticeCard("INTERRUPT FAILED", err instanceof Error ? err.message : String(err), true);
+  });
 });
 workspaceForm.addEventListener("submit", async (e) => {
   e.preventDefault();

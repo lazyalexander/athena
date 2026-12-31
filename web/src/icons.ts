@@ -18,7 +18,9 @@ export type IconName =
   | "send"
   | "reset"
   | "search"
-  | "terminal";
+  | "terminal"
+  | "stop"
+  | "theme";
 
 export type PixelIconName = IconName;
 
@@ -87,6 +89,10 @@ const VECTOR_ICONS: Record<Exclude<IconName, "athena">, string> = {
     '<circle cx="10.8" cy="10.8" r="6" /><path d="m15.3 15.3 4.2 4.2" />',
   terminal:
     '<rect x="3.5" y="4.8" width="17" height="14.4" rx="2.6" /><path d="m7.6 10 2.6 2.2-2.6 2.2M12.2 14.5h4" />',
+  stop:
+    '<rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor" fill-opacity="0.16" />',
+  theme:
+    '<circle cx="12" cy="12" r="4" /><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6" />',
 };
 
 export function createPixelIcon(name: IconName, size = 16): SVGSVGElement {
@@ -122,7 +128,13 @@ export function iconForTool(toolName: string): IconName {
       return "folder";
     case "grep_files":
     case "memory_search":
+    case "lsp_definition":
+    case "lsp_references":
+    case "lsp_hover":
+    case "lsp_symbols":
       return "search";
+    case "lsp_diagnostics":
+      return "guard";
     case "read_file":
     case "memory_read":
     case "read_skill":
@@ -134,8 +146,14 @@ export function iconForTool(toolName: string): IconName {
     case "delete_file":
       return "cross";
     case "run_command":
+    case "start_terminal":
+    case "read_terminal":
+    case "write_terminal":
+    case "stop_terminal":
+    case "list_terminals":
       return "terminal";
     case "spawn_subagent":
+    case "spawn_worker":
       return "bolt";
     case "current_time":
     case "unix_time":
