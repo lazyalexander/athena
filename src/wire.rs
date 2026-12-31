@@ -665,8 +665,29 @@ fn push_json_str(out: &mut String, s: &str) {
 }
 
 pub fn providers_to_json(providers: &[ProviderDescriptor]) -> String {
-    let mut out = String::with_capacity(256);
-    out.push_str("{\"providers\":");
+    providers_state_to_json(providers, None, None)
+}
+
+pub fn providers_state_to_json(
+    providers: &[ProviderDescriptor],
+    default_provider: Option<&str>,
+    default_model: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(512);
+    out.push('{');
+    push_key(&mut out, "default_provider");
+    match default_provider {
+        Some(p) if !p.trim().is_empty() => push_json_str(&mut out, p),
+        _ => out.push_str("null"),
+    }
+    out.push(',');
+    push_key(&mut out, "default_model");
+    match default_model {
+        Some(m) if !m.trim().is_empty() => push_json_str(&mut out, m),
+        _ => out.push_str("null"),
+    }
+    out.push(',');
+    push_key(&mut out, "providers");
     push_array(&mut out, providers, push_provider_descriptor);
     out.push('}');
     out
@@ -734,6 +755,12 @@ fn push_kv_u64(out: &mut String, key: &str, val: u64) {
     let _ = write!(out, "{val}");
 }
 
+pub fn provider_descriptor_to_json(desc: &ProviderDescriptor) -> String {
+    let mut out = String::with_capacity(256);
+    push_provider_descriptor(&mut out, desc);
+    out
+}
+
 fn push_provider_descriptor(out: &mut String, desc: &ProviderDescriptor) {
     out.push('{');
     push_kv_str(out, "id", &desc.id);
@@ -745,6 +772,26 @@ fn push_provider_descriptor(out: &mut String, desc: &ProviderDescriptor) {
     push_kv_str(out, "default_model", &desc.default_model);
     out.push(',');
     push_kv_bool(out, "configured", desc.configured);
+    out.push(',');
+    push_kv_str(out, "base_url", &desc.base_url);
+    out.push(',');
+    push_key(out, "key_hint");
+    match &desc.key_hint {
+        Some(hint) => push_json_str(out, hint),
+        None => out.push_str("null"),
+    }
+    out.push(',');
+    push_kv_bool(out, "is_custom", desc.is_custom);
+    out.push(',');
+    push_key(out, "context_window");
+    match desc.context_window {
+        Some(w) => {
+            let _ = write!(out, "{w}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push(',');
+    push_kv_str(out, "source", &desc.source);
     out.push(',');
     push_key(out, "models");
     push_array(out, &desc.models, |o, m| push_json_str(o, m));

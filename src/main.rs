@@ -55,14 +55,14 @@ fn install_cli_interrupt_handler() {}
 use athena::wire::event_to_json;
 use athena::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentFactory, ApprovalDecision, ApprovalGate,
-    CommandOutputHub, ConversationHistory, EnvironmentContext, Event, FnTool, HookRunner,
-    HooksConfig, JsonlSessionStore, LspManager, McpConfig, McpManager, MemoryKind, MemoryScope,
-    MemorySnapshot, MemoryStore, NetworkAccess, Op, PermissionMode, PermissionPolicy,
-    ProjectDocBundle, ProviderRegistry, SandboxMode, SandboxPolicy, SessionManager, SessionMeta,
-    SkillRegistry, StopReason, StreamDeltaKind, SubagentConfig, SubagentModelFactory,
-    SubagentProgressHub, SubagentRegistry, SubagentStore, SwitchableModel, TerminalManager,
-    ToolCall, ToolRegistry, TurnCheckpointManager, WebServer, Workspace, map_agent_event,
-    now_millis, register_lsp_tools, register_mcp_tools, register_memory_tools,
+    CommandOutputHub, ConversationHistory, CustomProvidersConfig, EnvironmentContext, Event,
+    FnTool, HookRunner, HooksConfig, JsonlSessionStore, LspManager, McpConfig, McpManager,
+    MemoryKind, MemoryScope, MemorySnapshot, MemoryStore, NetworkAccess, Op, PermissionMode,
+    PermissionPolicy, ProjectDocBundle, ProviderRegistry, SandboxMode, SandboxPolicy,
+    SessionManager, SessionMeta, SkillRegistry, StopReason, StreamDeltaKind, SubagentConfig,
+    SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore, SwitchableModel,
+    TerminalManager, ToolCall, ToolRegistry, TurnCheckpointManager, WebServer, Workspace,
+    map_agent_event, now_millis, register_lsp_tools, register_mcp_tools, register_memory_tools,
     register_sandbox_tools_with_stream, register_skill_tool, register_subagent_tool_with_options,
     register_terminal_tools, register_worktree_worker_tool, register_workspace_tools_with_options,
 };
@@ -114,6 +114,7 @@ fn build_workspace_agent_with_store(
     register_lsp_tools(&mut tools, ws.clone(), lsp_manager);
     let subagent_registry = Arc::clone(&registry);
     let subagent_model_factory: SubagentModelFactory = Arc::new(move |provider, model| {
+        let custom = CustomProvidersConfig::load_default();
         let env_provider = std::env::var("ATHENA_SUBAGENT_PROVIDER")
             .ok()
             .map(|s| s.trim().to_string())
@@ -122,7 +123,7 @@ fn build_workspace_agent_with_store(
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let (default_p, default_m) = subagent_registry.default_selection();
+        let (default_p, default_m) = subagent_registry.default_selection_with_custom(&custom);
         let chosen_p = provider
             .map(ToString::to_string)
             .or(env_provider)
@@ -132,7 +133,7 @@ fn build_workspace_agent_with_store(
             .or(env_model)
             .or(default_m);
         subagent_registry
-            .build_model(&chosen_p, chosen_m.as_deref())
+            .build_model_with_custom(&chosen_p, chosen_m.as_deref(), &custom)
             .map(|(_, _, m)| m)
     });
     let subagent_registry = SubagentRegistry::for_workspace(&ws.root);
@@ -197,7 +198,7 @@ fn build_workspace_agent_with_store(
         .with_parameters(r#"{"type":"object","properties":{}}"#),
     );
     let hook_runner = HookRunner::for_workspace(&ws.root).shared();
-    let model_backend = SwitchableModel::from_registry(Arc::clone(&registry));
+    let model_backend = SwitchableModel::from_live_registry(Arc::clone(&registry));
     let mut agent = match persisted {
         Some((history, meta)) => {
             Agent::with_history(model_backend, tools, default_config, history, Some(meta))
@@ -854,20 +855,22 @@ impl ApprovalGate for HeadlessApprovalGate {
 fn resolve_cli_model_selection(
     provider_arg: Option<&str>,
     model_arg: Option<&str>,
+    custom: &CustomProvidersConfig,
 ) -> (Option<String>, Option<String>) {
     if let Some(p) = provider_arg {
         return (Some(p.trim().to_string()), model_arg.map(|m| m.trim().to_string()));
     }
     if let Some(m_raw) = model_arg {
         let trimmed = m_raw.trim();
-        if let Some((left, right)) = trimmed.split_once(':')
-            && matches!(
-                left.to_ascii_lowercase().as_str(),
+        if let Some((left, right)) = trimmed.split_once(':') {
+            let pid = left.to_ascii_lowercase();
+            let known = matches!(
+                pid.as_str(),
                 "demo" | "ollama" | "anthropic" | "openai" | "deepseek"
-            )
-            && !right.trim().is_empty()
-        {
-            return (Some(left.to_ascii_lowercase()), Some(right.trim().to_string()));
+            ) || custom.providers.contains_key(&pid);
+            if known && !right.trim().is_empty() {
+                return (Some(pid), Some(right.trim().to_string()));
+            }
         }
         return (None, Some(trimmed.to_string()));
     }
@@ -954,8 +957,9 @@ fn run_headless(opts: &CliOptions, workspace_dir: &Path, registry: Arc<ProviderR
 
     let mut agent = build_workspace_agent_with_store(&ws, Arc::clone(&registry), persisted);
 
+    let custom_cfg = CustomProvidersConfig::load_default();
     let (cli_provider, cli_model) =
-        resolve_cli_model_selection(opts.provider.as_deref(), opts.model.as_deref());
+        resolve_cli_model_selection(opts.provider.as_deref(), opts.model.as_deref(), &custom_cfg);
     if cli_provider.is_some() || cli_model.is_some() {
         let target_provider = cli_provider.unwrap_or_else(|| agent.model_label().0);
         if let Err(err) = agent.switch_model(&target_provider, cli_model.as_deref()) {
@@ -1216,8 +1220,9 @@ fn print_providers(registry: &ProviderRegistry, current: Option<(String, String)
     if let Some((p, m)) = current {
         println!("Current model: {p}:{m}");
     }
+    let custom = CustomProvidersConfig::load_default();
     println!("Providers:");
-    for desc in registry.descriptors() {
+    for desc in registry.descriptors_with_custom(&custom) {
         let status = if desc.configured {
             "ready"
         } else {
@@ -1228,9 +1233,12 @@ fn print_providers(registry: &ProviderRegistry, current: Option<(String, String)
         } else {
             desc.models.join(", ")
         };
-        println!("  - {} ({}) [{}]: {}", desc.id, desc.name, status, models);
+        println!(
+            "  - {} ({}) [{} | {}]: {}",
+            desc.id, desc.name, desc.protocol, status, models
+        );
     }
-    println!("Usage: /model <ollama|anthropic|openai|deepseek|demo> [model_name]");
+    println!("Usage: /model <provider_id> [model_name]");
 }
 
 fn main() {
@@ -1268,7 +1276,8 @@ fn main() {
             addr,
         ) {
             Ok(server) => {
-                let (p, m) = registry.default_selection();
+                let custom = CustomProvidersConfig::load_default();
+                let (p, m) = registry.default_selection_with_custom(&custom);
                 println!(
                     "Athena Web UI listening at http://{} (workspace: {}, default: {}:{})",
                     server.local_addr(),

@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::model::Model;
 use crate::protocol::{Event, Op};
-use crate::providers::ProviderRegistry;
+use crate::providers::{
+    CustomProvidersConfig, ProviderRegistry, ProviderTestInput, ProviderUpsertInput,
+};
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,
@@ -21,8 +23,9 @@ use crate::skills::SkillSpec;
 use crate::thread_manager::ThreadSnapshot;
 use crate::types::{ApprovalDecision, PermissionMode};
 use crate::wire::{
-    format_raw_sse, format_sse, json_escape, providers_to_json, session_locked_json,
-    session_to_json, skills_to_json, state_to_json, threads_to_json, workspace_to_json,
+    format_raw_sse, format_sse, json_escape, provider_descriptor_to_json,
+    providers_state_to_json, session_locked_json, session_to_json, skills_to_json, state_to_json,
+    threads_to_json, workspace_to_json,
 };
 
 const EMBEDDED_HTML: &str = include_str!("../web/index.html");
@@ -215,6 +218,7 @@ struct SharedState {
     shutting_down: AtomicBool,
     auth_token: String,
     bound_port: u16,
+    providers_dir_override: Option<PathBuf>,
 }
 
 impl SharedState {
@@ -340,6 +344,15 @@ impl WebServer {
         factory: AgentFactory<M>,
         addr: &str,
     ) -> io::Result<Self> {
+        Self::bind_workspace_with_providers_dir(initial_workspace, factory, addr, None)
+    }
+
+    pub fn bind_workspace_with_providers_dir<M: Model + Send + 'static>(
+        initial_workspace: &Path,
+        factory: AgentFactory<M>,
+        addr: &str,
+        providers_dir: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let bound_addr = listener.local_addr()?;
 
@@ -369,6 +382,7 @@ impl WebServer {
             shutting_down: AtomicBool::new(false),
             auth_token: generate_auth_token(),
             bound_port: bound_addr.port(),
+            providers_dir_override: providers_dir,
         });
 
         let broadcaster_state = Arc::clone(&state);
@@ -626,8 +640,112 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
 
     match (req.method.as_str(), path) {
         ("GET", "/providers") => {
-            let list = ProviderRegistry::from_env().descriptors();
-            write_json(&mut stream, "200 OK", &providers_to_json(&list))
+            let custom = load_custom_providers(state);
+            let list = ProviderRegistry::from_env().descriptors_with_custom(&custom);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &providers_state_to_json(
+                    &list,
+                    custom.default_provider.as_deref(),
+                    custom.default_model.as_deref(),
+                ),
+            )
+        }
+        ("POST", "/providers") => {
+            let Ok(input) = serde_json::from_slice::<ProviderUpsertInput>(&req.body) else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"invalid JSON provider payload"}"#,
+                );
+            };
+            let target_id = input.id.trim().to_ascii_lowercase();
+            let mut custom = load_custom_providers(state);
+            if let Err(err) = custom.upsert(input) {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!(r#"{{"ok":false,"error":{}}}"#, json_escape(&err)),
+                );
+            }
+            if let Err(err) = save_custom_providers(state, &custom) {
+                return write_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &format!(r#"{{"ok":false,"error":{}}}"#, json_escape(&err)),
+                );
+            }
+            let list = ProviderRegistry::from_env().descriptors_with_custom(&custom);
+            let saved_desc = list
+                .iter()
+                .find(|d| d.id == target_id)
+                .map(provider_descriptor_to_json)
+                .unwrap_or_else(|| "null".to_string());
+            let list_json = providers_state_to_json(
+                &list,
+                custom.default_provider.as_deref(),
+                custom.default_model.as_deref(),
+            );
+            write_json(
+                &mut stream,
+                "200 OK",
+                &format!(r#"{{"ok":true,"provider":{saved_desc},"state":{list_json}}}"#),
+            )
+        }
+        ("POST", "/providers/delete") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let Some(id) =
+                parse_json_string_field(&body_str, "id").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"id is required"}"#,
+                );
+            };
+            let mut custom = load_custom_providers(state);
+            let removed = custom.remove(&id);
+            if removed && let Err(err) = save_custom_providers(state, &custom) {
+                return write_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &format!(r#"{{"ok":false,"error":{}}}"#, json_escape(&err)),
+                );
+            }
+            let list = ProviderRegistry::from_env().descriptors_with_custom(&custom);
+            let list_json = providers_state_to_json(
+                &list,
+                custom.default_provider.as_deref(),
+                custom.default_model.as_deref(),
+            );
+            write_json(
+                &mut stream,
+                "200 OK",
+                &format!(r#"{{"ok":true,"removed":{removed},"state":{list_json}}}"#),
+            )
+        }
+        ("POST", "/providers/test") => {
+            let Ok(input) = serde_json::from_slice::<ProviderTestInput>(&req.body) else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"invalid JSON test payload"}"#,
+                );
+            };
+            let custom = load_custom_providers(state);
+            match ProviderRegistry::from_env().test_connection_with_custom(&input, &custom) {
+                Ok(message) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &format!(r#"{{"ok":true,"message":{}}}"#, json_escape(&message)),
+                ),
+                Err(err) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!(r#"{{"ok":false,"error":{}}}"#, json_escape(&err)),
+                ),
+            }
         }
         ("POST", "/model") => {
             let body_str = String::from_utf8_lossy(&req.body);
@@ -2025,5 +2143,19 @@ fn write_session_error(stream: &mut TcpStream, err: SessionError) -> io::Result<
                 json_escape(&other.to_string())
             ),
         ),
+    }
+}
+
+fn load_custom_providers(state: &SharedState) -> CustomProvidersConfig {
+    match &state.providers_dir_override {
+        Some(dir) => CustomProvidersConfig::load_from_dir(dir),
+        None => CustomProvidersConfig::load_default(),
+    }
+}
+
+fn save_custom_providers(state: &SharedState, cfg: &CustomProvidersConfig) -> Result<(), String> {
+    match &state.providers_dir_override {
+        Some(dir) => cfg.save_to_dir(dir),
+        None => cfg.save_default(),
     }
 }

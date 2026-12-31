@@ -75,8 +75,9 @@ pub use protocol::{
     deny_all_pending, map_agent_event, new_pending_approvals, run_channel_session,
 };
 pub use providers::{
-    AnthropicModel, DemoModel, OllamaModel, OpenAICompatModel, ProviderDescriptor,
-    ProviderRegistry, RetryPolicy, SwitchableModel,
+    AnthropicModel, CustomProviderEntry, CustomProvidersConfig, DemoModel, OllamaModel,
+    OpenAICompatModel, ProviderDescriptor, ProviderRegistry, ProviderTestInput,
+    ProviderUpsertInput, RetryPolicy, SwitchableModel, mask_api_key,
 };
 pub use sandbox::{
     CommandOutputGuard, CommandOutputHub, CommandResult, CommandSpec, NetworkAccess,

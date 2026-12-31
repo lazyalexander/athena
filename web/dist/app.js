@@ -8,8 +8,15 @@ var SLASH_COMMANDS = [
     needsLock: false
   },
   {
+    name: "api",
+    usage: "/api",
+    description: "Open API & custom model endpoint configuration modal (aliases: /apikey, /providers)",
+    takesArgs: false,
+    needsLock: false
+  },
+  {
     name: "model",
-    usage: "/model [ollama|anthropic|openai|deepseek|demo] [model]",
+    usage: "/model [provider] [model]",
     description: "Show or switch active LLM provider/model (alias: /m)",
     takesArgs: true,
     needsLock: true
@@ -155,6 +162,9 @@ var COMMAND_ALIASES = {
   ws: "open",
   p: "perm",
   m: "model",
+  apikey: "api",
+  provider: "api",
+  providers: "api",
   del: "delete",
   rm: "delete",
   ps: "threads",
@@ -746,12 +756,48 @@ async function compactSession(sessionId, clientId, keepRecentTurns, focus) {
   return await res.json();
 }
 async function fetchProviders() {
+  const data = await fetchProvidersState();
+  return data.providers;
+}
+async function fetchProvidersState() {
   const res = await fetch("/providers");
   if (!res.ok) {
     await parseErrorOrThrow(res);
   }
-  const data = await res.json();
-  return data.providers;
+  return await res.json();
+}
+async function saveProviderConfig(payload) {
+  const res = await fetch("/providers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return await res.json();
+}
+async function deleteProviderConfig(id) {
+  const res = await fetch("/providers/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id })
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return await res.json();
+}
+async function testProviderConnection(payload) {
+  const res = await fetch("/providers/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return await res.json();
 }
 async function switchModel(sessionId, clientId, provider, model) {
   const res = await fetch("/model", {
@@ -771,6 +817,20 @@ async function switchModel(sessionId, clientId, provider, model) {
 }
 
 // ../../Desktop/athena/web/src/app.ts
+var API_PRESETS = [
+  { id: "openrouter", name: "OpenRouter", protocol: "chat_completions", base_url: "https://openrouter.ai/api/v1", default_model: "anthropic/claude-sonnet-4", context_window: 200000 },
+  { id: "siliconflow", name: "SiliconFlow", protocol: "chat_completions", base_url: "https://api.siliconflow.cn/v1", default_model: "deepseek-ai/DeepSeek-V3", context_window: 128000 },
+  { id: "moonshot", name: "Moonshot / Kimi", protocol: "chat_completions", base_url: "https://api.moonshot.cn/v1", default_model: "kimi-k2-0711-preview", context_window: 128000 },
+  { id: "zhipu", name: "Zhipu GLM", protocol: "chat_completions", base_url: "https://open.bigmodel.cn/api/paas/v4", default_model: "glm-4.5", context_window: 128000 },
+  { id: "qwen", name: "Qwen DashScope", protocol: "chat_completions", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", default_model: "qwen-max", context_window: 128000 },
+  { id: "gemini", name: "Gemini (OpenAI)", protocol: "chat_completions", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", default_model: "gemini-2.5-pro", context_window: 1000000 },
+  { id: "groq", name: "Groq", protocol: "chat_completions", base_url: "https://api.groq.com/openai/v1", default_model: "llama-3.3-70b-versatile", context_window: 128000 },
+  { id: "claude-relay", name: "Claude Relay", protocol: "anthropic_messages", base_url: "https://api.anthropic.com", default_model: "claude-sonnet-4-6", context_window: 200000 },
+  { id: "local-vllm", name: "Local vLLM", protocol: "chat_completions", base_url: "http://127.0.0.1:8000/v1", default_model: "default", context_window: 65536 },
+  { id: "deepseek", name: "DeepSeek", protocol: "chat_completions", base_url: "https://api.deepseek.com/v1", default_model: "deepseek-chat", context_window: 128000 },
+  { id: "openai", name: "OpenAI", protocol: "chat_completions", base_url: "https://api.openai.com/v1", default_model: "gpt-4.1", context_window: 128000 },
+  { id: "ollama", name: "Ollama", protocol: "ollama", base_url: "http://127.0.0.1:11434", default_model: "qwen3:8b", context_window: 32768 }
+];
 var CLIENT_STORAGE_KEY = "athena_tab_client_id";
 var SESSION_STORAGE_KEY = "athena_tab_session_id";
 var THEME_STORAGE_KEY = "athena_ui_theme";
@@ -815,9 +875,33 @@ var form = requireEl("prompt-form");
 var inputEl = requireEl("prompt-input");
 var stopBtn = requireEl("stop-btn");
 var sendBtn = requireEl("send-btn");
+var apiModal = requireEl("api-modal");
+var apiCloseBtn = requireEl("api-close-btn");
+var apiNewBtn = requireEl("api-new-btn");
+var apiProviderListEl = requireEl("api-provider-list");
+var apiPresetsEl = requireEl("api-presets");
+var apiForm = requireEl("api-form");
+var apiIdInput = requireEl("api-id");
+var apiNameInput = requireEl("api-name");
+var apiProtocolSelect = requireEl("api-protocol");
+var apiModelInput = requireEl("api-model");
+var apiBaseUrlInput = requireEl("api-base-url");
+var apiKeyInput = requireEl("api-key");
+var apiKeyToggleBtn = requireEl("api-key-toggle");
+var apiClearKeyWrap = requireEl("api-clear-key-wrap");
+var apiClearKeyCheck = requireEl("api-clear-key");
+var apiContextWindowInput = requireEl("api-context-window");
+var apiApplyNowCheck = requireEl("api-apply-now");
+var apiSetDefaultCheck = requireEl("api-set-default");
+var apiFeedbackEl = requireEl("api-feedback");
+var apiTestBtn = requireEl("api-test-btn");
+var apiSaveBtn = requireEl("api-save-btn");
 var workspaces = [];
 var sessions = [];
 var currentTools = [];
+var cachedProviders = [];
+var cachedDefaultProvider = null;
+var selectedApiId = null;
 var activeWorkspaceId = "ws-1";
 var activeSessionId = window.sessionStorage.getItem(SESSION_STORAGE_KEY) ?? "sess-1";
 var activeSource = null;
@@ -887,8 +971,13 @@ function makeMetaChip(text, extraClass) {
 }
 function updateSubbarMeta() {
   const sbShort = currentSandboxMode === "read_only" ? "ro" : currentSandboxMode === "workspace_write" ? "ws" : "off";
+  const modelChip = makeMetaChip(`${currentProvider}:${currentModel}`, "meta-chip-clickable");
+  modelChip.title = "Open API & model settings (/api)";
+  modelChip.addEventListener("click", () => {
+    void openApiModal(currentProvider);
+  });
   const chips = [
-    makeMetaChip(`${currentProvider}:${currentModel}`),
+    modelChip,
     makeMetaChip(`perm: ${currentPermissionMode}`),
     makeMetaChip(`sb: ${sbShort}/${currentNetworkAccess}`),
     makeMetaChip(`${currentTools.length} tools`)
@@ -1637,6 +1726,239 @@ async function sendPlanToggle(enabled) {
     appendNoticeCard("PLAN MODE ERROR", `Failed to toggle plan mode (HTTP ${res.status})`, true);
   }
 }
+function setApiFeedback(text, isError = false) {
+  if (!text) {
+    apiFeedbackEl.hidden = true;
+    apiFeedbackEl.textContent = "";
+    apiFeedbackEl.className = "api-feedback";
+    return;
+  }
+  apiFeedbackEl.hidden = false;
+  apiFeedbackEl.textContent = text;
+  apiFeedbackEl.className = `api-feedback ${isError ? "is-err" : "is-ok"}`;
+}
+function populateApiForm(desc) {
+  if (!desc) {
+    selectedApiId = null;
+    apiIdInput.readOnly = false;
+    apiIdInput.value = "";
+    apiNameInput.value = "";
+    apiProtocolSelect.value = "chat_completions";
+    apiBaseUrlInput.value = "";
+    apiModelInput.value = "";
+    apiKeyInput.value = "";
+    apiKeyInput.placeholder = "sk-...";
+    apiClearKeyWrap.hidden = true;
+    apiClearKeyCheck.checked = false;
+    apiContextWindowInput.value = "";
+    apiSetDefaultCheck.checked = false;
+    renderApiProviderCards();
+    return;
+  }
+  selectedApiId = desc.id;
+  const isBuiltin = !desc.is_custom;
+  apiIdInput.readOnly = isBuiltin;
+  apiIdInput.value = desc.id;
+  apiNameInput.value = desc.name;
+  apiProtocolSelect.value = desc.protocol === "anthropic_messages" || desc.protocol === "ollama" ? desc.protocol : "chat_completions";
+  apiBaseUrlInput.value = desc.base_url ?? "";
+  apiModelInput.value = desc.default_model ?? "";
+  apiKeyInput.value = "";
+  apiKeyInput.placeholder = desc.key_hint ? `Keep stored (${desc.key_hint}) or enter new key` : "sk-...";
+  apiClearKeyWrap.hidden = !(desc.key_hint && desc.key_hint.length > 0);
+  apiClearKeyCheck.checked = false;
+  apiContextWindowInput.value = desc.context_window ? String(desc.context_window) : "";
+  apiSetDefaultCheck.checked = cachedDefaultProvider === desc.id;
+  renderApiProviderCards();
+}
+function applyApiPreset(preset) {
+  selectedApiId = preset.id;
+  const existing = cachedProviders.find((p) => p.id === preset.id);
+  apiIdInput.readOnly = existing ? !existing.is_custom : false;
+  apiIdInput.value = preset.id;
+  apiNameInput.value = preset.name;
+  apiProtocolSelect.value = preset.protocol;
+  apiBaseUrlInput.value = preset.base_url;
+  apiModelInput.value = preset.default_model;
+  apiContextWindowInput.value = String(preset.context_window);
+  apiClearKeyCheck.checked = false;
+  if (existing?.key_hint) {
+    apiKeyInput.placeholder = `Keep stored (${existing.key_hint}) or enter new key`;
+    apiClearKeyWrap.hidden = false;
+  } else {
+    apiKeyInput.placeholder = "sk-...";
+    apiClearKeyWrap.hidden = true;
+  }
+  setApiFeedback(`Loaded '${preset.name}' preset. Enter your API key and click SAVE API.`);
+  renderApiProviderCards();
+  apiKeyInput.focus();
+}
+function renderApiPresets() {
+  apiPresetsEl.replaceChildren();
+  for (const preset of API_PRESETS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "preset-chip";
+    chip.textContent = preset.name;
+    chip.addEventListener("click", () => applyApiPreset(preset));
+    apiPresetsEl.appendChild(chip);
+  }
+}
+function renderApiProviderCards() {
+  apiProviderListEl.replaceChildren();
+  for (const desc of cachedProviders) {
+    if (desc.id === "demo") {
+      continue;
+    }
+    const card = document.createElement("div");
+    card.className = `api-provider-card${selectedApiId === desc.id ? " is-selected" : ""}`;
+    card.addEventListener("click", () => {
+      setApiFeedback(null);
+      populateApiForm(desc);
+    });
+    const top = document.createElement("div");
+    top.className = "api-card-top";
+    const title = document.createElement("span");
+    title.className = "api-card-title";
+    title.textContent = `${desc.name} (${desc.id})`;
+    const badge = document.createElement("span");
+    badge.className = `api-badge ${desc.configured ? "api-badge-ready" : "api-badge-missing"}`;
+    badge.textContent = desc.configured ? "READY" : "NEEDS KEY";
+    top.append(title, badge);
+    const meta = document.createElement("div");
+    meta.className = "api-card-meta";
+    const protoShort = desc.protocol === "anthropic_messages" ? "Anthropic" : desc.protocol === "ollama" ? "Ollama" : "OpenAI-compat";
+    const keyTag = desc.key_hint ? ` · ${desc.key_hint}` : "";
+    const defTag = cachedDefaultProvider === desc.id ? " · default" : "";
+    meta.textContent = `${protoShort} · ${desc.default_model || "(no model)"}${keyTag}${defTag}`;
+    const actions = document.createElement("div");
+    actions.className = "api-card-actions";
+    if (desc.configured) {
+      const useBtn = document.createElement("button");
+      useBtn.type = "button";
+      useBtn.className = "btn-mini";
+      useBtn.textContent = currentProvider === desc.id ? "ACTIVE" : "USE";
+      useBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (lockedByOther !== null) {
+          setApiFeedback(`Session locked by ${lockedByOther}; release or takeover to switch active model.`, true);
+          return;
+        }
+        switchModel(activeSessionId, clientId, desc.id, desc.default_model || undefined).then(() => {
+          setApiFeedback(`Switched active session to ${desc.id}:${desc.default_model || "default"}.`);
+          closeApiModal();
+        }).catch((err) => {
+          setApiFeedback(err instanceof Error ? err.message : String(err), true);
+        });
+      });
+      actions.appendChild(useBtn);
+    }
+    if (desc.is_custom || desc.source === "saved") {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-mini";
+      delBtn.textContent = desc.is_custom ? "DELETE" : "RESET";
+      delBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        handleDeleteProvider(desc);
+      });
+      actions.appendChild(delBtn);
+    }
+    card.append(top, meta);
+    if (actions.childElementCount > 0) {
+      card.appendChild(actions);
+    }
+    apiProviderListEl.appendChild(card);
+  }
+}
+async function refreshApiProviders(focusId) {
+  const st = await fetchProvidersState();
+  cachedProviders = st.providers;
+  cachedDefaultProvider = st.default_provider;
+  const target = (focusId && cachedProviders.find((p) => p.id === focusId && p.id !== "demo")) || cachedProviders.find((p) => p.id === selectedApiId && p.id !== "demo") || cachedProviders.find((p) => p.id === currentProvider && p.id !== "demo") || cachedProviders.find((p) => p.id !== "demo");
+  populateApiForm(target);
+}
+async function openApiModal(focusId) {
+  setApiFeedback(null);
+  renderApiPresets();
+  apiApplyNowCheck.checked = lockedByOther === null;
+  apiModal.hidden = false;
+  try {
+    await refreshApiProviders(focusId);
+  } catch (err) {
+    setApiFeedback(err instanceof Error ? err.message : String(err), true);
+  }
+}
+function closeApiModal() {
+  apiModal.hidden = true;
+  inputEl.focus();
+}
+async function handleDeleteProvider(desc) {
+  try {
+    const res = await deleteProviderConfig(desc.id);
+    cachedProviders = res.state.providers;
+    cachedDefaultProvider = res.state.default_provider;
+    setApiFeedback(desc.is_custom ? `Deleted custom API '${desc.id}'.` : `Reset '${desc.id}' overrides back to environment/defaults.`);
+    const next = cachedProviders.find((p) => p.id !== "demo");
+    populateApiForm(next);
+  } catch (err) {
+    setApiFeedback(err instanceof Error ? err.message : String(err), true);
+  }
+}
+async function handleTestProvider() {
+  apiTestBtn.disabled = true;
+  setApiFeedback("Testing connection...");
+  try {
+    const res = await testProviderConnection({
+      id: apiIdInput.value.trim(),
+      protocol: apiProtocolSelect.value,
+      base_url: apiBaseUrlInput.value.trim(),
+      api_key: apiKeyInput.value.trim() || undefined
+    });
+    setApiFeedback(res.message);
+  } catch (err) {
+    setApiFeedback(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    apiTestBtn.disabled = false;
+  }
+}
+async function handleSaveProvider() {
+  apiSaveBtn.disabled = true;
+  setApiFeedback(null);
+  try {
+    const cwRaw = apiContextWindowInput.value.trim();
+    const parsedCw = cwRaw ? Number.parseInt(cwRaw, 10) : null;
+    if (cwRaw && (!Number.isFinite(parsedCw) || (parsedCw ?? 0) < 1024)) {
+      setApiFeedback("Context window must be at least 1024 tokens.", true);
+      return;
+    }
+    const modelStr = apiModelInput.value.trim();
+    const res = await saveProviderConfig({
+      id: apiIdInput.value.trim(),
+      name: apiNameInput.value.trim(),
+      protocol: apiProtocolSelect.value,
+      base_url: apiBaseUrlInput.value.trim(),
+      api_key: apiKeyInput.value.trim() || undefined,
+      clear_key: apiClearKeyCheck.checked,
+      default_model: modelStr,
+      context_window: parsedCw,
+      set_default: apiSetDefaultCheck.checked
+    });
+    cachedProviders = res.state.providers;
+    cachedDefaultProvider = res.state.default_provider;
+    const saved = res.provider;
+    populateApiForm(saved ?? undefined);
+    setApiFeedback(`Saved provider '${saved?.id ?? apiIdInput.value.trim()}'.`);
+    if (apiApplyNowCheck.checked && saved && saved.configured && lockedByOther === null) {
+      await switchModel(activeSessionId, clientId, saved.id, saved.default_model || undefined);
+      setApiFeedback(`Saved '${saved.id}' and switched active session to ${saved.id}:${saved.default_model || "default"}.`);
+    }
+  } catch (err) {
+    setApiFeedback(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    apiSaveBtn.disabled = false;
+  }
+}
 async function executeSlashCommand(raw) {
   const parsed = parseSlashCommand(raw);
   if (!parsed) {
@@ -1648,6 +1970,10 @@ Try /new or /session <id>.`, true);
     return true;
   }
   switch (parsed.name) {
+    case "api": {
+      void openApiModal(currentProvider);
+      return true;
+    }
     case "help": {
       const lines = SLASH_COMMANDS.map((c) => `${c.usage.padEnd(46)} ${c.description}`).join(`
 `);
@@ -1790,7 +2116,8 @@ Usage: /skill <name> | /skill off <name> | /skill clear`);
 `);
         appendNoticeCard(`MODEL (${currentProvider}:${currentModel})`, `${lines}
 
-Switch: /model <provider> [model_name]`);
+Switch: /model <provider> [model_name]
+Configure APIs & keys: /api`);
         return true;
       }
       const parts = parsed.args.split(/\s+/);
@@ -2351,6 +2678,37 @@ stopBtn.addEventListener("click", () => {
   interruptSession(activeSessionId, clientId).catch((err) => {
     appendNoticeCard("INTERRUPT FAILED", err instanceof Error ? err.message : String(err), true);
   });
+});
+apiCloseBtn.addEventListener("click", () => {
+  closeApiModal();
+});
+apiModal.addEventListener("click", (e) => {
+  if (e.target === apiModal) {
+    closeApiModal();
+  }
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !apiModal.hidden) {
+    e.preventDefault();
+    closeApiModal();
+  }
+});
+apiNewBtn.addEventListener("click", () => {
+  setApiFeedback(null);
+  populateApiForm(undefined);
+  apiIdInput.focus();
+});
+apiKeyToggleBtn.addEventListener("click", () => {
+  const show = apiKeyInput.type === "password";
+  apiKeyInput.type = show ? "text" : "password";
+  apiKeyToggleBtn.textContent = show ? "HIDE" : "SHOW";
+});
+apiTestBtn.addEventListener("click", () => {
+  handleTestProvider();
+});
+apiForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  handleSaveProvider();
 });
 workspaceForm.addEventListener("submit", async (e) => {
   e.preventDefault();

@@ -1,9 +1,11 @@
+use std::fs;
 use std::sync::Arc;
 
 use athena::providers::ollama::{build_ollama_request, parse_ollama_response};
 use athena::providers::openai_compat::{build_openai_request, parse_openai_response};
 use athena::{
-    Message, Model, ProviderRegistry, SwitchableModel, ToolCall, ToolResult, ToolRisk, ToolSpec,
+    CustomProvidersConfig, Message, Model, ProviderRegistry, ProviderUpsertInput, SwitchableModel,
+    ToolCall, ToolResult, ToolRisk, ToolSpec,
 };
 
 fn sample_tools() -> Vec<ToolSpec> {
@@ -189,4 +191,138 @@ fn providers_handle_non_object_ollama_args_array_openai_content_and_monotonic_id
     )
     .unwrap();
     assert_eq!(r2.tool_calls[0].id, "call_2");
+}
+
+#[test]
+fn custom_providers_persist_mask_keys_and_switch_models() {
+    let dir = std::env::temp_dir().join(format!(
+        "athena_custom_prov_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+
+    let mut cfg = CustomProvidersConfig::default();
+    cfg.upsert(ProviderUpsertInput {
+        id: "OpenRouter".into(),
+        name: "OpenRouter".into(),
+        protocol: "chat_completions".into(),
+        base_url: "https://openrouter.ai/api/v1/".into(),
+        api_key: Some("sk-secret-key-7890".into()),
+        clear_key: false,
+        default_model: "anthropic/claude-sonnet-4".into(),
+        models: vec![],
+        context_window: Some(200_000),
+        set_default: false,
+    })
+    .unwrap();
+    cfg.upsert(ProviderUpsertInput {
+        id: "local-vllm".into(),
+        name: "Local vLLM".into(),
+        protocol: "openai_compat".into(),
+        base_url: "http://127.0.0.1:8000/v1".into(),
+        api_key: None,
+        clear_key: false,
+        default_model: "qwen-local".into(),
+        models: vec![],
+        context_window: Some(65_536),
+        set_default: false,
+    })
+    .unwrap();
+    cfg.upsert(ProviderUpsertInput {
+        id: "claude-proxy".into(),
+        name: "Claude Proxy".into(),
+        protocol: "anthropic_messages".into(),
+        base_url: "https://proxy.example.com".into(),
+        api_key: Some("ant-key-9999".into()),
+        clear_key: false,
+        default_model: "claude-sonnet-4-6".into(),
+        models: vec![],
+        context_window: Some(250_000),
+        set_default: false,
+    })
+    .unwrap();
+
+    // Preserves stored API key when updating default_model with blank key.
+    cfg.upsert(ProviderUpsertInput {
+        id: "openrouter".into(),
+        name: "".into(),
+        protocol: "chat_completions".into(),
+        base_url: "https://openrouter.ai/api/v1".into(),
+        api_key: None,
+        clear_key: false,
+        default_model: "openai/gpt-4.1".into(),
+        models: vec![],
+        context_window: None,
+        set_default: false,
+    })
+    .unwrap();
+
+    cfg.save_to_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("providers.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let reloaded = CustomProvidersConfig::load_from_dir(&dir);
+    let registry = Arc::new(ProviderRegistry::default());
+    let descs = registry.descriptors_with_custom(&reloaded);
+    let or_desc = descs.iter().find(|d| d.id == "openrouter").unwrap();
+    assert!(or_desc.configured);
+    assert!(or_desc.is_custom);
+    assert_eq!(or_desc.default_model, "openai/gpt-4.1");
+    assert_eq!(or_desc.key_hint.as_deref(), Some("sk-sec...7890"));
+    assert_ne!(or_desc.key_hint.as_deref(), Some("sk-secret-key-7890"));
+
+    let vllm_desc = descs.iter().find(|d| d.id == "local-vllm").unwrap();
+    assert!(vllm_desc.configured, "local URL allows keyless connection");
+
+    let mut live_model = SwitchableModel::from_registry_with_dir(Arc::clone(&registry), dir.clone());
+    assert_eq!(
+        live_model.switch_model("openrouter", None).unwrap(),
+        ("openrouter".to_string(), "openai/gpt-4.1".to_string())
+    );
+    assert_eq!(live_model.context_window(), Some(200_000));
+
+    assert_eq!(
+        live_model.switch_model("local-vllm", None).unwrap(),
+        ("local-vllm".to_string(), "qwen-local".to_string())
+    );
+    assert_eq!(live_model.context_window(), Some(65_536));
+
+    assert_eq!(
+        live_model.switch_model("claude-proxy", None).unwrap(),
+        ("claude-proxy".to_string(), "claude-sonnet-4-6".to_string())
+    );
+    assert_eq!(live_model.context_window(), Some(250_000));
+
+    // Clearing key removes stored secret and marks remote provider unconfigured.
+    let mut mut_cfg = reloaded;
+    mut_cfg
+        .upsert(ProviderUpsertInput {
+            id: "openrouter".into(),
+            name: "OpenRouter".into(),
+            protocol: "chat_completions".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_key: None,
+            clear_key: true,
+            default_model: "openai/gpt-4.1".into(),
+            models: vec![],
+            context_window: None,
+            set_default: false,
+        })
+        .unwrap();
+    assert!(mut_cfg.providers["openrouter"].api_key.is_none());
+    assert!(mut_cfg.remove("openrouter"));
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -17,6 +17,37 @@ export interface ProviderDescriptor {
   default_model: string;
   configured: boolean;
   models: string[];
+  base_url?: string;
+  key_hint?: string | null;
+  is_custom?: boolean;
+  context_window?: number | null;
+  source?: string;
+}
+
+export interface ProvidersState {
+  default_provider: string | null;
+  default_model: string | null;
+  providers: ProviderDescriptor[];
+}
+
+export interface ProviderUpsertPayload {
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  api_key?: string;
+  clear_key?: boolean;
+  default_model: string;
+  models?: string[];
+  context_window?: number | null;
+  set_default?: boolean;
+}
+
+export interface ProviderTestPayload {
+  id?: string;
+  protocol: string;
+  base_url: string;
+  api_key?: string;
 }
 
 export interface ToolCall {
@@ -700,12 +731,61 @@ export async function compactSession(
 }
 
 export async function fetchProviders(): Promise<ProviderDescriptor[]> {
+  const data = await fetchProvidersState();
+  return data.providers;
+}
+
+export async function fetchProvidersState(): Promise<ProvidersState> {
   const res = await fetch("/providers");
   if (!res.ok) {
     await parseErrorOrThrow(res);
   }
-  const data = (await res.json()) as { providers: ProviderDescriptor[] };
-  return data.providers;
+  return (await res.json()) as ProvidersState;
+}
+
+export async function saveProviderConfig(
+  payload: ProviderUpsertPayload
+): Promise<{ provider: ProviderDescriptor | null; state: ProvidersState }> {
+  const res = await fetch("/providers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as {
+    provider: ProviderDescriptor | null;
+    state: ProvidersState;
+  };
+}
+
+export async function deleteProviderConfig(
+  id: string
+): Promise<{ removed: boolean; state: ProvidersState }> {
+  const res = await fetch("/providers/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as { removed: boolean; state: ProvidersState };
+}
+
+export async function testProviderConnection(
+  payload: ProviderTestPayload
+): Promise<{ ok: boolean; message: string }> {
+  const res = await fetch("/providers/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as { ok: boolean; message: string };
 }
 
 export async function switchModel(

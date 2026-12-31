@@ -9,8 +9,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use athena::{
-    Agent, AgentConfig, AgentFactory, FnTool, Message, Model, ModelOutput, Role, ToolCall,
-    ToolRegistry, ToolSpec, WebServer, Workspace, register_workspace_tools,
+    Agent, AgentConfig, AgentFactory, FnTool, Message, Model, ModelOutput, ProviderRegistry, Role,
+    SwitchableModel, ToolCall, ToolRegistry, ToolSpec, WebServer, Workspace,
+    register_workspace_tools,
 };
 
 struct ScriptedWebModel {
@@ -606,4 +607,102 @@ fn web_server_rejects_malformed_http_framing() {
     shutdown.shutdown();
     let _ = server_thread.join();
     let _ = fs::remove_dir_all(&ws_dir);
+}
+
+#[test]
+fn web_server_crud_for_custom_providers_masks_secrets_and_switches_live() {
+    let ws_dir = temp_dir("athena_web_prov_ws");
+    let prov_dir = temp_dir("athena_web_prov_cfg");
+    let prov_dir_for_factory = prov_dir.clone();
+
+    let registry = Arc::new(ProviderRegistry {
+        ollama_host: "http://127.0.0.1:1".into(),
+        preferred_provider: Some("demo".into()),
+        ..ProviderRegistry::default()
+    });
+    let factory: AgentFactory<SwitchableModel> = Box::new(move |_ws: &Workspace| {
+        Agent::new(
+            SwitchableModel::from_registry_with_dir(
+                Arc::clone(&registry),
+                prov_dir_for_factory.clone(),
+            ),
+            ToolRegistry::new(),
+            AgentConfig::default(),
+        )
+    });
+
+    let server = WebServer::bind_workspace_with_providers_dir(
+        &ws_dir,
+        factory,
+        "127.0.0.1:0",
+        Some(prov_dir.clone()),
+    )
+    .expect("bind ephemeral port");
+    let addr = server.local_addr();
+    let token = server.auth_token().to_string();
+    TEST_AUTH_TOKEN.with(|t| *t.borrow_mut() = token);
+    let shutdown = server.shutdown_handle();
+    let server_thread = thread::spawn(move || server.serve());
+
+    // 1. Add a custom OpenAI-compatible API provider.
+    let add_resp = json_post(
+        addr,
+        "/providers",
+        r#"{"id":"openrouter","name":"OpenRouter","protocol":"chat_completions","base_url":"https://openrouter.ai/api/v1","api_key":"sk-or-secret-9999","default_model":"anthropic/claude-sonnet-4","context_window":200000}"#,
+    );
+    assert!(add_resp.starts_with("HTTP/1.1 200 OK"), "got: {add_resp}");
+    assert!(
+        !add_resp.contains("sk-or-secret-9999"),
+        "raw API key must never leak in HTTP response: {add_resp}"
+    );
+    assert!(add_resp.contains("sk-or-...9999"), "expected masked key_hint: {add_resp}");
+
+    // 2. GET /providers lists openrouter as ready and keeps raw secret hidden.
+    let list_resp = auth_get(addr, "/providers");
+    assert!(list_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(list_resp.contains("\"id\":\"openrouter\""));
+    assert!(!list_resp.contains("sk-or-secret-9999"));
+
+    // 3. Switch live session onto custom provider via POST /model.
+    let switch_resp = json_post(
+        addr,
+        "/model",
+        r#"{"session_id":"sess-1","client_id":"prov-client","provider":"openrouter","model":"anthropic/claude-sonnet-4"}"#,
+    );
+    assert!(
+        switch_resp.starts_with("HTTP/1.1 200 OK"),
+        "got: {switch_resp}"
+    );
+
+    // Release lock cleanly before shutdown.
+    let _ = json_post(
+        addr,
+        "/sessions/release",
+        r#"{"session_id":"sess-1","client_id":"prov-client"}"#,
+    );
+
+    // 4. Connection test with unreachable loopback returns structured 400 error JSON.
+    let test_resp = json_post(
+        addr,
+        "/providers/test",
+        r#"{"id":"local-vllm","protocol":"chat_completions","base_url":"http://127.0.0.1:1/v1"}"#,
+    );
+    assert!(
+        test_resp.starts_with("HTTP/1.1 400 Bad Request"),
+        "got: {test_resp}"
+    );
+    assert!(test_resp.contains("\"ok\":false"));
+
+    // 5. Delete custom provider and confirm removal.
+    let del_resp = json_post(addr, "/providers/delete", r#"{"id":"openrouter"}"#);
+    assert!(del_resp.starts_with("HTTP/1.1 200 OK"), "got: {del_resp}");
+    assert!(del_resp.contains("\"removed\":true"));
+
+    let after_resp = auth_get(addr, "/providers");
+    assert!(!after_resp.contains("\"id\":\"openrouter\""));
+
+    shutdown.shutdown();
+    let _ = server_thread.join();
+    let _ = fs::remove_dir_all(&ws_dir);
+    let _ = fs::remove_dir_all(&prov_dir);
 }

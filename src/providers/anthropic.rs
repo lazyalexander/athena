@@ -19,6 +19,7 @@ pub struct AnthropicModel {
     base_url: String,
     api_key: String,
     model: String,
+    context_window_override: Option<usize>,
     thinking_budget: Option<usize>,
     retry_policy: RetryPolicy,
     http: ureq::Agent,
@@ -52,11 +53,17 @@ impl AnthropicModel {
             base_url,
             api_key,
             model,
+            context_window_override: None,
             thinking_budget,
             retry_policy: RetryPolicy::from_env(),
             http: config.into(),
             next_call_id: 1,
         })
+    }
+
+    pub fn with_context_window(mut self, context_window: Option<usize>) -> Self {
+        self.context_window_override = context_window.filter(|w| *w >= 1024);
+        self
     }
 
     pub fn with_thinking_budget(mut self, budget: Option<usize>) -> Self {
@@ -241,7 +248,7 @@ impl Model for AnthropicModel {
     }
 
     fn context_window(&self) -> Option<usize> {
-        Some(200_000)
+        Some(self.context_window_override.unwrap_or(200_000))
     }
 }
 

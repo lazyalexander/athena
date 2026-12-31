@@ -129,6 +129,109 @@
       </div>
     </div>
 
+    <div id="api-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="api-modal-title">
+      <div class="modal-dialog api-dialog">
+        <div class="modal-header">
+          <div class="modal-title-wrap">
+            <span class="modal-icon" data-icon="shield" data-icon-size="16"></span>
+            <div>
+              <h2 id="api-modal-title">API CONNECTIONS</h2>
+              <p class="modal-subtitle">
+                Configure OpenAI-compatible, Anthropic Messages, or Ollama providers (~/.athena/providers.json)
+              </p>
+            </div>
+          </div>
+          <button id="api-close-btn" type="button" class="modal-close-btn" title="Close (Esc)">×</button>
+        </div>
+
+        <div class="api-modal-body">
+          <section class="api-list-col">
+            <div class="api-col-head">
+              <h3>CONFIGURED APIS</h3>
+              <button id="api-new-btn" type="button" class="btn-mini">+ ADD NEW</button>
+            </div>
+            <div id="api-provider-list" class="api-provider-list"></div>
+          </section>
+
+          <form id="api-form" class="api-form-col">
+            <div class="api-presets-wrap">
+              <span class="api-field-label">QUICK PRESETS</span>
+              <div id="api-presets" class="api-presets"></div>
+            </div>
+
+            <div class="api-grid-2">
+              <label class="api-field">
+                <span class="api-field-label">PROVIDER ID *</span>
+                <input id="api-id" type="text" placeholder="openrouter" autocomplete="off" required />
+              </label>
+              <label class="api-field">
+                <span class="api-field-label">DISPLAY NAME</span>
+                <input id="api-name" type="text" placeholder="OpenRouter" autocomplete="off" />
+              </label>
+            </div>
+
+            <div class="api-grid-2">
+              <label class="api-field">
+                <span class="api-field-label">PROTOCOL</span>
+                <select id="api-protocol">
+                  <option value="chat_completions">OpenAI Compatible (/chat/completions)</option>
+                  <option value="anthropic_messages">Anthropic Messages (/v1/messages)</option>
+                  <option value="ollama">Ollama (/api/chat)</option>
+                </select>
+              </label>
+              <label class="api-field">
+                <span class="api-field-label">DEFAULT MODEL</span>
+                <input id="api-model" type="text" placeholder="gpt-4.1 / deepseek-chat" autocomplete="off" />
+              </label>
+            </div>
+
+            <label class="api-field">
+              <span class="api-field-label">BASE URL</span>
+              <input id="api-base-url" type="url" placeholder="https://openrouter.ai/api/v1" autocomplete="off" />
+            </label>
+
+            <div class="api-field">
+              <div class="api-label-row">
+                <span class="api-field-label">API KEY</span>
+                <label id="api-clear-key-wrap" class="api-inline-check" hidden>
+                  <input id="api-clear-key" type="checkbox" />
+                  <span>Clear stored key</span>
+                </label>
+              </div>
+              <div class="api-key-row">
+                <input id="api-key" type="password" placeholder="sk-..." autocomplete="new-password" />
+                <button id="api-key-toggle" type="button" class="btn-mini">SHOW</button>
+              </div>
+            </div>
+
+            <div class="api-grid-2 api-options-row">
+              <label class="api-field">
+                <span class="api-field-label">CONTEXT WINDOW (OPTIONAL)</span>
+                <input id="api-context-window" type="number" min="1024" step="1024" placeholder="128000" />
+              </label>
+              <div class="api-checks-col">
+                <label class="api-inline-check">
+                  <input id="api-apply-now" type="checkbox" checked />
+                  <span>Switch active session on save</span>
+                </label>
+                <label class="api-inline-check">
+                  <input id="api-set-default" type="checkbox" />
+                  <span>Set as startup default</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="api-feedback" class="api-feedback" hidden></div>
+
+            <div class="api-form-actions">
+              <button id="api-test-btn" type="button" class="btn-secondary">TEST CONNECTION</button>
+              <button id="api-save-btn" type="submit" class="btn-primary">SAVE API</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="/app.js"></script>
   </body>
 </html>

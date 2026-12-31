@@ -15,6 +15,7 @@ pub struct OpenAICompatModel {
     base_url: String,
     api_key: String,
     model: String,
+    context_window_override: Option<usize>,
     prompt_cache_key: Option<String>,
     retry_policy: RetryPolicy,
     http: ureq::Agent,
@@ -33,7 +34,22 @@ impl OpenAICompatModel {
         if api_key.trim().is_empty() {
             return Err(format!("provider '{provider_id}' requires an API key"));
         }
-        let base_url = base_url.into().trim_end_matches('/').to_string();
+        Self::new_with_optional_key(provider_id, base_url, api_key, model)
+    }
+
+    /// Creates an OpenAI-compatible client permitting empty keys (for local servers like vLLM/LM Studio).
+    pub fn new_with_optional_key(
+        provider_id: impl Into<String>,
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, String> {
+        let provider_id = provider_id.into();
+        let api_key = api_key.into().trim().to_string();
+        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(format!("provider '{provider_id}' requires a base_url"));
+        }
         let model = model.into();
 
         let config = ureq::Agent::config_builder()
@@ -46,11 +62,17 @@ impl OpenAICompatModel {
             base_url,
             api_key,
             model,
+            context_window_override: None,
             prompt_cache_key: None,
             retry_policy: RetryPolicy::from_env(),
             http: config.into(),
             next_call_id: 1,
         })
+    }
+
+    pub fn with_context_window(mut self, context_window: Option<usize>) -> Self {
+        self.context_window_override = context_window.filter(|w| *w >= 1024);
+        self
     }
 
     pub fn with_cache_key(mut self, key: impl Into<String>) -> Self {
@@ -101,14 +123,21 @@ impl Model for OpenAICompatModel {
         );
         let body = serde_json::to_string(&payload)
             .map_err(|e| format!("failed to encode request: {e}"))?;
-        let auth_header = format!("Bearer {}", self.api_key);
-        let headers = [("Authorization", auth_header.as_str())];
+        let auth_header = if self.api_key.is_empty() {
+            None
+        } else {
+            Some(format!("Bearer {}", self.api_key))
+        };
+        let mut header_vec = Vec::new();
+        if let Some(ref auth) = auth_header {
+            header_vec.push(("Authorization", auth.as_str()));
+        }
 
         let mut resp = post_json_with_retry(
             &self.http,
             &self.provider_id,
             &url,
-            &headers,
+            &header_vec,
             &body,
             &self.retry_policy,
             &|| false,
@@ -135,8 +164,15 @@ impl Model for OpenAICompatModel {
         } else {
             None
         };
-        let auth_header = format!("Bearer {}", self.api_key);
-        let headers = [("Authorization", auth_header.as_str())];
+        let auth_header = if self.api_key.is_empty() {
+            None
+        } else {
+            Some(format!("Bearer {}", self.api_key))
+        };
+        let mut header_vec = Vec::new();
+        if let Some(ref auth) = auth_header {
+            header_vec.push(("Authorization", auth.as_str()));
+        }
         let force_reasoning_echo = self.needs_reasoning_echo();
 
         let send_stream = |include_stream_options: bool| -> Result<ureq::http::Response<ureq::Body>, String> {
@@ -156,7 +192,7 @@ impl Model for OpenAICompatModel {
                 &self.http,
                 &self.provider_id,
                 &url,
-                &headers,
+                &header_vec,
                 &body,
                 &self.retry_policy,
                 is_cancelled,
@@ -203,6 +239,9 @@ impl Model for OpenAICompatModel {
     }
 
     fn context_window(&self) -> Option<usize> {
+        if let Some(w) = self.context_window_override {
+            return Some(w);
+        }
         Some(infer_openai_compat_context_window(
             &self.provider_id,
             &self.model,
