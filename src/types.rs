@@ -376,6 +376,14 @@ pub enum AgentEvent {
         step: usize,
         detail: String,
     },
+    HookExecuted {
+        step: usize,
+        event: String,
+        command: String,
+        ok: bool,
+        blocked: bool,
+        output: String,
+    },
     CompactionStarted {
         manual: bool,
     },

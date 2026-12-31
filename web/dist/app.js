@@ -459,6 +459,7 @@ var EVENT_TYPES = [
   "tool_finished",
   "tool_output_delta",
   "subagent_progress",
+  "hook_executed",
   "compaction_started",
   "compaction_completed",
   "turn_completed",
@@ -1724,6 +1725,14 @@ function handleEvent(event) {
       const card = ensureTurnCard(event.op_id);
       const tone = event.phase === "error" || event.phase === "tool_error" ? "err" : event.phase === "completed" || event.phase === "tool_done" ? "ok" : "info";
       appendStepLine(card, tone === "err" ? "cross" : tone === "ok" ? "check" : "search", `SUBAGENT ${event.subagent_id} (${event.profile}) · STEP ${event.step} · ${event.phase}`, event.detail, tone);
+      break;
+    }
+    case "hook_executed": {
+      const card = ensureTurnCard(event.op_id);
+      const tone = event.blocked || !event.ok ? "err" : "ok";
+      const label = event.blocked ? `STEP ${event.step} · HOOK ${event.event} BLOCKED` : event.ok ? `STEP ${event.step} · HOOK ${event.event}` : `STEP ${event.step} · HOOK ${event.event} ERR`;
+      const detail = event.output ? `${event.command}\n${event.output}` : event.command;
+      appendStepLine(card, event.blocked ? "shield" : tone === "err" ? "cross" : "check", label, detail, tone);
       break;
     }
     case "tool_finished": {

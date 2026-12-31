@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::compaction::{
     estimate_messages_tokens, head_tail_truncate, is_context_overflow_error, prune_tool_outputs,
 };
+use crate::hooks::{HookRunOutcome, SharedHookRunner, format_post_hook_feedback};
 use crate::model::Model;
 use crate::permissions::SharedPermissionPolicy;
 use crate::sandbox::CommandOutputHub;
@@ -185,6 +186,46 @@ pub fn run_turn_with_runtime<M, F, G, H>(
     config: &AgentConfig,
     history: &mut Vec<Message>,
     input: &str,
+    on_event: F,
+    gate: &mut G,
+    on_message: H,
+    policy: Option<&SharedPermissionPolicy>,
+    preview_fn: Option<DiffPreviewFn<'_>>,
+    progress_hub: Option<&SubagentProgressHub>,
+    command_output: Option<&CommandOutputHub>,
+) -> Result<TurnOutcome, AgentError>
+where
+    M: Model + ?Sized,
+    F: FnMut(AgentEvent),
+    G: ApprovalGate + ?Sized,
+    H: FnMut(&Message),
+{
+    run_turn_full(
+        model,
+        tools,
+        config,
+        history,
+        input,
+        on_event,
+        gate,
+        on_message,
+        policy,
+        preview_fn,
+        progress_hub,
+        command_output,
+        None,
+    )
+}
+
+/// Complete turn entry point also enabling workspace/global lifecycle hooks (`PreToolUse`,
+/// `PostEdit`, `PostToolUse`, `TurnEnd`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_full<M, F, G, H>(
+    model: &mut M,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
+    history: &mut Vec<Message>,
+    input: &str,
     mut on_event: F,
     gate: &mut G,
     mut on_message: H,
@@ -192,6 +233,7 @@ pub fn run_turn_with_runtime<M, F, G, H>(
     preview_fn: Option<DiffPreviewFn<'_>>,
     progress_hub: Option<&SubagentProgressHub>,
     command_output: Option<&CommandOutputHub>,
+    hooks: Option<&SharedHookRunner>,
 ) -> Result<TurnOutcome, AgentError>
 where
     M: Model + ?Sized,
@@ -299,6 +341,10 @@ where
         on_message(&assistant_msg);
 
         if output.tool_calls.is_empty() {
+            if let Some(h) = hooks {
+                let outcomes = h.run_turn_end(step, StopReason::FinalAnswer, &output.text);
+                emit_hook_outcomes(step, &outcomes, &mut on_event);
+            }
             on_event(AgentEvent::TurnEnd {
                 steps: step,
                 stop_reason: StopReason::FinalAnswer,
@@ -361,6 +407,34 @@ where
                 continue;
             }
 
+            if let Some(h) = hooks
+                && h.matches_pre_tool(call)
+            {
+                let verdict = h.run_pre_tool_use(step, call);
+                emit_hook_outcomes(step, &verdict.outcomes, &mut on_event);
+                if let Some(reason) = verdict.blocked_reason {
+                    on_event(AgentEvent::ToolStart {
+                        step,
+                        call: call.clone(),
+                    });
+                    let result = ToolResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: reason,
+                        is_error: true,
+                    };
+                    on_event(AgentEvent::ToolEnd {
+                        step,
+                        result: result.clone(),
+                    });
+                    let tool_msg = Message::tool_result(&result);
+                    history.push(tool_msg.clone());
+                    on_message(&tool_msg);
+                    idx += 1;
+                    continue;
+                }
+            }
+
             let (must_ask, mut reason) = eval_approval(call);
 
             if config.max_parallel_tools > 1 && !must_ask && tools.is_parallel_safe(&call.name) {
@@ -368,7 +442,8 @@ where
                 while end < output.tool_calls.len() {
                     let next_call = &output.tool_calls[end];
                     let (next_ask, _) = eval_approval(next_call);
-                    if !next_ask && tools.is_parallel_safe(&next_call.name) {
+                    let next_hooked = hooks.is_some_and(|h| h.matches_pre_tool(next_call));
+                    if !next_ask && !next_hooked && tools.is_parallel_safe(&next_call.name) {
                         end += 1;
                     } else {
                         break;
@@ -392,7 +467,8 @@ where
                             progress_hub,
                             &mut on_event,
                         );
-                        for result in results {
+                        for (c, mut result) in chunk.iter().zip(results) {
+                            apply_post_hooks(step, c, &mut result, hooks, &mut on_event);
                             on_event(AgentEvent::ToolEnd {
                                 step,
                                 result: result.clone(),
@@ -468,7 +544,7 @@ where
                 call: call.clone(),
             });
 
-            let result = execute_single_tool_with_progress(
+            let mut result = execute_single_tool_with_progress(
                 step,
                 tools,
                 call,
@@ -476,6 +552,8 @@ where
                 command_output,
                 &mut on_event,
             );
+
+            apply_post_hooks(step, call, &mut result, hooks, &mut on_event);
 
             on_event(AgentEvent::ToolEnd {
                 step,
@@ -489,6 +567,11 @@ where
         }
     }
 
+    if let Some(h) = hooks {
+        let outcomes = h.run_turn_end(config.max_steps, StopReason::MaxStepsReached, "");
+        emit_hook_outcomes(config.max_steps, &outcomes, &mut on_event);
+    }
+
     on_event(AgentEvent::TurnEnd {
         steps: config.max_steps,
         stop_reason: StopReason::MaxStepsReached,
@@ -500,6 +583,53 @@ where
         stop_reason: StopReason::MaxStepsReached,
         usage: turn_usage,
     })
+}
+
+fn emit_hook_outcomes<F>(step: usize, outcomes: &[HookRunOutcome], on_event: &mut F)
+where
+    F: FnMut(AgentEvent),
+{
+    for out in outcomes {
+        on_event(AgentEvent::HookExecuted {
+            step,
+            event: out.event.as_str().to_string(),
+            command: out.command.clone(),
+            ok: out.ok,
+            blocked: out.blocked,
+            output: out.summary_output(),
+        });
+    }
+}
+
+fn apply_post_hooks<F>(
+    step: usize,
+    call: &ToolCall,
+    result: &mut ToolResult,
+    hooks: Option<&SharedHookRunner>,
+    on_event: &mut F,
+) where
+    F: FnMut(AgentEvent),
+{
+    let Some(h) = hooks else {
+        return;
+    };
+    let edit_outcomes = h.run_post_edit(step, call, result);
+    emit_hook_outcomes(step, &edit_outcomes, on_event);
+    if let Some(note) = format_post_hook_feedback(&edit_outcomes) {
+        if !result.output.is_empty() && !result.output.ends_with('\n') {
+            result.output.push('\n');
+        }
+        result.output.push_str(&note);
+    }
+
+    let post_outcomes = h.run_post_tool_use(step, call, result);
+    emit_hook_outcomes(step, &post_outcomes, on_event);
+    if let Some(note) = format_post_hook_feedback(&post_outcomes) {
+        if !result.output.is_empty() && !result.output.ends_with('\n') {
+            result.output.push('\n');
+        }
+        result.output.push_str(&note);
+    }
 }
 
 fn execute_single_tool_with_progress<F>(

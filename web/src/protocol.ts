@@ -216,6 +216,16 @@ export type ProtocolEvent =
       step: number;
       detail: string;
     }
+  | {
+      type: "hook_executed";
+      op_id: string;
+      step: number;
+      event: string;
+      command: string;
+      ok: boolean;
+      blocked: boolean;
+      output: string;
+    }
   | { type: "compaction_started"; op_id: string; manual: boolean }
   | {
       type: "compaction_completed";
@@ -279,6 +289,7 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "tool_finished",
   "tool_output_delta",
   "subagent_progress",
+  "hook_executed",
   "compaction_started",
   "compaction_completed",
   "turn_completed",

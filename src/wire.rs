@@ -25,6 +25,7 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::ToolFinished { .. } => "tool_finished",
         Event::ToolOutputDelta { .. } => "tool_output_delta",
         Event::SubagentProgress { .. } => "subagent_progress",
+        Event::HookExecuted { .. } => "hook_executed",
         Event::CompactionStarted { .. } => "compaction_started",
         Event::CompactionCompleted { .. } => "compaction_completed",
         Event::TurnCompleted { .. } => "turn_completed",
@@ -300,6 +301,30 @@ pub fn event_to_json(event: &Event) -> String {
             push_kv_usize(&mut out, "step", *step);
             out.push(',');
             push_kv_str(&mut out, "detail", detail);
+        }
+        Event::HookExecuted {
+            op_id,
+            step,
+            event,
+            command,
+            ok,
+            blocked,
+            output,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_kv_usize(&mut out, "step", *step);
+            out.push(',');
+            push_kv_str(&mut out, "event", event);
+            out.push(',');
+            push_kv_str(&mut out, "command", command);
+            out.push(',');
+            push_kv_bool(&mut out, "ok", *ok);
+            out.push(',');
+            push_kv_bool(&mut out, "blocked", *blocked);
+            out.push(',');
+            push_kv_str(&mut out, "output", output);
         }
         Event::CompactionStarted { op_id, manual } => {
             out.push(',');

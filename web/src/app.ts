@@ -1352,6 +1352,18 @@ function handleEvent(event: ProtocolEvent): void {
       );
       break;
     }
+    case "hook_executed": {
+      const card = ensureTurnCard(event.op_id);
+      const tone = event.blocked || !event.ok ? "err" : "ok";
+      const label = event.blocked
+        ? `STEP ${event.step} · HOOK ${event.event} BLOCKED`
+        : event.ok
+          ? `STEP ${event.step} · HOOK ${event.event}`
+          : `STEP ${event.step} · HOOK ${event.event} ERR`;
+      const detail = event.output ? `${event.command}\n${event.output}` : event.command;
+      appendStepLine(card, event.blocked ? "shield" : tone === "err" ? "cross" : "check", label, detail, tone);
+      break;
+    }
     case "compaction_started": {
       const mode = event.manual ? "MANUAL" : "AUTO";
       appendNoticeCard("COMPACTING CONTEXT", `Summarizing older turns (${mode})...`);

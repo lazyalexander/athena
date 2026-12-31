@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod context;
 pub mod fs_atomic;
 pub mod history;
+pub mod hooks;
 pub mod lsp;
 pub mod mcp;
 pub mod memory;
@@ -27,7 +28,7 @@ pub mod workspace;
 
 pub use agent::Agent;
 pub use agent_loop::{
-    AllowAllGate, ApprovalGate, run_turn, run_turn_with_gate, run_turn_with_hooks,
+    AllowAllGate, ApprovalGate, run_turn, run_turn_full, run_turn_with_gate, run_turn_with_hooks,
     run_turn_with_policy, run_turn_with_runtime,
 };
 pub use checkpoint::{
@@ -46,6 +47,10 @@ pub use fs_atomic::{
 pub use history::{
     ConversationHistory, HistoryEntry, HistoryEntryKind, InMemoryStore, JsonlSessionStore,
     ProjectionContext, SessionMeta, SessionStore, normalize_messages_for_model, now_millis,
+};
+pub use hooks::{
+    HookEvent, HookRule, HookRunOutcome, HookRunner, HooksConfig, PreToolHookVerdict,
+    SharedHookRunner,
 };
 pub use lsp::{LspConfig, LspManager, LspServerConfig, register_lsp_tools};
 pub use mcp::{
@@ -67,7 +72,7 @@ pub use project_doc::{
 };
 pub use protocol::{
     AgentSession, ErrorCode, Event, EventSink, Op, PendingApprovals, SessionStatus,
-    deny_all_pending, new_pending_approvals, run_channel_session,
+    deny_all_pending, map_agent_event, new_pending_approvals, run_channel_session,
 };
 pub use providers::{
     AnthropicModel, DemoModel, OllamaModel, OpenAICompatModel, ProviderDescriptor,

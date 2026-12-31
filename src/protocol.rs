@@ -216,6 +216,15 @@ pub enum Event {
         step: usize,
         detail: String,
     },
+    HookExecuted {
+        op_id: String,
+        step: usize,
+        event: String,
+        command: String,
+        ok: bool,
+        blocked: bool,
+        output: String,
+    },
     CompactionStarted {
         op_id: String,
         manual: bool,
@@ -625,7 +634,7 @@ pub fn run_channel_session<M: Model>(
     }
 }
 
-fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
+pub fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
     let op_id = op_id.to_string();
     match event {
         AgentEvent::TurnStart => Some(Event::TurnStarted { op_id }),
@@ -703,6 +712,22 @@ fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
             phase,
             step,
             detail,
+        }),
+        AgentEvent::HookExecuted {
+            step,
+            event,
+            command,
+            ok,
+            blocked,
+            output,
+        } => Some(Event::HookExecuted {
+            op_id,
+            step,
+            event,
+            command,
+            ok,
+            blocked,
+            output,
         }),
         AgentEvent::CompactionStarted { manual } => {
             Some(Event::CompactionStarted { op_id, manual })

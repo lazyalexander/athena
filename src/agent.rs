@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::agent_loop::{AllowAllGate, ApprovalGate, DiffPreviewFn, run_turn_with_runtime};
+use crate::agent_loop::{AllowAllGate, ApprovalGate, DiffPreviewFn, run_turn_full};
 use crate::checkpoint::{CheckpointSummary, SharedCheckpoints, UndoSummary};
 use crate::compaction::{
     CompactionConfig, CompactionOutcome, CompactionRequest, estimate_tokens,
@@ -10,6 +10,7 @@ use crate::compaction::{
 };
 use crate::context::EnvironmentContext;
 use crate::history::{ConversationHistory, HistoryEntry, ProjectionContext, SessionMeta, now_millis};
+use crate::hooks::SharedHookRunner;
 use crate::memory::MemorySnapshot;
 use crate::model::Model;
 use crate::permissions::{PermissionPolicy, SharedPermissionPolicy};
@@ -48,6 +49,7 @@ pub struct Agent<M: Model> {
     checkpoints: Option<SharedCheckpoints>,
     subagent_progress: Option<SubagentProgressHub>,
     command_output: Option<CommandOutputHub>,
+    hook_runner: Option<SharedHookRunner>,
     cancel_flag: Arc<AtomicBool>,
     compaction_config: CompactionConfig,
     compactor_override: Option<BoxedCompactor>,
@@ -76,6 +78,7 @@ impl<M: Model> Agent<M> {
             checkpoints: None,
             subagent_progress: None,
             command_output: None,
+            hook_runner: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
@@ -132,6 +135,7 @@ impl<M: Model> Agent<M> {
             checkpoints: None,
             subagent_progress: None,
             command_output: None,
+            hook_runner: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             compaction_config: CompactionConfig::default(),
             compactor_override: None,
@@ -214,6 +218,15 @@ impl<M: Model> Agent<M> {
     pub fn with_command_output(mut self, hub: CommandOutputHub) -> Self {
         self.command_output = Some(hub);
         self
+    }
+
+    pub fn with_hooks(mut self, runner: SharedHookRunner) -> Self {
+        self.hook_runner = Some(runner);
+        self
+    }
+
+    pub fn hooks(&self) -> Option<&SharedHookRunner> {
+        self.hook_runner.as_ref()
     }
 
     pub fn checkpoints_shared(&self) -> Option<SharedCheckpoints> {
@@ -449,7 +462,7 @@ impl<M: Model> Agent<M> {
         let mut flushed_any = false;
         let res = {
             let hist = &mut self.history;
-            run_turn_with_runtime(
+            run_turn_full(
                 &mut self.model,
                 &self.tools,
                 &self.config,
@@ -467,6 +480,7 @@ impl<M: Model> Agent<M> {
                 preview_opt,
                 self.subagent_progress.as_ref(),
                 self.command_output.as_ref(),
+                self.hook_runner.as_ref(),
             )
         };
 
@@ -481,7 +495,7 @@ impl<M: Model> Agent<M> {
             let mut retry_flushed = false;
             let retry_res = {
                 let hist = &mut self.history;
-                run_turn_with_runtime(
+                run_turn_full(
                     &mut self.model,
                     &self.tools,
                     &self.config,
@@ -501,6 +515,7 @@ impl<M: Model> Agent<M> {
                     preview_opt,
                     self.subagent_progress.as_ref(),
                     self.command_output.as_ref(),
+                    self.hook_runner.as_ref(),
                 )
             };
             if let Some(cp) = &self.checkpoints
@@ -777,6 +792,14 @@ impl<M: Model> Agent<M> {
 
     pub fn permission_mode(&self) -> PermissionMode {
         self.config.permission_mode
+    }
+
+    pub fn set_max_steps(&mut self, max_steps: usize) -> Result<(), String> {
+        if max_steps == 0 {
+            return Err("max_steps must be greater than 0".to_string());
+        }
+        self.config.max_steps = max_steps;
+        Ok(())
     }
 
     pub fn plan_mode(&self) -> bool {

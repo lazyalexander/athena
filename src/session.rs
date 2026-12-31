@@ -1099,6 +1099,7 @@ fn rebuild_agent_with_history<M: Model>(
     let permission_policy = base.permission_policy_shared();
     let workspace = base.workspace().cloned();
     let checkpoints = base.checkpoints_shared();
+    let hook_runner = base.hooks().cloned();
     let cancel_signal = base.cancel_signal();
     let compactor = base.take_compactor();
     let compaction_config = base.compaction_config().clone();
@@ -1114,6 +1115,9 @@ fn rebuild_agent_with_history<M: Model>(
     }
     if let Some(cp) = checkpoints {
         agent = agent.with_checkpoints(cp);
+    }
+    if let Some(hr) = hook_runner {
+        agent = agent.with_hooks(hr);
     }
     if let Some(docs) = project_docs {
         agent = agent.with_project_docs(docs);

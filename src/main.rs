@@ -1,9 +1,11 @@
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 static CLI_INTERRUPT_SIGNALED: AtomicBool = AtomicBool::new(false);
@@ -52,13 +54,15 @@ fn install_cli_interrupt_handler() {}
 
 use athena::wire::event_to_json;
 use athena::{
-    Agent, AgentConfig, AgentFactory, ApprovalDecision, CommandOutputHub, EnvironmentContext,
-    Event, FnTool, LspManager, McpConfig, McpManager, MemoryKind, MemoryScope, MemorySnapshot,
-    MemoryStore, NetworkAccess, Op, PermissionMode, PermissionPolicy, ProjectDocBundle,
-    ProviderRegistry, SandboxMode, SandboxPolicy, SessionManager, SkillRegistry, StopReason,
-    StreamDeltaKind, SubagentConfig, SubagentModelFactory, SubagentProgressHub, SubagentRegistry,
-    SubagentStore, SwitchableModel, TerminalManager, ToolRegistry, TurnCheckpointManager,
-    WebServer, Workspace, register_lsp_tools, register_mcp_tools, register_memory_tools,
+    Agent, AgentConfig, AgentError, AgentEvent, AgentFactory, ApprovalDecision, ApprovalGate,
+    CommandOutputHub, ConversationHistory, EnvironmentContext, Event, FnTool, HookRunner,
+    HooksConfig, JsonlSessionStore, LspManager, McpConfig, McpManager, MemoryKind, MemoryScope,
+    MemorySnapshot, MemoryStore, NetworkAccess, Op, PermissionMode, PermissionPolicy,
+    ProjectDocBundle, ProviderRegistry, SandboxMode, SandboxPolicy, SessionManager, SessionMeta,
+    SkillRegistry, StopReason, StreamDeltaKind, SubagentConfig, SubagentModelFactory,
+    SubagentProgressHub, SubagentRegistry, SubagentStore, SwitchableModel, TerminalManager,
+    ToolCall, ToolRegistry, TurnCheckpointManager, WebServer, Workspace, map_agent_event,
+    now_millis, register_lsp_tools, register_mcp_tools, register_memory_tools,
     register_sandbox_tools_with_stream, register_skill_tool, register_subagent_tool_with_options,
     register_terminal_tools, register_worktree_worker_tool, register_workspace_tools_with_options,
 };
@@ -66,6 +70,14 @@ use athena::{
 fn build_workspace_agent(
     ws: &Workspace,
     registry: Arc<ProviderRegistry>,
+) -> Agent<SwitchableModel> {
+    build_workspace_agent_with_store(ws, registry, None)
+}
+
+fn build_workspace_agent_with_store(
+    ws: &Workspace,
+    registry: Arc<ProviderRegistry>,
+    persisted: Option<(ConversationHistory, SessionMeta)>,
 ) -> Agent<SwitchableModel> {
     let project_docs = ProjectDocBundle::for_workspace(&ws.root);
     let skills = SkillRegistry::for_workspace(&ws.root);
@@ -184,11 +196,14 @@ fn build_workspace_agent(
         .parallel_safe()
         .with_parameters(r#"{"type":"object","properties":{}}"#),
     );
-    let mut agent = Agent::new(
-        SwitchableModel::from_registry(Arc::clone(&registry)),
-        tools,
-        default_config,
-    )
+    let hook_runner = HookRunner::for_workspace(&ws.root).shared();
+    let model_backend = SwitchableModel::from_registry(Arc::clone(&registry));
+    let mut agent = match persisted {
+        Some((history, meta)) => {
+            Agent::with_history(model_backend, tools, default_config, history, Some(meta))
+        }
+        None => Agent::new(model_backend, tools, default_config),
+    }
     .with_project_docs(project_docs)
     .with_env_context(env_ctx)
     .with_memory_snapshot(memory_snapshot)
@@ -199,6 +214,7 @@ fn build_workspace_agent(
     .with_checkpoints(checkpoints)
     .with_subagent_progress(subagent_progress)
     .with_command_output(command_output)
+    .with_hooks(hook_runner)
     .with_cancel_signal(cancel_flag);
     if let Some((cp, cm, comp_model)) = registry.build_compactor_model() {
         agent = agent.with_labeled_compactor(cp, cm, comp_model);
@@ -398,6 +414,28 @@ fn render_tui_event(event: &Event) {
         } => {
             println!("  [subagent {subagent_id} ({profile}) step {step}] {phase}: {detail}");
         }
+        Event::HookExecuted {
+            step,
+            event,
+            command,
+            ok,
+            blocked,
+            output,
+            ..
+        } => {
+            let status = if *blocked {
+                "BLOCKED"
+            } else if *ok {
+                "ok"
+            } else {
+                "err"
+            };
+            if output.trim().is_empty() {
+                println!("  [step {step}] # hook {event} ({command}) -> {status}");
+            } else {
+                println!("  [step {step}] # hook {event} ({command}) -> {status}: {output}");
+            }
+        }
         Event::CompactionStarted { manual, .. } => {
             let tag = if *manual { "manual" } else { "auto" };
             println!("  [compaction] starting ({tag})...");
@@ -497,26 +535,658 @@ fn render_tui_event(event: &Event) {
     }
 }
 
-fn parse_web_addr(args: &[String]) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--web" {
-            let addr = iter
-                .next()
-                .filter(|next| !next.starts_with('-'))
-                .cloned()
-                .unwrap_or_else(|| "127.0.0.1:8787".to_string());
-            return Some(addr);
-        }
-        if let Some(addr) = arg.strip_prefix("--web=") {
-            return Some(addr.to_string());
-        }
-    }
-    None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Text,
+    Json,
+    StreamJson,
 }
 
-fn resolve_initial_workspace() -> PathBuf {
+impl OutputFormat {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "plain" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            "stream-json" | "stream_json" | "jsonl" => Some(Self::StreamJson),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CliOptions {
+    web_addr: Option<String>,
+    prompt: Option<String>,
+    output_format: OutputFormat,
+    output_format_explicit: bool,
+    json_flag: bool,
+    permission_mode: Option<PermissionMode>,
+    sandbox_mode: Option<SandboxMode>,
+    network_access: Option<NetworkAccess>,
+    plan_mode: bool,
+    max_steps: Option<usize>,
+    provider: Option<String>,
+    model: Option<String>,
+    workspace: Option<PathBuf>,
+    save_session: bool,
+    show_help: bool,
+    show_version: bool,
+}
+
+impl CliOptions {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut opts = Self {
+            web_addr: None,
+            prompt: None,
+            output_format: OutputFormat::Text,
+            output_format_explicit: false,
+            json_flag: false,
+            permission_mode: None,
+            sandbox_mode: None,
+            network_access: None,
+            plan_mode: false,
+            max_steps: None,
+            provider: None,
+            model: None,
+            workspace: None,
+            save_session: false,
+            show_help: false,
+            show_version: false,
+        };
+
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            let next_val = |flag: &str, idx: &mut usize| -> Result<String, String> {
+                *idx += 1;
+                args.get(*idx)
+                    .cloned()
+                    .ok_or_else(|| format!("missing value for {flag}"))
+            };
+
+            if arg == "-h" || arg == "--help" {
+                opts.show_help = true;
+            } else if arg == "-V" || arg == "--version" {
+                opts.show_version = true;
+            } else if arg == "--web" {
+                let addr = args
+                    .get(i + 1)
+                    .filter(|next| !next.starts_with('-'))
+                    .cloned();
+                if let Some(a) = addr {
+                    i += 1;
+                    opts.web_addr = Some(a);
+                } else {
+                    opts.web_addr = Some("127.0.0.1:8787".to_string());
+                }
+            } else if let Some(addr) = arg.strip_prefix("--web=") {
+                opts.web_addr = Some(addr.to_string());
+            } else if arg == "--json" {
+                opts.json_flag = true;
+                if !opts.output_format_explicit {
+                    opts.output_format = OutputFormat::StreamJson;
+                }
+            } else if arg == "-p" || arg == "--prompt" {
+                opts.prompt = Some(next_val(arg, &mut i)?);
+            } else if let Some(val) = arg.strip_prefix("--prompt=") {
+                opts.prompt = Some(val.to_string());
+            } else if arg == "--output-format" {
+                let raw = next_val(arg, &mut i)?;
+                opts.output_format = OutputFormat::parse(&raw)
+                    .ok_or_else(|| format!("invalid --output-format '{raw}' (expected: text, json, stream-json)"))?;
+                opts.output_format_explicit = true;
+            } else if let Some(raw) = arg.strip_prefix("--output-format=") {
+                opts.output_format = OutputFormat::parse(raw)
+                    .ok_or_else(|| format!("invalid --output-format '{raw}' (expected: text, json, stream-json)"))?;
+                opts.output_format_explicit = true;
+            } else if arg == "--permission-mode" || arg == "--perm" {
+                let raw = next_val(arg, &mut i)?;
+                opts.permission_mode = Some(PermissionMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid {arg} '{raw}' (expected: never, necessary, always)")
+                })?);
+            } else if let Some(raw) = arg
+                .strip_prefix("--permission-mode=")
+                .or_else(|| arg.strip_prefix("--perm="))
+            {
+                opts.permission_mode = Some(PermissionMode::parse(raw).ok_or_else(|| {
+                    format!("invalid permission mode '{raw}' (expected: never, necessary, always)")
+                })?);
+            } else if arg == "--sandbox" {
+                let raw = next_val(arg, &mut i)?;
+                opts.sandbox_mode = Some(SandboxMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid --sandbox '{raw}' (expected: ro, ws, off)")
+                })?);
+            } else if let Some(raw) = arg.strip_prefix("--sandbox=") {
+                opts.sandbox_mode = Some(SandboxMode::parse(raw).ok_or_else(|| {
+                    format!("invalid --sandbox '{raw}' (expected: ro, ws, off)")
+                })?);
+            } else if arg == "--net" || arg == "--network" {
+                let raw = next_val(arg, &mut i)?;
+                opts.network_access = Some(NetworkAccess::parse(&raw).ok_or_else(|| {
+                    format!("invalid {arg} '{raw}' (expected: denied, localhost, allowed)")
+                })?);
+            } else if let Some(raw) = arg
+                .strip_prefix("--net=")
+                .or_else(|| arg.strip_prefix("--network="))
+            {
+                opts.network_access = Some(NetworkAccess::parse(raw).ok_or_else(|| {
+                    format!("invalid network policy '{raw}' (expected: denied, localhost, allowed)")
+                })?);
+            } else if arg == "--plan" {
+                opts.plan_mode = true;
+            } else if arg == "--max-steps" {
+                let raw = next_val(arg, &mut i)?;
+                let parsed = raw
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-steps '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--max-steps must be greater than 0".to_string());
+                }
+                opts.max_steps = Some(parsed);
+            } else if let Some(raw) = arg.strip_prefix("--max-steps=") {
+                let parsed = raw
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-steps '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--max-steps must be greater than 0".to_string());
+                }
+                opts.max_steps = Some(parsed);
+            } else if arg == "--provider" {
+                opts.provider = Some(next_val(arg, &mut i)?);
+            } else if let Some(raw) = arg.strip_prefix("--provider=") {
+                opts.provider = Some(raw.to_string());
+            } else if arg == "-m" || arg == "--model" {
+                opts.model = Some(next_val(arg, &mut i)?);
+            } else if let Some(raw) = arg.strip_prefix("--model=") {
+                opts.model = Some(raw.to_string());
+            } else if arg == "-C" || arg == "--workspace" {
+                opts.workspace = Some(PathBuf::from(next_val(arg, &mut i)?));
+            } else if let Some(raw) = arg.strip_prefix("--workspace=") {
+                opts.workspace = Some(PathBuf::from(raw));
+            } else if arg == "--save-session" {
+                opts.save_session = true;
+            } else if arg == "--ephemeral" || arg == "--no-session" {
+                opts.save_session = false;
+            } else {
+                return Err(format!("unknown argument '{arg}' (run with --help for usage)"));
+            }
+            i += 1;
+        }
+        Ok(opts)
+    }
+}
+
+fn resolve_initial_workspace(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn print_cli_help() {
+    println!(
+        "Athena ({}) — minimalist Rust coding agent
+
+USAGE:
+    athena [OPTIONS]
+
+MODES:
+    (default)                       Start interactive CLI session
+    --web [ADDR]                    Start Web UI server (default: 127.0.0.1:8787)
+    -p, --prompt <PROMPT|->         Run non-interactive headless turn and exit (`-` reads stdin)
+
+OPTIONS:
+    -C, --workspace <DIR>           Target workspace directory (default: current directory)
+    --output-format <FMT>           Headless output format: text | json | stream-json
+    --json                          Emit JSONL events (sets stream-json in headless mode)
+    --provider <NAME>               Model provider (demo, ollama, anthropic, openai, deepseek)
+    -m, --model <MODEL>             Model name or <provider>:<model>
+    --permission-mode, --perm <M>   Approval mode: never | necessary | always
+    --sandbox <MODE>                Sandbox filesystem mode: ro | ws | off
+    --net <POLICY>                  Sandbox network access: denied | localhost | allowed
+    --plan                          Start in kernel-enforced read-only Plan Mode
+    --max-steps <N>                 Maximum ReAct steps per turn
+    --save-session                  Persist headless turn under .athena/sessions (default: ephemeral)
+    --ephemeral                     Do not write headless session files (default for -p)
+    -h, --help                      Show this help message
+    -V, --version                   Show version
+
+HEADLESS EXIT CODES:
+    0   Completed with FinalAnswer
+    1   Runtime, configuration, or model error
+    2   Reached --max-steps limit without FinalAnswer
+    130 Interrupted (SIGINT / SIGTERM)",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[cfg(unix)]
+fn stdin_is_tty() -> bool {
+    unsafe extern "C" {
+        fn isatty(fd: i32) -> i32;
+    }
+    unsafe { isatty(0) != 0 }
+}
+
+#[cfg(not(unix))]
+fn stdin_is_tty() -> bool {
+    true
+}
+
+fn read_bounded_stdin(max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let stdin = io::stdin();
+    let mut handle = stdin.lock().take((max_bytes + 1) as u64);
+    handle
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read stdin: {e}"))?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    let mut text = String::from_utf8_lossy(&buf).to_string();
+    if truncated {
+        text.push_str("\n... [stdin truncated]");
+    }
+    Ok(text)
+}
+
+fn build_headless_prompt(raw_prompt: &str) -> Result<String, String> {
+    const MAX_STDIN_BYTES: usize = 512 * 1024;
+    if raw_prompt.trim() == "-" {
+        let stdin_text = read_bounded_stdin(MAX_STDIN_BYTES)?;
+        if stdin_text.trim().is_empty() {
+            return Err("stdin was empty while using '-p -'".to_string());
+        }
+        return Ok(stdin_text);
+    }
+    if !stdin_is_tty() {
+        let piped = read_bounded_stdin(MAX_STDIN_BYTES)?;
+        if !piped.trim().is_empty() {
+            return Ok(format!(
+                "<stdin>\n{}\n</stdin>\n\n{}",
+                piped.trim_end(),
+                raw_prompt
+            ));
+        }
+    }
+    Ok(raw_prompt.to_string())
+}
+
+struct HeadlessApprovalGate {
+    cancel_flag: Arc<AtomicBool>,
+    denied_tools: Vec<String>,
+}
+
+impl HeadlessApprovalGate {
+    fn new(cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel_flag,
+            denied_tools: Vec::new(),
+        }
+    }
+}
+
+impl ApprovalGate for HeadlessApprovalGate {
+    fn request(
+        &mut self,
+        _step: usize,
+        _approval_id: &str,
+        call: &ToolCall,
+        _reason: &str,
+    ) -> ApprovalDecision {
+        self.denied_tools.push(call.name.clone());
+        ApprovalDecision::Deny
+    }
+
+    fn is_cancelled(&self) -> bool {
+        if CLI_INTERRUPT_SIGNALED.load(Ordering::SeqCst) || SHUTDOWN_SIGNALED.load(Ordering::SeqCst)
+        {
+            self.cancel_flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+}
+
+fn resolve_cli_model_selection(
+    provider_arg: Option<&str>,
+    model_arg: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if let Some(p) = provider_arg {
+        return (Some(p.trim().to_string()), model_arg.map(|m| m.trim().to_string()));
+    }
+    if let Some(m_raw) = model_arg {
+        let trimmed = m_raw.trim();
+        if let Some((left, right)) = trimmed.split_once(':')
+            && matches!(
+                left.to_ascii_lowercase().as_str(),
+                "demo" | "ollama" | "anthropic" | "openai" | "deepseek"
+            )
+            && !right.trim().is_empty()
+        {
+            return (Some(left.to_ascii_lowercase()), Some(right.trim().to_string()));
+        }
+        return (None, Some(trimmed.to_string()));
+    }
+    (None, None)
+}
+
+fn emit_headless_config_error(format: OutputFormat, code: &str, message: &str) -> i32 {
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            json!({
+                "ok": false,
+                "stop_reason": null,
+                "steps": 0,
+                "reply": "",
+                "error": { "code": code, "message": message },
+            })
+        );
+    } else if format == OutputFormat::StreamJson {
+        let ev = Event::Error {
+            op_id: Some("op_1".to_string()),
+            code: athena::ErrorCode::InvalidConfig,
+            message: message.to_string(),
+        };
+        println!("{}", event_to_json(&ev));
+    } else {
+        eprintln!("Error [{code}]: {message}");
+    }
+    1
+}
+
+fn run_headless(opts: &CliOptions, workspace_dir: &Path, registry: Arc<ProviderRegistry>) -> i32 {
+    install_cli_interrupt_handler();
+    CLI_INTERRUPT_SIGNALED.store(false, Ordering::SeqCst);
+
+    let Some(raw_prompt) = opts.prompt.as_deref() else {
+        return emit_headless_config_error(opts.output_format, "empty_input", "missing prompt");
+    };
+    let prompt = match build_headless_prompt(raw_prompt) {
+        Ok(p) => p,
+        Err(err) => {
+            return emit_headless_config_error(opts.output_format, "empty_input", &err);
+        }
+    };
+
+    let ws = match Workspace::open("ws_headless", workspace_dir) {
+        Ok(w) => w,
+        Err(err) => {
+            return emit_headless_config_error(opts.output_format, "invalid_config", &err);
+        }
+    };
+
+    let session_id = if opts.save_session {
+        format!("headless_{}_{}", now_millis(), std::process::id())
+    } else {
+        "headless".to_string()
+    };
+
+    let persisted = if opts.save_session {
+        let store = JsonlSessionStore::for_workspace(&ws.root);
+        let default_cfg = AgentConfig::default();
+        let history = ConversationHistory::with_store(
+            &session_id,
+            default_cfg.system_prompt,
+            Box::new(store),
+        );
+        let now = now_millis();
+        let meta = SessionMeta {
+            id: session_id.clone(),
+            title: "Headless Run".to_string(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            permission_mode: default_cfg.permission_mode,
+            provider: String::new(),
+            model: String::new(),
+            active_skills: Vec::new(),
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            network_access: NetworkAccess::Denied,
+        };
+        Some((history, meta))
+    } else {
+        None
+    };
+
+    let mut agent = build_workspace_agent_with_store(&ws, Arc::clone(&registry), persisted);
+
+    let (cli_provider, cli_model) =
+        resolve_cli_model_selection(opts.provider.as_deref(), opts.model.as_deref());
+    if cli_provider.is_some() || cli_model.is_some() {
+        let target_provider = cli_provider.unwrap_or_else(|| agent.model_label().0);
+        if let Err(err) = agent.switch_model(&target_provider, cli_model.as_deref()) {
+            return emit_headless_config_error(opts.output_format, "invalid_config", &err);
+        }
+    }
+    if let Some(pm) = opts.permission_mode {
+        agent.set_permission_mode(pm);
+    }
+    if opts.plan_mode {
+        agent.set_plan_mode(true);
+    }
+    if opts.sandbox_mode.is_some() || opts.network_access.is_some() {
+        agent.set_sandbox(opts.sandbox_mode, opts.network_access);
+    }
+    if let Some(max_steps) = opts.max_steps
+        && let Err(err) = agent.set_max_steps(max_steps)
+    {
+        return emit_headless_config_error(opts.output_format, "invalid_config", &err);
+    }
+
+    let (provider, model) = agent.model_label();
+    let cancel_flag = agent.cancel_signal();
+    let mut gate = HeadlessApprovalGate::new(cancel_flag);
+
+    let mut streamed_text_in_step = false;
+    let mut text_printed_any = false;
+    let mut tool_calls_log = Vec::new();
+    let mut hooks_log = Vec::new();
+    let mut current_step = 0usize;
+
+    let op_id = "op_1".to_string();
+    let outcome = agent.prompt_with_gate(
+        &prompt,
+        |ev| {
+            match &ev {
+                AgentEvent::StepStart { step } => {
+                    current_step = *step;
+                    streamed_text_in_step = false;
+                }
+                AgentEvent::ModelDelta { kind, delta, .. } => {
+                    if opts.output_format == OutputFormat::Text
+                        && *kind == StreamDeltaKind::Text
+                        && !delta.is_empty()
+                    {
+                        print!("{delta}");
+                        let _ = io::stdout().flush();
+                        streamed_text_in_step = true;
+                        text_printed_any = true;
+                    }
+                }
+                AgentEvent::ModelResponse { tool_call_count, .. } => {
+                    if opts.output_format == OutputFormat::Text && *tool_call_count > 0 {
+                        if streamed_text_in_step {
+                            println!();
+                            let _ = io::stdout().flush();
+                        }
+                        streamed_text_in_step = false;
+                    }
+                }
+                AgentEvent::ApprovalRequired { call, reason, .. } => {
+                    if opts.output_format == OutputFormat::Text {
+                        eprintln!(
+                            "[headless] denied unapproved sensitive tool '{}' ({}); rerun with --permission-mode never if intended",
+                            call.name,
+                            reason.lines().next().unwrap_or("")
+                        );
+                    }
+                }
+                AgentEvent::ToolEnd { step, result } => {
+                    tool_calls_log.push(json!({
+                        "step": step,
+                        "id": result.call_id,
+                        "name": result.name,
+                        "is_error": result.is_error,
+                    }));
+                }
+                AgentEvent::HookExecuted {
+                    step,
+                    event,
+                    command,
+                    ok,
+                    blocked,
+                    output,
+                } => {
+                    hooks_log.push(json!({
+                        "step": step,
+                        "event": event,
+                        "command": command,
+                        "ok": ok,
+                        "blocked": blocked,
+                        "output": output,
+                    }));
+                }
+                _ => {}
+            }
+
+            if opts.output_format == OutputFormat::StreamJson
+                && let Some(wire_ev) = map_agent_event(&op_id, ev)
+            {
+                println!("{}", event_to_json(&wire_ev));
+            }
+        },
+        &mut gate,
+    );
+
+    match outcome {
+        Ok(out) => {
+            let stop_str = match out.stop_reason {
+                StopReason::FinalAnswer => "final_answer",
+                StopReason::MaxStepsReached => "max_steps_reached",
+            };
+            let ok = out.stop_reason == StopReason::FinalAnswer;
+            match opts.output_format {
+                OutputFormat::StreamJson => {
+                    let done_ev = Event::TurnCompleted {
+                        op_id,
+                        reply: out.reply,
+                        steps: out.steps,
+                        stop_reason: out.stop_reason,
+                    };
+                    println!("{}", event_to_json(&done_ev));
+                }
+                OutputFormat::Json => {
+                    let err_val = if ok {
+                        serde_json::Value::Null
+                    } else {
+                        json!({
+                            "code": "max_steps_reached",
+                            "message": format!("reached max steps ({}) without final answer", out.steps),
+                        })
+                    };
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": ok,
+                            "workspace": ws.root.display().to_string(),
+                            "session_id": session_id,
+                            "provider": provider,
+                            "model": model,
+                            "stop_reason": stop_str,
+                            "steps": out.steps,
+                            "reply": out.reply,
+                            "usage": {
+                                "prompt_tokens": out.usage.prompt_tokens,
+                                "cached_tokens": out.usage.cached_tokens,
+                                "completion_tokens": out.usage.completion_tokens,
+                            },
+                            "tool_calls": tool_calls_log,
+                            "hooks": hooks_log,
+                            "denied_tools": gate.denied_tools,
+                            "error": err_val,
+                        })
+                    );
+                }
+                OutputFormat::Text => {
+                    if ok {
+                        if !streamed_text_in_step {
+                            if text_printed_any {
+                                println!();
+                            }
+                            println!("{}", out.reply);
+                        } else {
+                            println!();
+                        }
+                    } else {
+                        if text_printed_any {
+                            println!();
+                        }
+                        eprintln!(
+                            "Error [max_steps_reached]: stopped after {} steps without final answer",
+                            out.steps
+                        );
+                    }
+                }
+            }
+            if ok { 0 } else { 2 }
+        }
+        Err(err) => {
+            let (code, code_enum, exit_code) = match &err {
+                AgentError::EmptyInput => ("empty_input", athena::ErrorCode::EmptyInput, 1),
+                AgentError::InvalidConfig(_) => {
+                    ("invalid_config", athena::ErrorCode::InvalidConfig, 1)
+                }
+                AgentError::ModelFailure(_) => ("model_failure", athena::ErrorCode::ModelFailure, 1),
+                AgentError::Interrupted => ("interrupted", athena::ErrorCode::Interrupted, 130),
+            };
+            let usage = agent.session_usage();
+            match opts.output_format {
+                OutputFormat::StreamJson => {
+                    let err_ev = Event::Error {
+                        op_id: Some(op_id),
+                        code: code_enum,
+                        message: err.to_string(),
+                    };
+                    println!("{}", event_to_json(&err_ev));
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "workspace": ws.root.display().to_string(),
+                            "session_id": session_id,
+                            "provider": provider,
+                            "model": model,
+                            "stop_reason": null,
+                            "steps": current_step,
+                            "reply": "",
+                            "usage": {
+                                "prompt_tokens": usage.prompt_tokens,
+                                "cached_tokens": usage.cached_tokens,
+                                "completion_tokens": usage.completion_tokens,
+                            },
+                            "tool_calls": tool_calls_log,
+                            "hooks": hooks_log,
+                            "denied_tools": gate.denied_tools,
+                            "error": { "code": code, "message": err.to_string() },
+                        })
+                    );
+                }
+                OutputFormat::Text => {
+                    if text_printed_any {
+                        println!();
+                    }
+                    eprintln!("Error [{code}]: {err}");
+                }
+            }
+            exit_code
+        }
+    }
 }
 
 fn prompt_cli_approval(
@@ -564,16 +1234,38 @@ fn print_providers(registry: &ProviderRegistry, current: Option<(String, String)
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let workspace_dir = resolve_initial_workspace();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = match CliOptions::parse(&raw_args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("Argument error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if opts.show_help {
+        print_cli_help();
+        return;
+    }
+    if opts.show_version {
+        println!("athena {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    let workspace_dir = resolve_initial_workspace(opts.workspace.as_deref());
     let registry = Arc::new(ProviderRegistry::from_env());
 
-    if let Some(addr) = parse_web_addr(&args) {
+    if opts.prompt.is_some() {
+        let code = run_headless(&opts, &workspace_dir, registry);
+        std::process::exit(code);
+    }
+
+    if let Some(addr) = &opts.web_addr {
         install_shutdown_signal_handlers();
         match WebServer::bind_workspace(
             &workspace_dir,
             runtime_factory(Arc::clone(&registry)),
-            &addr,
+            addr,
         ) {
             Ok(server) => {
                 let (p, m) = registry.default_selection();
@@ -616,7 +1308,7 @@ fn main() {
         return;
     }
 
-    let json_mode = args.iter().any(|arg| arg == "--json");
+    let json_mode = opts.json_flag || opts.output_format != OutputFormat::Text;
     install_cli_interrupt_handler();
 
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -718,8 +1410,29 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /plan [on|off], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /agents, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /plan [on|off], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /agents, /hooks, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
             );
+            continue;
+        }
+
+        if input == "/hooks" {
+            let cfg = HooksConfig::for_workspace(&workspace_dir);
+            if cfg.is_empty() {
+                println!(
+                    "No lifecycle hooks configured. Add hooks to <workspace>/.athena/hooks.json or ~/.athena/hooks.json."
+                );
+            } else {
+                for (ev, rule) in cfg.all_rules() {
+                    let matcher = rule.matcher.as_deref().unwrap_or("*");
+                    println!(
+                        "  - {} [matcher={}, timeout={}ms]: {}",
+                        ev.as_str(),
+                        matcher,
+                        rule.timeout_ms,
+                        rule.command
+                    );
+                }
+            }
             continue;
         }
 
