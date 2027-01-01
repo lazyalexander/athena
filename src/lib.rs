@@ -95,8 +95,8 @@ pub use providers::{
 pub use sandbox::{
     CommandOutputGuard, CommandOutputHub, CommandResult, CommandSpec, NetworkAccess,
     SandboxBackend, SandboxMode, SandboxPolicy, SandboxRunner, SharedSandboxPolicy,
-    SystemSandboxRunner, build_bwrap_args, build_seatbelt_profile, register_sandbox_tools,
-    register_sandbox_tools_with_stream, resolve_bwrap_binary,
+    SystemSandboxRunner, build_seatbelt_profile, register_sandbox_tools,
+    register_sandbox_tools_with_stream,
 };
 pub use session::{
     AgentFactory, SessionError, SessionInfo, SessionManager, StateSnapshot, WorkspaceSnapshot,

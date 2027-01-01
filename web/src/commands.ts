@@ -54,7 +54,7 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
   {
     name: "sandbox",
     usage: "/sandbox [ro|ws|off] [net:<denied|localhost|allowed>]",
-    description: "Show or set OS sandbox (macOS Seatbelt / Linux bwrap) & network policy (alias: /sb)",
+    description: "Show or set macOS Seatbelt sandbox & network policy (alias: /sb)",
     takesArgs: true,
     needsLock: true,
   },

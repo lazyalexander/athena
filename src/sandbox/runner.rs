@@ -8,10 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::policy::{SandboxMode, SandboxPolicy};
-
-#[cfg(target_os = "macos")]
 use super::macos_seatbelt::build_seatbelt_profile;
+use super::policy::{SandboxMode, SandboxPolicy};
 
 static SANDBOX_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -148,9 +146,7 @@ impl SandboxRunner {
 /// Concrete OS-backed sandbox runner:
 /// - macOS (`target_os = "macos"`): wraps processes with `/usr/bin/sandbox-exec -f <profile.sb>`
 ///   when `policy.mode != SandboxMode::FullAccess`.
-/// - Linux (`target_os = "linux"`): wraps processes with `bwrap` (bubblewrap) when
-///   `policy.mode != SandboxMode::FullAccess`.
-/// - Other OSes or `FullAccess`: runs directly (`FullAccess`) or errors asking for `/sandbox off`.
+/// - Other OSes or `FullAccess`: runs directly in an isolated process group with sanitized env.
 #[derive(Debug, Clone, Default)]
 pub struct SystemSandboxRunner;
 
@@ -254,11 +250,8 @@ impl SystemSandboxRunner {
         let stderr = join_reader_bounded(stderr_handle, pgid);
 
         let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
-        let sandbox_blocked = policy.mode != SandboxMode::FullAccess
-            && !cancelled
-            && !timed_out
-            && exit_code != 0
-            && is_sandbox_denial(&stderr);
+        let sandbox_blocked =
+            !cancelled && !timed_out && exit_code != 0 && is_sandbox_denial(&stderr);
 
         Ok(CommandResult {
             exit_code,
@@ -322,34 +315,11 @@ pub(crate) fn build_command(
         Ok((cmd, label))
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        let _ = profile_path;
-        let bwrap = super::linux_bwrap::resolve_bwrap_binary().ok_or_else(|| {
-            "Linux OS sandbox requires 'bwrap' (bubblewrap); install bubblewrap (e.g. `sudo apt install bubblewrap`) or switch to /sandbox off (full_access)".to_string()
-        })?;
-        let args = super::linux_bwrap::build_bwrap_args(
-            policy,
-            Some(tmp_dir),
-            &spec.program,
-            &spec.args,
-            &spec.cwd,
-        );
-        let mut cmd = Command::new(bwrap);
-        cmd.args(args);
-        let label = format!(
-            "linux-bwrap:{}/net={}",
-            policy.mode.short_label(),
-            policy.network.as_str()
-        );
-        Ok((cmd, label))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = (profile_path, tmp_dir);
         Err(format!(
-            "OS sandbox ({}) is only supported on macOS (seatbelt) and Linux (bwrap); switch to /sandbox off (full_access) to run unsandboxed",
+            "OS sandbox ({}) is only supported on macOS; switch to /sandbox off (full_access) to run unsandboxed",
             policy.mode.as_str()
         ))
     }
@@ -447,7 +417,12 @@ fn join_reader_bounded(handle: Option<thread::JoinHandle<String>>, pgid: u32) ->
 
 fn kill_pgid_force(pid: u32) {
     #[cfg(unix)]
-    send_pgid_signal(pid, 9);
+    {
+        let pgid_arg = format!("-{pid}");
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &pgid_arg])
+            .status();
+    }
     #[cfg(not(unix))]
     {
         let _ = pid;
@@ -458,26 +433,17 @@ pub(crate) fn kill_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id();
-        send_pgid_signal(pid, 15);
+        let pgid_arg = format!("-{pid}");
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pgid_arg])
+            .status();
         thread::sleep(Duration::from_millis(20));
         // Always SIGKILL the entire process group so grandchildren ignoring SIGTERM cannot survive.
-        send_pgid_signal(pid, 9);
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &pgid_arg])
+            .status();
     }
     let _ = child.kill();
-}
-
-#[cfg(unix)]
-fn send_pgid_signal(pid: u32, sig: i32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    if let Ok(pgid) = i32::try_from(pid)
-        && pgid > 0
-    {
-        unsafe {
-            let _ = kill(-pgid, sig);
-        }
-    }
 }
 
 fn is_sandbox_denial(stderr: &str) -> bool {
@@ -485,8 +451,4 @@ fn is_sandbox_denial(stderr: &str) -> bool {
     lower.contains("operation not permitted")
         || lower.contains("sandbox-exec")
         || lower.contains("sandbox_apply")
-        || lower.contains("read-only file system")
-        || lower.contains("device or resource busy")
-        || lower.contains("permission denied")
-        || lower.contains("bwrap:")
 }

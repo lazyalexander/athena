@@ -112,22 +112,11 @@ impl SandboxPolicy {
     pub fn for_workspace(workspace_root: impl AsRef<Path>) -> Self {
         let raw = workspace_root.as_ref();
         let resolved_ws = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-        let mut extra_readable_roots = Vec::new();
-        #[cfg(target_os = "macos")]
-        {
-            extra_readable_roots.push(PathBuf::from("/opt/homebrew"));
-            extra_readable_roots.push(PathBuf::from("/usr/local"));
-            extra_readable_roots.push(PathBuf::from("/Applications"));
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            for sys_root in ["/usr/local", "/opt"] {
-                let p = PathBuf::from(sys_root);
-                if p.exists() {
-                    extra_readable_roots.push(p);
-                }
-            }
-        }
+        let mut extra_readable_roots = vec![
+            PathBuf::from("/opt/homebrew"),
+            PathBuf::from("/usr/local"),
+            PathBuf::from("/Applications"),
+        ];
         let mut denied_read_paths = Vec::new();
 
         if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
@@ -140,7 +129,6 @@ impl SandboxPolicy {
                 ".bun",
                 ".nvm",
                 ".pyenv",
-                ".local",
             ] {
                 let candidate = resolved_home.join(rel);
                 if candidate.exists() {
@@ -155,27 +143,11 @@ impl SandboxPolicy {
                 ".kube",
                 ".cargo/credentials",
                 ".cargo/credentials.toml",
-            ] {
-                let candidate = resolved_home.join(secret_rel);
-                denied_read_paths.push(fs::canonicalize(&candidate).unwrap_or(candidate));
-            }
-            #[cfg(target_os = "macos")]
-            for mac_secret in [
                 "Library/Keychains",
                 "Library/Application Support/Google/Chrome",
                 "Library/Application Support/BraveSoftware",
             ] {
-                let candidate = resolved_home.join(mac_secret);
-                denied_read_paths.push(fs::canonicalize(&candidate).unwrap_or(candidate));
-            }
-            #[cfg(target_os = "linux")]
-            for linux_secret in [
-                ".local/share/keyrings",
-                ".config/google-chrome",
-                ".config/chromium",
-                ".config/BraveSoftware",
-            ] {
-                let candidate = resolved_home.join(linux_secret);
+                let candidate = resolved_home.join(secret_rel);
                 denied_read_paths.push(fs::canonicalize(&candidate).unwrap_or(candidate));
             }
         }
@@ -253,18 +225,4 @@ fn path_starts_with_ignore_ascii_case(path: &Path, prefix: &Path) -> bool {
         }
     }
     true
-}
-
-/// Resolves symlinks on `path`, falling back to canonicalizing its parent directory when the leaf
-/// does not exist yet (e.g. `/tmp/missing` -> `/private/tmp/missing` on macOS).
-pub(crate) fn canonical_or_raw(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| {
-        if let (Some(parent), Some(file)) = (path.parent(), path.file_name())
-            && parent.exists()
-            && let Ok(real_parent) = fs::canonicalize(parent)
-        {
-            return real_parent.join(file);
-        }
-        path.to_path_buf()
-    })
 }
