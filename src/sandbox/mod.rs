@@ -1,7 +1,9 @@
+pub mod linux_bwrap;
 pub mod macos_seatbelt;
 pub mod policy;
 pub mod runner;
 
+pub use linux_bwrap::{build_bwrap_args, resolve_bwrap_binary};
 pub use macos_seatbelt::build_seatbelt_profile;
 pub use policy::{NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy};
 pub use runner::{
@@ -18,7 +20,7 @@ use crate::tool::{FnTool, ToolRegistry};
 
 /// Registers the sandboxed `run_command` tool bound to `policy` and session `cancel_flag`.
 /// Commands inherit no host secrets, execute inside an isolated process group with timeout
-/// enforcement, and on macOS run inside `/usr/bin/sandbox-exec` according to `SandboxPolicy`.
+/// enforcement, and run inside the OS sandbox (macOS Seatbelt / Linux `bwrap`) according to `SandboxPolicy`.
 pub fn register_sandbox_tools(
     tools: &mut ToolRegistry,
     policy: SharedSandboxPolicy,
@@ -39,7 +41,7 @@ pub fn register_sandbox_tools_with_stream(
     tools.register(
         FnTool::sensitive(
             "run_command",
-            "Executes a command inside the workspace sandbox (macOS Seatbelt) with sanitized environment, live output streaming, and timeout. Pass bypass_sandbox=true with escalation_reason only when host filesystem/network access is genuinely required (triggers single-command user approval).",
+            "Executes a command inside the workspace OS sandbox (macOS Seatbelt / Linux bubblewrap) with sanitized environment, live output streaming, and timeout. Pass bypass_sandbox=true with escalation_reason only when host filesystem/network access is genuinely required (triggers single-command user approval).",
             move |args| {
                 let (command, timeout_ms, bypass_sandbox, _escalation_reason) =
                     extract_command_args(args)?;

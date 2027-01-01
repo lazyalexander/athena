@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::policy::{NetworkAccess, SandboxMode, SandboxPolicy};
+use super::policy::{NetworkAccess, SandboxMode, SandboxPolicy, canonical_or_raw};
 
 /// Compiles a `SandboxPolicy` (plus optional ephemeral `run_tmp_dir`) into a macOS Seatbelt SBPL
 /// profile string suitable for `/usr/bin/sandbox-exec -f <profile.sb>`.
@@ -163,19 +162,6 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy, run_tmp_dir: Option<&Path>
     }
 
     sb
-}
-
-fn canonical_or_raw(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| {
-        // Resolve existing parent symlinks (e.g., `/tmp/foo` -> `/private/tmp/foo`) if leaf doesn't exist yet.
-        if let (Some(parent), Some(file)) = (path.parent(), path.file_name())
-            && parent.exists()
-            && let Ok(real_parent) = fs::canonicalize(parent)
-        {
-            return real_parent.join(file);
-        }
-        path.to_path_buf()
-    })
 }
 
 fn push_subpath(out: &mut String, path: &Path) {

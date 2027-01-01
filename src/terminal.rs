@@ -821,7 +821,7 @@ fn spawn_pty_unix(
     output: Arc<Mutex<OutputRing>>,
     closed: Arc<AtomicBool>,
 ) -> Result<(Child, File), String> {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, c_ulong};
     use std::os::unix::io::{FromRawFd, RawFd};
     use std::os::unix::process::CommandExt;
 
@@ -830,18 +830,18 @@ fn spawn_pty_unix(
     #[cfg(target_os = "macos")]
     const O_NOCTTY: i32 = 0x20000;
     #[cfg(target_os = "macos")]
-    const TIOCSCTTY: u64 = 0x2000_7461;
+    const TIOCSCTTY: c_ulong = 0x2000_7461;
     #[cfg(target_os = "macos")]
-    const TIOCSWINSZ: u64 = 0x8008_7467;
+    const TIOCSWINSZ: c_ulong = 0x8008_7467;
 
     #[cfg(not(target_os = "macos"))]
     const O_RDWR: i32 = 2;
     #[cfg(not(target_os = "macos"))]
     const O_NOCTTY: i32 = 0x100;
     #[cfg(not(target_os = "macos"))]
-    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCSCTTY: c_ulong = 0x540E;
     #[cfg(not(target_os = "macos"))]
-    const TIOCSWINSZ: u64 = 0x5414;
+    const TIOCSWINSZ: c_ulong = 0x5414;
 
     #[repr(C)]
     struct Winsize {
@@ -860,7 +860,7 @@ fn spawn_pty_unix(
         fn close(fd: i32) -> i32;
         fn dup2(oldfd: i32, newfd: i32) -> i32;
         fn setsid() -> i32;
-        fn ioctl(fd: i32, request: u64, ...) -> i32;
+        fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
     }
 
     let (master_fd, slave_fd): (RawFd, RawFd) = unsafe {
