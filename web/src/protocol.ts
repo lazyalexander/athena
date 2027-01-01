@@ -109,6 +109,15 @@ export interface StateSnapshot {
   sessions: SessionInfo[];
 }
 
+export type PlanItemStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+export interface PlanItem {
+  id: string;
+  content: string;
+  status: PlanItemStatus;
+  note?: string;
+}
+
 export type HistoryEntry =
   | {
       seq: number;
@@ -177,6 +186,16 @@ export type HistoryEntry =
       compacted_by_provider: string;
       compacted_by_model: string;
       used_fallback: boolean;
+    }
+  | {
+      seq: number;
+      timestamp_ms: number;
+      provider: string;
+      model: string;
+      kind: "plan_update";
+      explanation?: string | null;
+      items: PlanItem[];
+      from_tool?: boolean;
     }
   | {
       seq: number;
@@ -302,6 +321,14 @@ export type ProtocolEvent =
       removed_files: string[];
     }
   | {
+      type: "plan_updated";
+      op_id: string;
+      step: number | null;
+      explanation: string | null;
+      items: PlanItem[];
+      from_tool: boolean;
+    }
+  | {
       type: "error";
       op_id: string | null;
       code: string;
@@ -339,6 +366,7 @@ const EVENT_TYPES: ReadonlyArray<ProtocolEvent["type"]> = [
   "skill_deactivated",
   "session_reset",
   "undo_completed",
+  "plan_updated",
   "error",
   "shutdown_ack",
 ];
@@ -615,6 +643,44 @@ export async function setPermissionMode(
   if (!res.ok) {
     await parseErrorOrThrow(res);
   }
+}
+
+export async function runTodoCommand(
+  sessionId: string,
+  clientId: string,
+  command: string
+): Promise<OpResponse> {
+  const res = await fetch("/todos", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, client_id: clientId, command }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as OpResponse;
+}
+
+export async function setPlanItems(
+  sessionId: string,
+  clientId: string,
+  items: PlanItem[],
+  explanation?: string | null
+): Promise<OpResponse> {
+  const res = await fetch("/todos", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: sessionId,
+      client_id: clientId,
+      explanation: explanation ?? "",
+      items,
+    }),
+  });
+  if (!res.ok) {
+    await parseErrorOrThrow(res);
+  }
+  return (await res.json()) as OpResponse;
 }
 
 export async function setSandboxPolicy(

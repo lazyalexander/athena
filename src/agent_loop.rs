@@ -8,6 +8,7 @@ use crate::compaction::{
 use crate::hooks::{HookRunOutcome, SharedHookRunner, format_post_hook_feedback};
 use crate::model::Model;
 use crate::permissions::SharedPermissionPolicy;
+use crate::plan::{PlanItem, SharedPlanState};
 use crate::sandbox::CommandOutputHub;
 use crate::subagent::SubagentProgressHub;
 use crate::tool::ToolRegistry;
@@ -217,6 +218,16 @@ where
     )
 }
 
+/// WAL append item emitted synchronously during `run_turn_full_with_plan`.
+#[derive(Debug, Clone)]
+pub enum TurnWalItem<'a> {
+    Message(&'a Message),
+    PlanUpdate {
+        explanation: Option<String>,
+        items: Vec<PlanItem>,
+    },
+}
+
 /// Complete turn entry point also enabling workspace/global lifecycle hooks (`PreToolUse`,
 /// `PostEdit`, `PostToolUse`, `TurnEnd`).
 #[allow(clippy::too_many_arguments)]
@@ -226,7 +237,7 @@ pub fn run_turn_full<M, F, G, H>(
     config: &AgentConfig,
     history: &mut Vec<Message>,
     input: &str,
-    mut on_event: F,
+    on_event: F,
     gate: &mut G,
     mut on_message: H,
     policy: Option<&SharedPermissionPolicy>,
@@ -240,6 +251,52 @@ where
     F: FnMut(AgentEvent),
     G: ApprovalGate + ?Sized,
     H: FnMut(&Message),
+{
+    run_turn_full_with_plan(
+        model,
+        tools,
+        config,
+        history,
+        input,
+        on_event,
+        gate,
+        |wal| {
+            if let TurnWalItem::Message(msg) = wal {
+                on_message(msg);
+            }
+        },
+        policy,
+        preview_fn,
+        progress_hub,
+        command_output,
+        hooks,
+        None,
+    )
+}
+
+/// Complete turn entry point with session-scoped `SharedPlanState` sync and WAL callbacks.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_full_with_plan<M, F, G, H>(
+    model: &mut M,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
+    history: &mut Vec<Message>,
+    input: &str,
+    mut on_event: F,
+    gate: &mut G,
+    mut on_wal: H,
+    policy: Option<&SharedPermissionPolicy>,
+    preview_fn: Option<DiffPreviewFn<'_>>,
+    progress_hub: Option<&SubagentProgressHub>,
+    command_output: Option<&CommandOutputHub>,
+    hooks: Option<&SharedHookRunner>,
+    plan_state: Option<&SharedPlanState>,
+) -> Result<TurnOutcome, AgentError>
+where
+    M: Model + ?Sized,
+    F: FnMut(AgentEvent),
+    G: ApprovalGate + ?Sized,
+    H: FnMut(TurnWalItem<'_>),
 {
     if config.max_steps == 0 {
         return Err(AgentError::InvalidConfig(
@@ -257,6 +314,9 @@ where
 
     let tool_specs = tools.specs();
     let mut turn_usage = TokenUsage::default();
+    let mut last_plan_rev = plan_state
+        .and_then(|p| p.lock().ok().map(|g| g.revision))
+        .unwrap_or(0);
 
     for step in 1..=config.max_steps {
         if gate.is_cancelled() {
@@ -336,9 +396,9 @@ where
         // Write-ahead flush: persist User (once) + Assistant BEFORE executing any tools so an
         // abrupt crash inside a tool leaves a traceable unanswered tool_call on disk.
         if let Some(u) = pending_user.take() {
-            on_message(&u);
+            on_wal(TurnWalItem::Message(&u));
         }
-        on_message(&assistant_msg);
+        on_wal(TurnWalItem::Message(&assistant_msg));
 
         if output.tool_calls.is_empty() {
             if let Some(h) = hooks {
@@ -402,7 +462,7 @@ where
                 });
                 let tool_msg = Message::tool_result(&result);
                 history.push(tool_msg.clone());
-                on_message(&tool_msg);
+                on_wal(TurnWalItem::Message(&tool_msg));
                 idx += 1;
                 continue;
             }
@@ -429,7 +489,7 @@ where
                     });
                     let tool_msg = Message::tool_result(&result);
                     history.push(tool_msg.clone());
-                    on_message(&tool_msg);
+                    on_wal(TurnWalItem::Message(&tool_msg));
                     idx += 1;
                     continue;
                 }
@@ -475,8 +535,15 @@ where
                             });
                             let tool_msg = Message::tool_result(&result);
                             history.push(tool_msg.clone());
-                            on_message(&tool_msg);
+                            on_wal(TurnWalItem::Message(&tool_msg));
                         }
+                        emit_plan_change_if_updated(
+                            step,
+                            plan_state,
+                            &mut last_plan_rev,
+                            &mut on_event,
+                            &mut on_wal,
+                        );
                     }
                     idx = end;
                     continue;
@@ -533,7 +600,7 @@ where
                     });
                     let tool_msg = Message::tool_result(&result);
                     history.push(tool_msg.clone());
-                    on_message(&tool_msg);
+                    on_wal(TurnWalItem::Message(&tool_msg));
                     idx += 1;
                     continue;
                 }
@@ -562,7 +629,14 @@ where
 
             let tool_msg = Message::tool_result(&result);
             history.push(tool_msg.clone());
-            on_message(&tool_msg);
+            on_wal(TurnWalItem::Message(&tool_msg));
+            emit_plan_change_if_updated(
+                step,
+                plan_state,
+                &mut last_plan_rev,
+                &mut on_event,
+                &mut on_wal,
+            );
             idx += 1;
         }
     }
@@ -583,6 +657,40 @@ where
         stop_reason: StopReason::MaxStepsReached,
         usage: turn_usage,
     })
+}
+
+fn emit_plan_change_if_updated<F, H>(
+    step: usize,
+    plan_state: Option<&SharedPlanState>,
+    last_plan_rev: &mut u64,
+    on_event: &mut F,
+    on_wal: &mut H,
+) where
+    F: FnMut(AgentEvent),
+    H: FnMut(TurnWalItem<'_>),
+{
+    let Some(ps) = plan_state else {
+        return;
+    };
+    let snapshot = {
+        let Ok(guard) = ps.lock() else {
+            return;
+        };
+        if guard.revision == *last_plan_rev {
+            return;
+        }
+        *last_plan_rev = guard.revision;
+        (guard.explanation.clone(), guard.items.clone())
+    };
+    on_event(AgentEvent::PlanUpdated {
+        step,
+        explanation: snapshot.0.clone(),
+        items: snapshot.1.clone(),
+    });
+    on_wal(TurnWalItem::PlanUpdate {
+        explanation: snapshot.0,
+        items: snapshot.1,
+    });
 }
 
 fn emit_hook_outcomes<F>(step: usize, outcomes: &[HookRunOutcome], on_event: &mut F)

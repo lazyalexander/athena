@@ -7,6 +7,7 @@ use crate::agent::Agent;
 use crate::agent_loop::ApprovalGate;
 use crate::history::HistoryEntry;
 use crate::model::Model;
+use crate::plan::PlanItem;
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::SkillSpec;
 use crate::types::{
@@ -83,6 +84,18 @@ pub enum Op {
     Undo {
         id: String,
     },
+    GetPlan {
+        id: String,
+    },
+    SetPlan {
+        id: String,
+        explanation: Option<String>,
+        items: Vec<PlanItem>,
+    },
+    TodoCommand {
+        id: String,
+        command: String,
+    },
     Shutdown {
         id: String,
     },
@@ -104,6 +117,9 @@ impl Op {
             | Self::DropSkill { id, .. }
             | Self::Compact { id, .. }
             | Self::Undo { id }
+            | Self::GetPlan { id }
+            | Self::SetPlan { id, .. }
+            | Self::TodoCommand { id, .. }
             | Self::Shutdown { id } => id,
         }
     }
@@ -276,6 +292,13 @@ pub enum Event {
         checkpoint_id: usize,
         restored_files: Vec<String>,
         removed_files: Vec<String>,
+    },
+    PlanUpdated {
+        op_id: String,
+        step: Option<usize>,
+        explanation: Option<String>,
+        items: Vec<PlanItem>,
+        from_tool: bool,
     },
     Error {
         op_id: Option<String>,
@@ -611,6 +634,49 @@ impl<M: Model> AgentSession<M> {
                 }
                 SessionStatus::Active
             }
+            Op::GetPlan { id } => {
+                let snap = self.agent.plan_snapshot();
+                sink.emit(Event::PlanUpdated {
+                    op_id: id,
+                    step: None,
+                    explanation: snap.explanation,
+                    items: snap.items,
+                    from_tool: false,
+                });
+                SessionStatus::Active
+            }
+            Op::SetPlan {
+                id,
+                explanation,
+                items,
+            } => {
+                let snap = self.agent.set_plan(explanation, items);
+                sink.emit(Event::PlanUpdated {
+                    op_id: id,
+                    step: None,
+                    explanation: snap.explanation,
+                    items: snap.items,
+                    from_tool: false,
+                });
+                SessionStatus::Active
+            }
+            Op::TodoCommand { id, command } => {
+                match self.agent.apply_todo_command(&command) {
+                    Ok((_, _, snap)) => sink.emit(Event::PlanUpdated {
+                        op_id: id,
+                        step: None,
+                        explanation: snap.explanation,
+                        items: snap.items,
+                        from_tool: false,
+                    }),
+                    Err(message) => sink.emit(Event::Error {
+                        op_id: Some(id),
+                        code: ErrorCode::InvalidConfig,
+                        message,
+                    }),
+                }
+                SessionStatus::Active
+            }
             Op::Shutdown { id } => {
                 deny_all_pending(&self.pending_approvals);
                 sink.emit(Event::ShutdownAck { op_id: id });
@@ -747,6 +813,17 @@ pub fn map_agent_event(op_id: &str, event: AgentEvent) -> Option<Event> {
             tokens_after,
             used_fallback,
             skipped_reason,
+        }),
+        AgentEvent::PlanUpdated {
+            step,
+            explanation,
+            items,
+        } => Some(Event::PlanUpdated {
+            op_id,
+            step: Some(step),
+            explanation,
+            items,
+            from_tool: true,
         }),
         AgentEvent::TurnEnd { .. } => None,
     }

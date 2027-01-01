@@ -2002,3 +2002,222 @@ button {
   background: var(--p-lilac);
   color: var(--p-4);
 }
+
+/* Task Plan / Todo Frosted Glass Dock */
+.todo-pill.is-active {
+  background: var(--p-lilac);
+  color: var(--p-4);
+}
+
+.todo-dock {
+  width: 100%;
+  max-width: 980px;
+  margin-inline: auto;
+  padding: 12px 16px;
+  background: var(--surface);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: none;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  animation: fadeSlideIn 200ms var(--ease);
+}
+
+.todo-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.todo-dock-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.todo-dock-title-wrap strong {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--p-5);
+  flex-shrink: 0;
+}
+
+.todo-progress-badge {
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--p-mist);
+  color: var(--p-4);
+  flex-shrink: 0;
+}
+
+.todo-explanation {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.todo-dock-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.todo-progress-track {
+  height: 4px;
+  width: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  overflow: hidden;
+}
+
+.todo-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, var(--p-3), var(--ok));
+  transition: width 240ms var(--ease);
+}
+
+.todo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 184px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.todo-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-well);
+  transition: background var(--dur) var(--ease);
+}
+
+.todo-item:hover {
+  background: var(--surface-hover);
+}
+
+.todo-status-btn {
+  border: none;
+  border-radius: var(--radius-xs);
+  padding: 2px 7px;
+  font-family: var(--mono-font);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 140ms var(--ease), background var(--dur) var(--ease);
+}
+
+.todo-status-btn:active {
+  transform: scale(0.94);
+}
+
+.todo-status-pending {
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.todo-status-in_progress {
+  background: var(--p-lilac);
+  color: var(--p-4);
+}
+
+.todo-status-completed {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.todo-status-cancelled {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.todo-item-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.todo-item.is-completed .todo-item-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.todo-item.is-cancelled .todo-item-text {
+  color: var(--muted);
+  text-decoration: line-through;
+  opacity: 0.75;
+}
+
+.todo-item-note {
+  font-family: var(--mono-font);
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-left: 6px;
+}
+
+.todo-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity var(--dur) var(--ease), color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.todo-item:hover .todo-del-btn {
+  opacity: 1;
+}
+
+.todo-del-btn:hover {
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.todo-add-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.todo-add-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--surface-well);
+  color: var(--text);
+  font-family: var(--ui-font);
+  font-size: 12px;
+  outline: none;
+}
+
+.todo-add-form input:focus {
+  background: var(--surface-solid);
+  box-shadow: var(--focus-ring);
+}

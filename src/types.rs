@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::plan::PlanItem;
+
 /// Role of a message inside the conversation history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -395,6 +397,11 @@ pub enum AgentEvent {
         used_fallback: bool,
         skipped_reason: Option<String>,
     },
+    PlanUpdated {
+        step: usize,
+        explanation: Option<String>,
+        items: Vec<PlanItem>,
+    },
     TurnEnd {
         steps: usize,
         stop_reason: StopReason,
@@ -425,6 +432,7 @@ Tool Strategy:
 - Use `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_diagnostics` for semantic navigation, symbol lookup, and live compiler diagnostics instead of guessing or relying solely on regex search.
 - Use `start_terminal`, `read_terminal`, `write_terminal`, `stop_terminal`, and `list_terminals` for long-running background processes (dev servers, watchers) or interactive PTY prompts; use `run_command` for finite one-shot commands.
 - Use `spawn_subagent` to prevent main-context rot: pass `profile: \"explore\"` for broad multi-file search or call-path tracing, `profile: \"review\"` for independent code review after edits, and `resume_id` for follow-ups on an earlier subagent. Read 1-2 known files or files you are about to edit directly instead.
+- For multi-step tasks (3+ steps) or complex planning/debugging, use `update_plan` to maintain a concise checklist (`pending`, `in_progress`, `completed`, `cancelled`) and keep step statuses updated as work progresses.
 - When `<skills>` or `<memory_index>` are present, load details on demand via `read_skill` or `memory_read` rather than guessing.
 
 Safety & Boundaries:

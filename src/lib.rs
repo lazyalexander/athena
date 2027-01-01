@@ -3,6 +3,7 @@ pub mod agent_loop;
 pub mod checkpoint;
 pub mod compaction;
 pub mod context;
+pub mod eval;
 pub mod fs_atomic;
 pub mod history;
 pub mod hooks;
@@ -11,6 +12,7 @@ pub mod mcp;
 pub mod memory;
 pub mod model;
 pub mod permissions;
+pub mod plan;
 pub mod project_doc;
 pub mod protocol;
 pub mod providers;
@@ -28,8 +30,8 @@ pub mod workspace;
 
 pub use agent::Agent;
 pub use agent_loop::{
-    AllowAllGate, ApprovalGate, run_turn, run_turn_full, run_turn_with_gate, run_turn_with_hooks,
-    run_turn_with_policy, run_turn_with_runtime,
+    AllowAllGate, ApprovalGate, TurnWalItem, run_turn, run_turn_full, run_turn_full_with_plan,
+    run_turn_with_gate, run_turn_with_hooks, run_turn_with_policy, run_turn_with_runtime,
 };
 pub use checkpoint::{
     CheckpointSummary, SharedCheckpoints, TurnCheckpointManager, UndoSummary,
@@ -41,6 +43,13 @@ pub use compaction::{
     is_context_overflow_error, partition_turns, prune_tool_outputs, run_compaction,
 };
 pub use context::{EnvironmentContext, render_environment_update};
+pub use eval::{
+    CaseDiffStatus, EvalAgentFactory, EvalBudgets, EvalCase, EvalCaseComparison, EvalCaseSummary,
+    EvalComparison, EvalGatePolicy, EvalGrader, EvalGraderResult, EvalInput, EvalRunConfig,
+    EvalRunSummary, EvalSetup, EvalSuite, EvalToolRecord, EvalTrialResult, ExpectedStopReason,
+    compare_eval_runs, filter_eval_cases, load_eval_suite, load_eval_summary, run_eval_suite,
+    sanitize_eval_id,
+};
 pub use fs_atomic::{
     FileFingerprint, atomic_write_file, atomic_write_file_checked, cleanup_stale_tmp_files,
 };
@@ -66,6 +75,10 @@ pub use permissions::{
     PermissionPolicy, SharedPermissionPolicy, detect_dangerous_command, extract_command_prefix,
     has_shell_chaining_or_redirect, is_sandbox_escalation,
 };
+pub use plan::{
+    PlanItem, PlanItemStatus, PlanState, SharedPlanState, apply_todo_command,
+    parse_plan_items_value, parse_update_plan_args, register_plan_tool,
+};
 pub use project_doc::{
     DEFAULT_PROJECT_DOC_MAX_BYTES, ProjectDocBundle, ProjectDocConfig, ProjectDocEntry,
     ProjectDocScope,
@@ -77,7 +90,7 @@ pub use protocol::{
 pub use providers::{
     AnthropicModel, CustomProviderEntry, CustomProvidersConfig, DemoModel, OllamaModel,
     OpenAICompatModel, ProviderDescriptor, ProviderRegistry, ProviderTestInput,
-    ProviderUpsertInput, RetryPolicy, SwitchableModel, mask_api_key,
+    ProviderUpsertInput, RetryPolicy, SwitchableModel, mask_api_key, resolve_provider_model_spec,
 };
 pub use sandbox::{
     CommandOutputGuard, CommandOutputHub, CommandResult, CommandSpec, NetworkAccess,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::agent_loop::{AllowAllGate, ApprovalGate, DiffPreviewFn, run_turn_full};
+use crate::agent_loop::{AllowAllGate, ApprovalGate, DiffPreviewFn, TurnWalItem, run_turn_full_with_plan};
 use crate::checkpoint::{CheckpointSummary, SharedCheckpoints, UndoSummary};
 use crate::compaction::{
     CompactionConfig, CompactionOutcome, CompactionRequest, estimate_tokens,
@@ -14,6 +14,7 @@ use crate::hooks::SharedHookRunner;
 use crate::memory::MemorySnapshot;
 use crate::model::Model;
 use crate::permissions::{PermissionPolicy, SharedPermissionPolicy};
+use crate::plan::{PlanItem, PlanState, SharedPlanState, apply_todo_command};
 use crate::project_doc::ProjectDocBundle;
 use crate::sandbox::{
     CommandOutputHub, NetworkAccess, SandboxMode, SandboxPolicy, SharedSandboxPolicy,
@@ -47,6 +48,7 @@ pub struct Agent<M: Model> {
     permission_policy: SharedPermissionPolicy,
     workspace: Option<Workspace>,
     checkpoints: Option<SharedCheckpoints>,
+    plan_state: SharedPlanState,
     subagent_progress: Option<SubagentProgressHub>,
     command_output: Option<CommandOutputHub>,
     hook_runner: Option<SharedHookRunner>,
@@ -76,6 +78,7 @@ impl<M: Model> Agent<M> {
             permission_policy: PermissionPolicy::default().shared(),
             workspace: None,
             checkpoints: None,
+            plan_state: SharedPlanState::default(),
             subagent_progress: None,
             command_output: None,
             hook_runner: None,
@@ -117,6 +120,7 @@ impl<M: Model> Agent<M> {
         }
         model.set_cache_key(history.session_id());
         let active_skill_scopes = history.active_skill_scopes();
+        let initial_plan = history.latest_plan().unwrap_or_default();
         Self {
             model,
             tools,
@@ -133,6 +137,7 @@ impl<M: Model> Agent<M> {
             permission_policy: PermissionPolicy::default().shared(),
             workspace: None,
             checkpoints: None,
+            plan_state: Arc::new(std::sync::Mutex::new(initial_plan)),
             subagent_progress: None,
             command_output: None,
             hook_runner: None,
@@ -208,6 +213,69 @@ impl<M: Model> Agent<M> {
     pub fn with_checkpoints(mut self, checkpoints: SharedCheckpoints) -> Self {
         self.checkpoints = Some(checkpoints);
         self
+    }
+
+    pub fn with_plan_state(mut self, plan_state: SharedPlanState) -> Self {
+        if let Some(restored) = self.history.latest_plan()
+            && let Ok(mut guard) = plan_state.lock()
+        {
+            *guard = restored;
+        }
+        self.plan_state = plan_state;
+        self
+    }
+
+    pub fn plan_state_shared(&self) -> SharedPlanState {
+        Arc::clone(&self.plan_state)
+    }
+
+    pub fn plan_snapshot(&self) -> PlanState {
+        self.plan_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_plan(&mut self, explanation: Option<String>, items: Vec<PlanItem>) -> PlanState {
+        let now = now_millis();
+        let next = if let Ok(mut guard) = self.plan_state.lock() {
+            guard.apply(explanation.clone(), items.clone(), now);
+            guard.clone()
+        } else {
+            let mut s = PlanState::default();
+            s.apply(explanation.clone(), items.clone(), now);
+            s
+        };
+        let (provider, model) = self.model_label();
+        let _ = self
+            .history
+            .record_plan_update(next.explanation.clone(), next.items.clone(), false, &provider, &model);
+        self.touch_meta();
+        next
+    }
+
+    pub fn apply_todo_command(&mut self, args: &str) -> Result<(String, bool, PlanState), String> {
+        let now = now_millis();
+        let (msg, mutated, snap) = {
+            let mut guard = self
+                .plan_state
+                .lock()
+                .map_err(|_| "plan state lock poisoned".to_string())?;
+            let (msg, mutated) = apply_todo_command(&mut guard, args, now)?;
+            (msg, mutated, guard.clone())
+        };
+        if mutated {
+            let (provider, model) = self.model_label();
+            let _ = self.history.record_plan_update(
+                snap.explanation.clone(),
+                snap.items.clone(),
+                false,
+                &provider,
+                &model,
+            );
+            self.touch_meta();
+        }
+        Ok((msg, mutated, snap))
     }
 
     pub fn with_subagent_progress(mut self, hub: SubagentProgressHub) -> Self {
@@ -462,7 +530,8 @@ impl<M: Model> Agent<M> {
         let mut flushed_any = false;
         let res = {
             let hist = &mut self.history;
-            run_turn_full(
+            let ps = &self.plan_state;
+            run_turn_full_with_plan(
                 &mut self.model,
                 &self.tools,
                 &self.config,
@@ -470,9 +539,17 @@ impl<M: Model> Agent<M> {
                 input,
                 &mut on_event,
                 gate,
-                |msg| {
+                |wal| {
                     flushed_any = true;
-                    if let Err(err) = hist.append_message(msg.clone(), &provider, &model) {
+                    let res = match wal {
+                        TurnWalItem::Message(msg) => {
+                            hist.append_message(msg.clone(), &provider, &model)
+                        }
+                        TurnWalItem::PlanUpdate { explanation, items } => {
+                            hist.record_plan_update(explanation, items, true, &provider, &model)
+                        }
+                    };
+                    if let Err(err) = res {
                         eprintln!("Athena persistence warning (wal): {err}");
                     }
                 },
@@ -481,6 +558,7 @@ impl<M: Model> Agent<M> {
                 self.subagent_progress.as_ref(),
                 self.command_output.as_ref(),
                 self.hook_runner.as_ref(),
+                Some(ps),
             )
         };
 
@@ -495,7 +573,8 @@ impl<M: Model> Agent<M> {
             let mut retry_flushed = false;
             let retry_res = {
                 let hist = &mut self.history;
-                run_turn_full(
+                let ps = &self.plan_state;
+                run_turn_full_with_plan(
                     &mut self.model,
                     &self.tools,
                     &self.config,
@@ -503,11 +582,22 @@ impl<M: Model> Agent<M> {
                     input,
                     &mut on_event,
                     gate,
-                    |msg| {
+                    |wal| {
                         retry_flushed = true;
-                        if let Err(err) =
-                            hist.append_message(msg.clone(), &retry_provider, &retry_model)
-                        {
+                        let res = match wal {
+                            TurnWalItem::Message(msg) => {
+                                hist.append_message(msg.clone(), &retry_provider, &retry_model)
+                            }
+                            TurnWalItem::PlanUpdate { explanation, items } => hist
+                                .record_plan_update(
+                                    explanation,
+                                    items,
+                                    true,
+                                    &retry_provider,
+                                    &retry_model,
+                                ),
+                        };
+                        if let Err(err) = res {
                             eprintln!("Athena persistence warning (wal): {err}");
                         }
                     },
@@ -516,6 +606,7 @@ impl<M: Model> Agent<M> {
                     self.subagent_progress.as_ref(),
                     self.command_output.as_ref(),
                     self.hook_runner.as_ref(),
+                    Some(ps),
                 )
             };
             if let Some(cp) = &self.checkpoints
@@ -835,6 +926,9 @@ impl<M: Model> Agent<M> {
         let (provider, model) = self.model_label();
         if let Err(err) = self.history.record_reset(&provider, &model) {
             eprintln!("Athena persistence warning (reset): {err}");
+        }
+        if let Ok(mut guard) = self.plan_state.lock() {
+            guard.clear(now_millis());
         }
         self.touch_meta();
     }

@@ -45,6 +45,13 @@ export const SLASH_COMMANDS: ReadonlyArray<SlashCommandDef> = [
     needsLock: true,
   },
   {
+    name: "todo",
+    usage: "/todo [add <text>|start <#>|done <#>|cancel <#>|rm <#>|clear]",
+    description: "Open or manage the session task plan checklist (aliases: /todos, /tasks)",
+    takesArgs: true,
+    needsLock: false,
+  },
+  {
     name: "sandbox",
     usage: "/sandbox [ro|ws|off] [net:<denied|localhost|allowed>]",
     description: "Show or set macOS Seatbelt sandbox & network policy (alias: /sb)",
@@ -187,6 +194,9 @@ const COMMAND_ALIASES: Record<string, string> = {
   abort: "stop",
   sk: "skill",
   sb: "sandbox",
+  todos: "todo",
+  tasks: "todo",
+  checklist: "todo",
 };
 
 export function parseSlashCommand(raw: string): ParsedSlashCommand | null {

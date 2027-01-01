@@ -145,6 +145,8 @@ export function iconForTool(toolName: string): IconName {
       return "quill";
     case "delete_file":
       return "cross";
+    case "update_plan":
+      return "check";
     case "run_command":
     case "start_terminal":
     case "read_terminal":

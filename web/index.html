@@ -54,6 +54,15 @@
 
             <div class="topbar-actions">
               <button
+                id="todo-btn"
+                class="pill-btn todo-pill"
+                type="button"
+                title="Toggle task checklist (/todo)"
+              >
+                <span data-icon="check" data-icon-size="12"></span>
+                <span id="todo-label">TODO</span>
+              </button>
+              <button
                 id="plan-btn"
                 class="pill-btn plan-pill"
                 type="button"
@@ -97,6 +106,34 @@
             <button id="lock-new-session-btn" class="btn-primary" type="button">+ NEW SESSION</button>
           </div>
         </div>
+
+        <section id="todo-dock" class="todo-dock" hidden aria-label="Task plan checklist">
+          <div class="todo-dock-head">
+            <div class="todo-dock-title-wrap">
+              <span data-icon="check" data-icon-size="13"></span>
+              <strong>TASK PLAN</strong>
+              <span id="todo-progress-badge" class="todo-progress-badge">0/0</span>
+              <span id="todo-explanation" class="todo-explanation"></span>
+            </div>
+            <div class="todo-dock-actions">
+              <button id="todo-clear-btn" class="btn-mini" type="button" title="Clear checklist">CLEAR</button>
+              <button id="todo-hide-btn" class="btn-mini" type="button" title="Collapse checklist">HIDE</button>
+            </div>
+          </div>
+          <div class="todo-progress-track">
+            <div id="todo-progress-fill" class="todo-progress-fill" style="width: 0%"></div>
+          </div>
+          <ul id="todo-list" class="todo-list"></ul>
+          <form id="todo-add-form" class="todo-add-form">
+            <input
+              id="todo-add-input"
+              type="text"
+              placeholder="Add task item... (Enter)"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn-mini">+ ADD</button>
+          </form>
+        </section>
 
         <main id="timeline" class="timeline">
           <section id="empty-state" class="empty-state">

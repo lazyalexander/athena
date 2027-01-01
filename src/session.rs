@@ -1099,6 +1099,7 @@ fn rebuild_agent_with_history<M: Model>(
     let permission_policy = base.permission_policy_shared();
     let workspace = base.workspace().cloned();
     let checkpoints = base.checkpoints_shared();
+    let plan_state = base.plan_state_shared();
     let hook_runner = base.hooks().cloned();
     let cancel_signal = base.cancel_signal();
     let compactor = base.take_compactor();
@@ -1107,6 +1108,7 @@ fn rebuild_agent_with_history<M: Model>(
     let mut agent = Agent::with_history(model_backend, tools, config, history, Some(meta))
         .with_sandbox_policy(sandbox_policy)
         .with_permission_policy(permission_policy)
+        .with_plan_state(plan_state)
         .with_cancel_signal(cancel_signal)
         .with_compaction_config(compaction_config)
         .with_boxed_compactor(compactor);

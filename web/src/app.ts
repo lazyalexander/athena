@@ -19,6 +19,8 @@ import {
   type Message,
   type NetworkAccess,
   type PermissionMode,
+  type PlanItem,
+  type PlanItemStatus,
   type ProtocolEvent,
   type ProviderDescriptor,
   type SandboxMode,
@@ -44,9 +46,11 @@ import {
   resetSession,
   resolveApproval,
   restartSession,
+  runTodoCommand,
   saveProviderConfig,
   sendPrompt,
   setPermissionMode,
+  setPlanItems,
   setSandboxPolicy,
   subscribeSessionEvents,
   takeoverSession,
@@ -221,6 +225,8 @@ const sessionMeta = requireEl<HTMLElement>("session-meta");
 const sessionMetaSub = requireEl<HTMLElement>("session-meta-sub");
 const threadMeta = requireEl<HTMLElement>("thread-meta");
 const presencePill = requireEl<HTMLElement>("presence-pill");
+const todoBtn = requireEl<HTMLButtonElement>("todo-btn");
+const todoLabel = requireEl<HTMLElement>("todo-label");
 const planBtn = requireEl<HTMLButtonElement>("plan-btn");
 const planLabel = requireEl<HTMLElement>("plan-label");
 const themeBtn = requireEl<HTMLButtonElement>("theme-btn");
@@ -235,6 +241,15 @@ const lockBanner = requireEl<HTMLElement>("lock-banner");
 const lockReason = requireEl<HTMLElement>("lock-reason");
 const lockNewSessionBtn = requireEl<HTMLButtonElement>("lock-new-session-btn");
 const lockTakeoverBtn = requireEl<HTMLButtonElement>("lock-takeover-btn");
+const todoDock = requireEl<HTMLElement>("todo-dock");
+const todoProgressBadge = requireEl<HTMLElement>("todo-progress-badge");
+const todoExplanationEl = requireEl<HTMLElement>("todo-explanation");
+const todoProgressFill = requireEl<HTMLElement>("todo-progress-fill");
+const todoListEl = requireEl<HTMLElement>("todo-list");
+const todoClearBtn = requireEl<HTMLButtonElement>("todo-clear-btn");
+const todoHideBtn = requireEl<HTMLButtonElement>("todo-hide-btn");
+const todoAddForm = requireEl<HTMLFormElement>("todo-add-form");
+const todoAddInput = requireEl<HTMLInputElement>("todo-add-input");
 const timeline = requireEl<HTMLElement>("timeline");
 const emptyState = requireEl<HTMLElement>("empty-state");
 const slashMenu = requireEl<HTMLElement>("slash-menu");
@@ -276,6 +291,9 @@ let activeSource: EventSource | null = null;
 let lockedByOther: string | null = null;
 let currentPermissionMode: PermissionMode = "when_necessary";
 let currentPlanMode = false;
+let currentPlanItems: PlanItem[] = [];
+let currentPlanExplanation: string | null = null;
+let todoDockOpen = false;
 let currentSandboxMode: SandboxMode = "workspace_write";
 let currentNetworkAccess: NetworkAccess = "denied";
 let currentProvider = "demo";
@@ -328,6 +346,112 @@ function updatePlanUi(): void {
       : "Message Athena or type /help for commands... (Enter to send, Shift+Enter newline)";
   }
   updateSubbarMeta();
+}
+
+function nextPlanStatus(status: PlanItemStatus): PlanItemStatus {
+  if (status === "pending") {
+    return "in_progress";
+  }
+  if (status === "in_progress") {
+    return "completed";
+  }
+  return "pending";
+}
+
+function statusPillLabel(status: PlanItemStatus): string {
+  switch (status) {
+    case "in_progress":
+      return "DOING";
+    case "completed":
+      return "DONE";
+    case "cancelled":
+      return "SKIP";
+    default:
+      return "TODO";
+  }
+}
+
+function renderTodoUi(): void {
+  const total = currentPlanItems.length;
+  const completed = currentPlanItems.filter((i) => i.status === "completed").length;
+  const active = currentPlanItems.filter((i) => i.status === "in_progress").length;
+  const cancelled = currentPlanItems.filter((i) => i.status === "cancelled").length;
+  const pct = total === 0 ? 0 : Math.round(((completed + cancelled) / total) * 100);
+
+  todoLabel.textContent = total === 0 ? "TODO" : `TODO ${completed}/${total}`;
+  todoBtn.classList.toggle("is-active", todoDockOpen || total > 0);
+  todoDock.hidden = !todoDockOpen;
+  todoProgressBadge.textContent =
+    active > 0 ? `${completed}/${total} · ${active} active` : `${completed}/${total}`;
+  todoExplanationEl.textContent = currentPlanExplanation ?? "";
+  todoExplanationEl.title = currentPlanExplanation ?? "";
+  todoProgressFill.style.width = `${pct}%`;
+  todoClearBtn.disabled = total === 0;
+
+  todoListEl.replaceChildren();
+  if (total === 0) {
+    const empty = document.createElement("li");
+    empty.className = "todo-item";
+    const span = document.createElement("span");
+    span.className = "todo-item-text";
+    span.style.color = "var(--muted)";
+    span.textContent = "No tasks yet — add one below or ask Athena to plan multi-step work.";
+    empty.appendChild(span);
+    todoListEl.appendChild(empty);
+    return;
+  }
+
+  currentPlanItems.forEach((item, idx) => {
+    const li = document.createElement("li");
+    li.className = `todo-item is-${item.status}`;
+
+    const statusBtn = document.createElement("button");
+    statusBtn.type = "button";
+    statusBtn.className = `todo-status-btn todo-status-${item.status}`;
+    statusBtn.textContent = statusPillLabel(item.status);
+    statusBtn.title = `Click to cycle status (current: ${item.status})`;
+    statusBtn.addEventListener("click", () => {
+      if (lockedByOther !== null) {
+        appendNoticeCard("SESSION LOCKED", `Cannot modify tasks while ${lockedByOther} owns [${activeSessionId}].`, true);
+        return;
+      }
+      const nextItems = currentPlanItems.map((it, i) =>
+        i === idx ? { ...it, status: nextPlanStatus(it.status) } : it
+      );
+      void setPlanItems(activeSessionId, clientId, nextItems, currentPlanExplanation).catch((err) => {
+        appendNoticeCard("TODO ERROR", err instanceof Error ? err.message : String(err), true);
+      });
+    });
+
+    const body = document.createElement("span");
+    body.className = "todo-item-text";
+    body.textContent = item.content;
+    if (item.note && item.note.trim().length > 0) {
+      const noteEl = document.createElement("span");
+      noteEl.className = "todo-item-note";
+      noteEl.textContent = `(${item.note.trim()})`;
+      body.appendChild(noteEl);
+    }
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "todo-del-btn";
+    delBtn.title = "Remove task";
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", () => {
+      if (lockedByOther !== null) {
+        appendNoticeCard("SESSION LOCKED", `Cannot remove tasks while ${lockedByOther} owns [${activeSessionId}].`, true);
+        return;
+      }
+      const nextItems = currentPlanItems.filter((_, i) => i !== idx);
+      void setPlanItems(activeSessionId, clientId, nextItems, currentPlanExplanation).catch((err) => {
+        appendNoticeCard("TODO ERROR", err instanceof Error ? err.message : String(err), true);
+      });
+    });
+
+    li.append(statusBtn, body, delBtn);
+    todoListEl.appendChild(li);
+  });
 }
 
 function setConnected(connected: boolean): void {
@@ -1132,6 +1256,10 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
     (e) => e.kind !== "message" || e.message.role !== "system"
   );
   if (!hasRenderable) {
+    currentPlanItems = [];
+    currentPlanExplanation = null;
+    todoDockOpen = false;
+    renderTodoUi();
     clearTimeline();
     return;
   }
@@ -1140,8 +1268,15 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
   let currentCard: TurnCard | null = null;
   let histIdx = 0;
   let restoredPlan = false;
+  let restoredTodoItems: PlanItem[] = [];
+  let restoredTodoExplanation: string | null = null;
 
   for (const entry of normalizedEntries) {
+    if (entry.kind === "plan_update") {
+      restoredTodoItems = entry.items ?? [];
+      restoredTodoExplanation = entry.explanation ?? null;
+      continue;
+    }
     if (entry.kind === "model_switch") {
       appendNoticeCard(
         "MODEL SWITCHED",
@@ -1232,6 +1367,12 @@ function renderHistorySnapshot(messages: Message[], entries?: HistoryEntry[]): v
     }
   }
   currentPlanMode = restoredPlan;
+  currentPlanItems = restoredTodoItems;
+  currentPlanExplanation = restoredTodoExplanation;
+  if (restoredTodoItems.some((i) => i.status === "pending" || i.status === "in_progress")) {
+    todoDockOpen = true;
+  }
+  renderTodoUi();
   updatePlanUi();
 }
 
@@ -1803,6 +1944,28 @@ async function executeSlashCommand(raw: string): Promise<boolean> {
       await sendPlanToggle(raw === "on" || raw === "true");
       return true;
     }
+    case "todo": {
+      const arg = parsed.args.trim();
+      if (!arg || arg === "show") {
+        todoDockOpen = arg === "show" ? true : !todoDockOpen;
+        renderTodoUi();
+        if (todoDockOpen) {
+          todoAddInput.focus();
+        }
+        return true;
+      }
+      if (arg === "hide") {
+        todoDockOpen = false;
+        renderTodoUi();
+        return true;
+      }
+      await runTodoCommand(activeSessionId, clientId, arg);
+      if (arg !== "clear" && arg !== "reset") {
+        todoDockOpen = true;
+        renderTodoUi();
+      }
+      return true;
+    }
     case "sandbox": {
       if (!parsed.args) {
         appendNoticeCard(
@@ -2152,7 +2315,37 @@ function handleEvent(event: ProtocolEvent): void {
       break;
     }
     case "session_reset": {
+      currentPlanItems = [];
+      currentPlanExplanation = null;
+      todoDockOpen = false;
+      renderTodoUi();
       clearTimeline();
+      break;
+    }
+    case "plan_updated": {
+      currentPlanItems = event.items ?? [];
+      currentPlanExplanation = event.explanation ?? null;
+      if (currentPlanItems.length > 0 && event.from_tool) {
+        todoDockOpen = true;
+      } else if (currentPlanItems.length === 0) {
+        todoDockOpen = false;
+      }
+      renderTodoUi();
+      if (event.from_tool && event.op_id) {
+        const card = turns.get(event.op_id);
+        if (card) {
+          const done = currentPlanItems.filter((i) => i.status === "completed").length;
+          appendStepLine(
+            card,
+            "check",
+            `STEP ${event.step ?? "?"} -> PLAN (${done}/${currentPlanItems.length} done)`,
+            currentPlanItems
+              .map((it) => `[${statusPillLabel(it.status)}] ${it.content}`)
+              .join("\n") || "(empty plan)",
+            "ok"
+          );
+        }
+      }
       break;
     }
     case "error": {
@@ -2282,6 +2475,10 @@ async function switchToSession(nextSessionId: string): Promise<void> {
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, activeSessionId);
   lockedByOther = null;
   currentPlanMode = false;
+  currentPlanItems = [];
+  currentPlanExplanation = null;
+  todoDockOpen = false;
+  renderTodoUi();
   clearTimeline();
   updatePlanUi();
   renderSidebar();
@@ -2442,6 +2639,46 @@ lockNewSessionBtn.addEventListener("click", () => {
 
 lockTakeoverBtn.addEventListener("click", () => {
   void handleTakeover();
+});
+
+todoBtn.addEventListener("click", () => {
+  todoDockOpen = !todoDockOpen;
+  renderTodoUi();
+  if (todoDockOpen && currentPlanItems.length === 0) {
+    todoAddInput.focus();
+  }
+});
+
+todoHideBtn.addEventListener("click", () => {
+  todoDockOpen = false;
+  renderTodoUi();
+});
+
+todoClearBtn.addEventListener("click", () => {
+  if (lockedByOther !== null) {
+    appendNoticeCard("SESSION LOCKED", `Cannot clear tasks while ${lockedByOther} owns [${activeSessionId}].`, true);
+    return;
+  }
+  void runTodoCommand(activeSessionId, clientId, "clear").catch((err) => {
+    appendNoticeCard("TODO ERROR", err instanceof Error ? err.message : String(err), true);
+  });
+});
+
+todoAddForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const text = todoAddInput.value.trim();
+  if (!text) {
+    return;
+  }
+  if (lockedByOther !== null) {
+    appendNoticeCard("SESSION LOCKED", `Cannot add tasks while ${lockedByOther} owns [${activeSessionId}].`, true);
+    return;
+  }
+  todoAddInput.value = "";
+  void runTodoCommand(activeSessionId, clientId, `add ${text}`).catch((err) => {
+    todoAddInput.value = text;
+    appendNoticeCard("TODO ERROR", err instanceof Error ? err.message : String(err), true);
+  });
 });
 
 planBtn.addEventListener("click", () => {

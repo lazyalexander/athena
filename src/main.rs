@@ -55,16 +55,19 @@ fn install_cli_interrupt_handler() {}
 use athena::wire::event_to_json;
 use athena::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentFactory, ApprovalDecision, ApprovalGate,
-    CommandOutputHub, ConversationHistory, CustomProvidersConfig, EnvironmentContext, Event,
+    CaseDiffStatus, CommandOutputHub, ConversationHistory, CustomProvidersConfig,
+    EnvironmentContext, EvalAgentFactory, EvalComparison, EvalRunConfig, EvalRunSummary, Event,
     FnTool, HookRunner, HooksConfig, JsonlSessionStore, LspManager, McpConfig, McpManager,
     MemoryKind, MemoryScope, MemorySnapshot, MemoryStore, NetworkAccess, Op, PermissionMode,
-    PermissionPolicy, ProjectDocBundle, ProviderRegistry, SandboxMode, SandboxPolicy,
-    SessionManager, SessionMeta, SkillRegistry, StopReason, StreamDeltaKind, SubagentConfig,
-    SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore, SwitchableModel,
-    TerminalManager, ToolCall, ToolRegistry, TurnCheckpointManager, WebServer, Workspace,
+    PermissionPolicy, PlanState, ProjectDocBundle, ProviderRegistry, SandboxMode, SandboxPolicy,
+    SessionManager, SessionMeta, SharedPlanState, SkillRegistry, StopReason, StreamDeltaKind,
+    SubagentConfig, SubagentModelFactory, SubagentProgressHub, SubagentRegistry, SubagentStore,
+    SwitchableModel, TerminalManager, ToolCall, ToolRegistry, TurnCheckpointManager, WebServer,
+    Workspace, compare_eval_runs, filter_eval_cases, load_eval_suite, load_eval_summary,
     map_agent_event, now_millis, register_lsp_tools, register_mcp_tools, register_memory_tools,
-    register_sandbox_tools_with_stream, register_skill_tool, register_subagent_tool_with_options,
-    register_terminal_tools, register_worktree_worker_tool, register_workspace_tools_with_options,
+    register_plan_tool, register_sandbox_tools_with_stream, register_skill_tool,
+    register_subagent_tool_with_options, register_terminal_tools, register_worktree_worker_tool,
+    register_workspace_tools_with_options, resolve_provider_model_spec, run_eval_suite,
 };
 
 fn build_workspace_agent(
@@ -182,6 +185,8 @@ fn build_workspace_agent_with_store(
     );
     let terminal_manager = Arc::new(TerminalManager::new());
     register_terminal_tools(&mut tools, Arc::clone(&sandbox_policy), terminal_manager);
+    let plan_state = SharedPlanState::default();
+    register_plan_tool(&mut tools, Arc::clone(&plan_state));
     tools.register(
         FnTool::new(
             "current_time",
@@ -213,6 +218,7 @@ fn build_workspace_agent_with_store(
     .with_permission_policy(permission_policy)
     .with_workspace(ws.clone())
     .with_checkpoints(checkpoints)
+    .with_plan_state(plan_state)
     .with_subagent_progress(subagent_progress)
     .with_command_output(command_output)
     .with_hooks(hook_runner)
@@ -236,6 +242,9 @@ fn is_terminal_event(
         Event::CompactionCompleted { op_id, .. } => {
             expects_compaction_terminal && op_id == expected_op_id
         }
+        Event::PlanUpdated {
+            op_id, from_tool, ..
+        } => !*from_tool && op_id == expected_op_id,
         Event::TurnCompleted { .. }
         | Event::PermissionModeChanged { .. }
         | Event::PlanModeChanged { .. }
@@ -414,6 +423,20 @@ fn render_tui_event(event: &Event) {
             ..
         } => {
             println!("  [subagent {subagent_id} ({profile}) step {step}] {phase}: {detail}");
+        }
+        Event::PlanUpdated {
+            step,
+            explanation,
+            items,
+            ..
+        } => {
+            let mut snap = PlanState::default();
+            snap.apply(explanation.clone(), items.clone(), 0);
+            if let Some(s) = step {
+                println!("  [step {s}] {}", snap.format_plain());
+            } else {
+                println!("{}", snap.format_plain());
+            }
         }
         Event::HookExecuted {
             step,
@@ -737,6 +760,7 @@ MODES:
     (default)                       Start interactive CLI session
     --web [ADDR]                    Start Web UI server (default: 127.0.0.1:8787)
     -p, --prompt <PROMPT|->         Run non-interactive headless turn and exit (`-` reads stdin)
+    eval <list|run|compare> ...     Run, inspect, or compare offline/live agent eval suites
 
 OPTIONS:
     -C, --workspace <DIR>           Target workspace directory (default: current directory)
@@ -857,24 +881,7 @@ fn resolve_cli_model_selection(
     model_arg: Option<&str>,
     custom: &CustomProvidersConfig,
 ) -> (Option<String>, Option<String>) {
-    if let Some(p) = provider_arg {
-        return (Some(p.trim().to_string()), model_arg.map(|m| m.trim().to_string()));
-    }
-    if let Some(m_raw) = model_arg {
-        let trimmed = m_raw.trim();
-        if let Some((left, right)) = trimmed.split_once(':') {
-            let pid = left.to_ascii_lowercase();
-            let known = matches!(
-                pid.as_str(),
-                "demo" | "ollama" | "anthropic" | "openai" | "deepseek"
-            ) || custom.providers.contains_key(&pid);
-            if known && !right.trim().is_empty() {
-                return (Some(pid), Some(right.trim().to_string()));
-            }
-        }
-        return (None, Some(trimmed.to_string()));
-    }
-    (None, None)
+    resolve_provider_model_spec(provider_arg, model_arg, custom)
 }
 
 fn emit_headless_config_error(format: OutputFormat, code: &str, message: &str) -> i32 {
@@ -1241,8 +1248,570 @@ fn print_providers(registry: &ProviderRegistry, current: Option<(String, String)
     println!("Usage: /model <provider_id> [model_name]");
 }
 
+fn print_eval_help() {
+    println!(
+        "Athena Eval — run and compare agent evaluation suites
+
+USAGE:
+    athena eval list <SUITE> [OPTIONS]
+    athena eval run <SUITE> [OPTIONS]
+    athena eval compare <BASELINE> <CANDIDATE> [OPTIONS]
+
+RUN OPTIONS:
+    -C, --workspace <DIR>       Base workspace directory (default: current directory)
+    --provider <NAME>           Override model provider for all cases
+    -m, --model <MODEL>         Override model name or <provider>:<model>
+    --case <PATTERN>            Filter cases by id substring or suite (repeatable)
+    --tag <TAG>                 Filter cases by tag (repeatable)
+    --trials <N>                Trials per case for pass@k / pass^k (default: 1)
+    -j, --jobs <N>              Parallel trial workers (default: 1)
+    --max-steps <N>             Override max ReAct steps per turn
+    --out <DIR>                 Artifact output dir (default: .athena/evals/runs/<id>)
+    --save-baseline <NAME>      Save summary.json to .athena/evals/baselines/<NAME>.json
+    --keep-workspaces           Preserve isolated temp workspaces after run
+    --json                      Emit JSON summary to stdout
+    -v, --verbose               Print per-trial tool calls and grader details
+    -h, --help                  Show eval help"
+    );
+}
+
+fn next_eval_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn run_eval_cli(args: &[String]) -> i32 {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_eval_help();
+        return 0;
+    }
+
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => run_eval_list_cli(rest),
+        "run" => run_eval_run_cli(rest),
+        "compare" => run_eval_compare_cli(rest),
+        other => {
+            eprintln!("Unknown eval subcommand '{other}'. Run `athena eval --help` for usage.");
+            1
+        }
+    }
+}
+
+fn run_eval_list_cli(args: &[String]) -> i32 {
+    let mut suite_path: Option<PathBuf> = None;
+    let mut workspace_dir: Option<PathBuf> = None;
+    let mut case_filters = Vec::new();
+    let mut tag_filters = Vec::new();
+    let mut json_mode = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-h" || arg == "--help" {
+            print_eval_help();
+            return 0;
+        } else if arg == "--json" {
+            json_mode = true;
+        } else if arg == "-C" || arg == "--workspace" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => workspace_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--workspace=") {
+            workspace_dir = Some(PathBuf::from(v));
+        } else if arg == "--case" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => case_filters.push(v),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--case=") {
+            case_filters.push(v.to_string());
+        } else if arg == "--tag" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => tag_filters.push(v),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--tag=") {
+            tag_filters.push(v.to_string());
+        } else if !arg.starts_with('-') && suite_path.is_none() {
+            suite_path = Some(PathBuf::from(arg));
+        } else {
+            eprintln!("Unknown argument '{arg}'");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let Some(raw_suite) = suite_path else {
+        eprintln!("Missing <SUITE> path. Usage: athena eval list <SUITE>");
+        return 1;
+    };
+    let base_ws = resolve_initial_workspace(workspace_dir.as_deref());
+    let resolved = if raw_suite.is_absolute() {
+        raw_suite
+    } else {
+        base_ws.join(raw_suite)
+    };
+    let suite = match load_eval_suite(&resolved) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Eval error: {err}");
+            return 1;
+        }
+    };
+    let selected = filter_eval_cases(&suite.cases, &case_filters, &tag_filters);
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "suite": suite.name,
+                "description": suite.description,
+                "count": selected.len(),
+                "cases": selected,
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!("Suite: {} ({} cases)", suite.name, selected.len());
+        if let Some(desc) = &suite.description {
+            println!("  {desc}");
+        }
+        for c in &selected {
+            let domain = c.suite.as_deref().unwrap_or("-");
+            let tags = if c.tags.is_empty() {
+                "-".to_string()
+            } else {
+                c.tags.join(",")
+            };
+            println!(
+                "  - {:<34} [{}] tags=[{}] graders={}",
+                c.id,
+                domain,
+                tags,
+                c.graders.len()
+            );
+        }
+    }
+    0
+}
+
+fn run_eval_run_cli(args: &[String]) -> i32 {
+    let mut suite_path: Option<PathBuf> = None;
+    let mut workspace_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut max_steps: Option<usize> = None;
+    let mut trials = 1usize;
+    let mut jobs = 1usize;
+    let mut case_filters = Vec::new();
+    let mut tag_filters = Vec::new();
+    let mut save_baseline: Option<String> = None;
+    let mut keep_workspaces = false;
+    let mut json_mode = false;
+    let mut verbose = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        let parse_usize = |val: &str, name: &str| -> Result<usize, String> {
+            let n = val
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid {name} '{val}'"))?;
+            if n == 0 {
+                return Err(format!("{name} must be greater than 0"));
+            }
+            Ok(n)
+        };
+
+        if arg == "-h" || arg == "--help" {
+            print_eval_help();
+            return 0;
+        } else if arg == "--json" {
+            json_mode = true;
+        } else if arg == "-v" || arg == "--verbose" {
+            verbose = true;
+        } else if arg == "--keep-workspaces" {
+            keep_workspaces = true;
+        } else if arg == "-C" || arg == "--workspace" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => workspace_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--workspace=") {
+            workspace_dir = Some(PathBuf::from(v));
+        } else if arg == "--out" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => out_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--out=") {
+            out_dir = Some(PathBuf::from(v));
+        } else if arg == "--provider" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => provider = Some(v),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--provider=") {
+            provider = Some(v.to_string());
+        } else if arg == "-m" || arg == "--model" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => model = Some(v),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--model=") {
+            model = Some(v.to_string());
+        } else if arg == "--case" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => case_filters.push(v),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--case=") {
+            case_filters.push(v.to_string());
+        } else if arg == "--tag" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => tag_filters.push(v),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--tag=") {
+            tag_filters.push(v.to_string());
+        } else if arg == "--save-baseline" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => save_baseline = Some(v),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--save-baseline=") {
+            save_baseline = Some(v.to_string());
+        } else if arg == "--trials" {
+            match next_eval_flag_value(args, &mut i, arg).and_then(|v| parse_usize(&v, "--trials")) {
+                Ok(n) => trials = n,
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--trials=") {
+            match parse_usize(v, "--trials") {
+                Ok(n) => trials = n,
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if arg == "-j" || arg == "--jobs" {
+            match next_eval_flag_value(args, &mut i, arg).and_then(|v| parse_usize(&v, "--jobs")) {
+                Ok(n) => jobs = n,
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--jobs=") {
+            match parse_usize(v, "--jobs") {
+                Ok(n) => jobs = n,
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if arg == "--max-steps" {
+            match next_eval_flag_value(args, &mut i, arg).and_then(|v| parse_usize(&v, "--max-steps"))
+            {
+                Ok(n) => max_steps = Some(n),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--max-steps=") {
+            match parse_usize(v, "--max-steps") {
+                Ok(n) => max_steps = Some(n),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if !arg.starts_with('-') && suite_path.is_none() {
+            suite_path = Some(PathBuf::from(arg));
+        } else {
+            eprintln!("Unknown argument '{arg}'");
+            return 1;
+        }
+        i += 1;
+    }
+
+    let Some(raw_suite) = suite_path else {
+        eprintln!("Missing <SUITE> path. Usage: athena eval run <SUITE> [OPTIONS]");
+        return 1;
+    };
+
+    let base_ws = resolve_initial_workspace(workspace_dir.as_deref());
+    let custom = CustomProvidersConfig::load_default();
+    let (resolved_provider, resolved_model) =
+        resolve_cli_model_selection(provider.as_deref(), model.as_deref(), &custom);
+
+    let mut cfg = EvalRunConfig::new(raw_suite, &base_ws);
+    cfg.out_dir = out_dir;
+    cfg.trials = trials;
+    cfg.jobs = jobs;
+    cfg.provider_override = resolved_provider;
+    cfg.model_override = resolved_model;
+    cfg.max_steps_override = max_steps;
+    cfg.case_filters = case_filters;
+    cfg.tag_filters = tag_filters;
+    cfg.save_baseline = save_baseline;
+    cfg.keep_workspaces = keep_workspaces;
+
+    if !json_mode {
+        eprintln!(
+            "Running eval suite '{}' (trials={}, jobs={})...",
+            cfg.suite_path.display(),
+            cfg.trials,
+            cfg.jobs
+        );
+    }
+
+    let registry = Arc::new(ProviderRegistry::from_env());
+    let factory: EvalAgentFactory<SwitchableModel> =
+        Arc::new(move |ws: &Workspace| build_workspace_agent(ws, Arc::clone(&registry)));
+
+    match run_eval_suite(&cfg, factory) {
+        Ok(summary) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                print_eval_summary(&summary, verbose);
+            }
+            if summary.passed_all_count == summary.case_count {
+                0
+            } else {
+                2
+            }
+        }
+        Err(err) => {
+            eprintln!("Eval error: {err}");
+            1
+        }
+    }
+}
+
+fn run_eval_compare_cli(args: &[String]) -> i32 {
+    let mut specs = Vec::new();
+    let mut workspace_dir: Option<PathBuf> = None;
+    let mut json_mode = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-h" || arg == "--help" {
+            print_eval_help();
+            return 0;
+        } else if arg == "--json" {
+            json_mode = true;
+        } else if arg == "-C" || arg == "--workspace" {
+            match next_eval_flag_value(args, &mut i, arg) {
+                Ok(v) => workspace_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Argument error: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--workspace=") {
+            workspace_dir = Some(PathBuf::from(v));
+        } else if !arg.starts_with('-') {
+            specs.push(arg.clone());
+        } else {
+            eprintln!("Unknown argument '{arg}'");
+            return 1;
+        }
+        i += 1;
+    }
+
+    if specs.len() != 2 {
+        eprintln!("Usage: athena eval compare <BASELINE> <CANDIDATE> [-C <DIR>] [--json]");
+        return 1;
+    }
+
+    let base_ws = resolve_initial_workspace(workspace_dir.as_deref());
+    let baseline = match load_eval_summary(&specs[0], &base_ws) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to load baseline '{}': {e}", specs[0]);
+            return 1;
+        }
+    };
+    let candidate = match load_eval_summary(&specs[1], &base_ws) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to load candidate '{}': {e}", specs[1]);
+            return 1;
+        }
+    };
+
+    let comparison = compare_eval_runs(&baseline, &candidate);
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&comparison).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        print_eval_comparison(&comparison);
+    }
+    if comparison.regressed_count > 0 { 2 } else { 0 }
+}
+
+fn print_eval_summary(summary: &EvalRunSummary, verbose: bool) {
+    println!(
+        "\nEval Run: {} | Suite: {} | Model: {}:{}",
+        summary.run_id, summary.suite_name, summary.provider, summary.model
+    );
+    println!(
+        "pass^{}: {}/{} ({:.1}%) | pass@{}: {}/{} ({:.1}%) | trial_pass: {:.1}%",
+        summary.trials_per_case,
+        summary.passed_all_count,
+        summary.case_count,
+        summary.pass_all_k_rate * 100.0,
+        summary.trials_per_case,
+        summary.passed_any_count,
+        summary.case_count,
+        summary.pass_at_k_rate * 100.0,
+        summary.trial_pass_rate * 100.0,
+    );
+    println!(
+        "avg_steps: {:.2} | p50: {}ms | p95: {}ms | tokens: {} in ({} cached, {:.1}% hit) + {} out | tool_err: {:.1}%",
+        summary.avg_steps,
+        summary.p50_duration_ms,
+        summary.p95_duration_ms,
+        summary.total_usage.prompt_tokens,
+        summary.total_usage.cached_tokens,
+        summary.cache_hit_rate * 100.0,
+        summary.total_usage.completion_tokens,
+        summary.tool_error_rate * 100.0,
+    );
+    println!("Cases:");
+    for case in &summary.cases {
+        let badge = if case.pass_all_k {
+            "PASS"
+        } else if case.pass_at_k {
+            "FLAKY"
+        } else {
+            "FAIL"
+        };
+        println!(
+            "  [{badge:<5}] {:<34} {}/{} trials | steps={:.1} | {:.0}ms | cache={:.0}%",
+            case.id,
+            case.passed_trials,
+            case.trials,
+            case.avg_steps,
+            case.avg_duration_ms,
+            case.avg_cache_hit_rate * 100.0,
+        );
+        if verbose || !case.pass_all_k {
+            for tr in &case.trial_results {
+                if !tr.passed || verbose {
+                    if let Some(err) = &tr.error {
+                        println!("      trial #{}: error: {err}", tr.trial);
+                    }
+                    for g in &tr.graders {
+                        if !g.passed || verbose {
+                            let mark = if g.passed { "ok" } else { "FAIL" };
+                            println!("      trial #{} [{mark}] {}: {}", tr.trial, g.kind, g.detail);
+                        }
+                    }
+                    if let Some(patch) = &tr.patch_path {
+                        println!("      trial #{} patch: {patch}", tr.trial);
+                    }
+                    if let Some(trace) = &tr.trace_path {
+                        println!("      trial #{} trace: {trace}", tr.trial);
+                    }
+                }
+            }
+        }
+    }
+    println!("Artifacts: {}/summary.json", summary.artifact_dir);
+}
+
+fn print_eval_comparison(comp: &EvalComparison) {
+    println!(
+        "\nEval Comparison: {} ({}) -> {} ({})",
+        comp.baseline_run_id, comp.baseline_model, comp.candidate_run_id, comp.candidate_model
+    );
+    println!(
+        "pass^k: {:+.1}% | pass@k: {:+.1}% | trial_pass: {:+.1}% | avg_steps: {:+.2}",
+        comp.pass_all_k_rate_delta * 100.0,
+        comp.pass_at_k_rate_delta * 100.0,
+        comp.trial_pass_rate_delta * 100.0,
+        comp.avg_steps_delta,
+    );
+    println!(
+        "p50: {:+}ms | p95: {:+}ms | cache_hit: {:+.1}% | tool_err: {:+.1}% | tokens: {:+} | regressed={} fixed={}",
+        comp.p50_duration_ms_delta,
+        comp.p95_duration_ms_delta,
+        comp.cache_hit_rate_delta * 100.0,
+        comp.tool_error_rate_delta * 100.0,
+        comp.total_tokens_delta,
+        comp.regressed_count,
+        comp.fixed_count,
+    );
+    for c in &comp.cases {
+        if c.status == CaseDiffStatus::UnchangedPass {
+            continue;
+        }
+        println!(
+            "  [{:<14}] {:<34} base={:?} cand={:?} steps_delta={:?}",
+            c.status.as_str(),
+            c.id,
+            c.baseline_pass_rate.map(|v| format!("{:.0}%", v * 100.0)),
+            c.candidate_pass_rate.map(|v| format!("{:.0}%", v * 100.0)),
+            c.avg_steps_delta.map(|d| format!("{d:+.1}")),
+        );
+    }
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("eval") {
+        let code = run_eval_cli(&raw_args[1..]);
+        std::process::exit(code);
+    }
     let opts = match CliOptions::parse(&raw_args) {
         Ok(o) => o,
         Err(err) => {
@@ -1419,7 +1988,7 @@ fn main() {
 
         if input == "/help" {
             println!(
-                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /plan [on|off], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /agents, /hooks, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
+                "Commands: /help, /model [provider [model]], /perm [never|necessary|always], /plan [on|off], /todo [add <text>|start <#>|done <#>|cancel <#>|rm <#>|clear], /sandbox [ro|ws|off] [net:<denied|localhost|allowed>], /rules, /agents, /hooks, /mcp, /memory [distill], /remember [global|project] <text>, /forget [global|project] <slug>, /undo, /skills, /skill <name|off <name>>, /compact [N] [focus], /threads, /tools, /reset, /exit"
             );
             continue;
         }
@@ -1676,6 +2245,23 @@ fn main() {
                 }
             };
             Op::SetPlanMode { id: op_id, enabled }
+        } else if matches!(input, "/todo" | "/todos" | "/tasks")
+            || input.starts_with("/todo ")
+            || input.starts_with("/todos ")
+            || input.starts_with("/tasks ")
+        {
+            let rest = input
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            if rest.is_empty() {
+                Op::GetPlan { id: op_id }
+            } else {
+                Op::TodoCommand {
+                    id: op_id,
+                    command: rest.to_string(),
+                }
+            }
         } else if let Some(raw_sb) = input.strip_prefix("/sandbox ") {
             let mut mode = None;
             let mut network = None;

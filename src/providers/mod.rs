@@ -311,6 +311,37 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{head}...{tail}")
 }
 
+/// Resolves `--provider` / `--model` (including `<provider>:<model>` shorthand) against built-in and custom providers.
+pub fn resolve_provider_model_spec(
+    provider_arg: Option<&str>,
+    model_arg: Option<&str>,
+    custom: &CustomProvidersConfig,
+) -> (Option<String>, Option<String>) {
+    if let Some(p) = provider_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        return (
+            Some(p.to_string()),
+            model_arg
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        );
+    }
+    if let Some(m_raw) = model_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((left, right)) = m_raw.split_once(':') {
+            let pid = left.to_ascii_lowercase();
+            let known = matches!(
+                pid.as_str(),
+                "demo" | "ollama" | "anthropic" | "openai" | "deepseek"
+            ) || custom.providers.contains_key(&pid);
+            if known && !right.trim().is_empty() {
+                return (Some(pid), Some(right.trim().to_string()));
+            }
+        }
+        return (None, Some(m_raw.to_string()));
+    }
+    (None, None)
+}
+
 /// Environment-driven registry for built-in providers:
 /// `ollama` (local), `anthropic` (Claude Messages API), `openai` (OpenAI / compatible),
 /// `deepseek`, and `demo`.

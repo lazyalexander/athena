@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::model::Model;
+use crate::plan::parse_plan_items_value;
 use crate::protocol::{Event, Op};
 use crate::providers::{
     CustomProvidersConfig, ProviderRegistry, ProviderTestInput, ProviderUpsertInput,
@@ -1443,6 +1444,90 @@ fn handle_connection(mut stream: TcpStream, state: &SharedState) -> io::Result<(
                 },
                 &op_id,
             )
+        }
+        ("GET", "/todos") => {
+            let session_id = query
+                .get("session_id")
+                .cloned()
+                .unwrap_or_else(|| "sess-1".to_string());
+            let client_id = query
+                .get("client_id")
+                .cloned()
+                .unwrap_or_else(|| "default_client".to_string());
+            let op_id = state.next_op_id();
+            dispatch_web_op(
+                &mut stream,
+                state,
+                &session_id,
+                &client_id,
+                Op::GetPlan { id: op_id.clone() },
+                &op_id,
+            )
+        }
+        ("POST", "/todos") => {
+            let val: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return write_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"invalid json body"}"#,
+                    );
+                }
+            };
+            let session_id = val
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sess-1")
+                .to_string();
+            let client_id = val
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default_client")
+                .to_string();
+            let op_id = state.next_op_id();
+
+            let op = if let Some(cmd) = val.get("command").and_then(|v| v.as_str()) {
+                Op::TodoCommand {
+                    id: op_id.clone(),
+                    command: cmd.to_string(),
+                }
+            } else if let Some(arr) = val
+                .get("items")
+                .or_else(|| val.get("plan"))
+                .or_else(|| val.get("todos"))
+                .and_then(|v| v.as_array())
+            {
+                let items = match parse_plan_items_value(arr) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return write_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &format!(r#"{{"ok":false,"error":{}}}"#, json_escape(&err)),
+                        );
+                    }
+                };
+                let explanation = val
+                    .get("explanation")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                Op::SetPlan {
+                    id: op_id.clone(),
+                    explanation,
+                    items,
+                }
+            } else {
+                Op::GetPlan { id: op_id.clone() }
+            };
+
+            dispatch_web_op(&mut stream, state, &session_id, &client_id, op, &op_id)
         }
         ("POST", "/approvals") => {
             let body_str = String::from_utf8_lossy(&req.body);

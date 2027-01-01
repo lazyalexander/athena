@@ -13,6 +13,7 @@ use crate::compaction::{
 use crate::context::{EnvironmentContext, render_environment_update, render_plan_mode_update};
 use crate::fs_atomic::atomic_write_file;
 use crate::memory::MemorySnapshot;
+use crate::plan::{PlanItem, PlanState};
 use crate::sandbox::{NetworkAccess, SandboxMode};
 use crate::skills::{SkillRegistry, SkillScope};
 use crate::types::{Message, PermissionMode, Role, ToolResult};
@@ -89,6 +90,14 @@ pub enum HistoryEntryKind {
         compacted_by_provider: String,
         compacted_by_model: String,
         used_fallback: bool,
+    },
+    PlanUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explanation: Option<String>,
+        #[serde(default)]
+        items: Vec<PlanItem>,
+        #[serde(default)]
+        from_tool: bool,
     },
     Reset,
 }
@@ -642,6 +651,42 @@ impl ConversationHistory {
         None
     }
 
+    pub fn record_plan_update(
+        &mut self,
+        explanation: Option<String>,
+        items: Vec<PlanItem>,
+        from_tool: bool,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), String> {
+        let entry = self.make_entry(
+            provider,
+            model,
+            HistoryEntryKind::PlanUpdate {
+                explanation,
+                items,
+                from_tool,
+            },
+        );
+        self.store.append_entry(&self.session_id, &entry)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn latest_plan(&self) -> Option<PlanState> {
+        for entry in self.active_entries().iter().rev() {
+            if let HistoryEntryKind::PlanUpdate {
+                explanation, items, ..
+            } = &entry.kind
+            {
+                let mut state = PlanState::default();
+                state.apply(explanation.clone(), items.clone(), entry.timestamp_ms);
+                return Some(state);
+            }
+        }
+        None
+    }
+
     pub fn record_sandbox_change(
         &mut self,
         mode: SandboxMode,
@@ -1025,6 +1070,26 @@ impl ConversationHistory {
             sys_parts.push(format!(
                 "<compacted_history up_to_seq=\"{up_to_seq}\">\n{summary}\n</compacted_history>"
             ));
+            let has_post_compact_plan = msg_slice
+                .iter()
+                .any(|e| matches!(e.kind, HistoryEntryKind::PlanUpdate { .. }));
+            if !has_post_compact_plan {
+                for entry in pre_slice.iter().rev() {
+                    if let HistoryEntryKind::PlanUpdate {
+                        explanation, items, ..
+                    } = &entry.kind
+                    {
+                        let mut snap = PlanState::default();
+                        snap.apply(explanation.clone(), items.clone(), entry.timestamp_ms);
+                        if snap.has_incomplete()
+                            && let Some(rendered) = snap.render_for_context()
+                        {
+                            sys_parts.push(rendered);
+                        }
+                        break;
+                    }
+                }
+            }
         }
         if has_model_switch {
             sys_parts.push(format!(
@@ -1103,6 +1168,27 @@ impl ConversationHistory {
                             "Acknowledged Plan Mode enabled (read-only planning active)."
                         } else {
                             "Acknowledged Plan Mode disabled (normal execution resumed)."
+                        }
+                        .to_string(),
+                        Vec::new(),
+                    ));
+                }
+                HistoryEntryKind::PlanUpdate {
+                    explanation,
+                    items,
+                    from_tool: false,
+                } => {
+                    let mut snap = PlanState::default();
+                    snap.apply(explanation.clone(), items.clone(), entry.timestamp_ms);
+                    raw_msgs.push(Message::user(format!(
+                        "[Todo/Plan updated by user]\n{}",
+                        snap.format_plain()
+                    )));
+                    raw_msgs.push(Message::assistant(
+                        if items.is_empty() {
+                            "Acknowledged cleared todo/plan list."
+                        } else {
+                            "Acknowledged updated todo/plan list."
                         }
                         .to_string(),
                         Vec::new(),

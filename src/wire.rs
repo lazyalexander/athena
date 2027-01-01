@@ -36,6 +36,7 @@ pub fn event_type(event: &Event) -> &'static str {
         Event::SkillDeactivated { .. } => "skill_deactivated",
         Event::SessionReset { .. } => "session_reset",
         Event::UndoCompleted { .. } => "undo_completed",
+        Event::PlanUpdated { .. } => "plan_updated",
         Event::Error { .. } => "error",
         Event::ShutdownAck { .. } => "shutdown_ack",
     }
@@ -461,6 +462,37 @@ pub fn event_to_json(event: &Event) -> String {
             out.push(',');
             push_key(&mut out, "removed_files");
             push_array(&mut out, removed_files, |o, s| push_json_str(o, s));
+        }
+        Event::PlanUpdated {
+            op_id,
+            step,
+            explanation,
+            items,
+            from_tool,
+        } => {
+            out.push(',');
+            push_kv_str(&mut out, "op_id", op_id);
+            out.push(',');
+            push_key(&mut out, "step");
+            match step {
+                Some(n) => {
+                    let _ = write!(out, "{n}");
+                }
+                None => out.push_str("null"),
+            }
+            out.push(',');
+            push_key(&mut out, "explanation");
+            match explanation {
+                Some(exp) => push_json_str(&mut out, exp),
+                None => out.push_str("null"),
+            }
+            out.push(',');
+            push_key(&mut out, "items");
+            let encoded_items =
+                serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string());
+            out.push_str(&encoded_items);
+            out.push(',');
+            push_kv_bool(&mut out, "from_tool", *from_tool);
         }
         Event::Error {
             op_id,
